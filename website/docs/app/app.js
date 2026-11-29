@@ -28,8 +28,12 @@
     plans: null,
     providers: null,
     payments: [],
+    cities: null,
+    citiesAttr: "",
+    selectedCity: null,
     subscribePid: "",
     selectedPlan: { period: "monthly", provider: "modempay" },
+    postClaimPid: "",
   };
 
   function saveSession(token, csrf) {
@@ -92,7 +96,7 @@
     const url = path.startsWith("http") ? path : API + path;
     const init = {
       method,
-      credentials: "include",
+      credentials: "omit",
       headers: { Accept: "application/json", ...(opts.headers || {}) },
     };
     // Do not send session headers on login/register — they force a CORS preflight
@@ -175,15 +179,19 @@
     const [view, query] = hash.split("?");
     const params = new URLSearchParams(query || "");
     const qs = new URLSearchParams(location.search);
-    ["token", "pid", "code", "claim", "claim_code"].forEach((k) => {
+    ["token", "pid", "code", "claim", "claim_code", "c", "g", "s"].forEach((k) => {
       if (qs.get(k) && !params.get(k)) params.set(k, qs.get(k));
     });
-    const code = params.get("code") || params.get("claim") || params.get("claim_code");
+    const code = params.get("c") || params.get("code") || params.get("claim") || params.get("claim_code")
+      || sessionStorage.getItem("ruju_claim_code") || "";
     if (code) {
-      sessionStorage.setItem("ruju_claim_code", code.replace(/[^A-Za-z0-9]/g, "").toUpperCase());
+      sessionStorage.setItem("ruju_claim_code", code.replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 6));
     }
     if (params.get("pid")) {
       sessionStorage.setItem("ruju_claim_product_id", params.get("pid"));
+    }
+    if (params.get("g") === "pro" || params.get("s") === "1") {
+      if (!hash || hash === "devices") return { view: "subscribe", params };
     }
     return { view: view || "devices", params };
   }
@@ -240,6 +248,89 @@
     const data = await api("/api/user/devices");
     state.devices = data.devices || [];
     if (!Array.isArray(state.devices)) state.devices = [];
+  }
+
+  async function loadCities() {
+    if (state.cities) return state.cities;
+    try {
+      const res = await fetch("./data/cities.json", { credentials: "omit" });
+      const data = await res.json();
+      state.cities = data.cities || [];
+      state.citiesAttr = data.attribution || "";
+      return state.cities;
+    } catch (_) {
+      state.cities = [];
+      return state.cities;
+    }
+  }
+
+  function cityFieldsHtml(prefix) {
+    return `
+      <div class="field"><label>Country</label>
+        <input name="country" id="${prefix}-country" autocomplete="country-name" required>
+      </div>
+      <div class="field"><label>City</label>
+        <input name="city" id="${prefix}-city" list="${prefix}-city-list" autocomplete="address-level2" required>
+        <datalist id="${prefix}-city-list"></datalist>
+        <input type="hidden" name="lat" id="${prefix}-lat">
+        <input type="hidden" name="lon" id="${prefix}-lon">
+        <input type="hidden" name="timezone" id="${prefix}-tz">
+        <input type="hidden" name="prayer_method" id="${prefix}-method">
+      </div>
+      <div class="field"><label>Address</label><textarea name="address" rows="2" required></textarea></div>`;
+  }
+
+  async function wireCitySearch(prefix) {
+    await loadCities();
+    const cityIn = $("#" + prefix + "-city");
+    const countryIn = $("#" + prefix + "-country");
+    const list = $("#" + prefix + "-city-list");
+    if (!cityIn || !list) return;
+    const fillList = (q) => {
+      const qq = (q || "").toLowerCase();
+      const matches = (state.cities || [])
+        .filter((c) => !qq || c.name.toLowerCase().includes(qq) || c.country.toLowerCase().includes(qq))
+        .slice(0, 40);
+      list.innerHTML = matches.map((c) =>
+        `<option value="${esc(c.name)}" label="${esc(c.country)}"></option>`
+      ).join("");
+    };
+    fillList("");
+    const apply = () => {
+      const name = (cityIn.value || "").trim();
+      const hit = (state.cities || []).find((c) => c.name.toLowerCase() === name.toLowerCase()
+        || (`${c.name}, ${c.country}`).toLowerCase() === name.toLowerCase());
+      if (!hit) return;
+      cityIn.value = hit.name;
+      if (countryIn && !countryIn.value) countryIn.value = hit.country;
+      else if (countryIn) countryIn.value = hit.country;
+      const lat = $("#" + prefix + "-lat");
+      const lon = $("#" + prefix + "-lon");
+      const tz = $("#" + prefix + "-tz");
+      const meth = $("#" + prefix + "-method");
+      if (lat) lat.value = hit.lat;
+      if (lon) lon.value = hit.lon;
+      if (tz) tz.value = hit.tz || "";
+      if (meth) meth.value = hit.method || "MWL";
+      state.selectedCity = hit;
+    };
+    cityIn.addEventListener("input", () => fillList(cityIn.value));
+    cityIn.addEventListener("change", apply);
+    cityIn.addEventListener("blur", apply);
+  }
+
+  function requireLinkedDevice(view) {
+    const open = new Set(["add", "help", "profile", "complete-profile"]);
+    if (open.has(view)) return false;
+    if (claimFromStorage().code) {
+      setRoute("add");
+      return true;
+    }
+    if (!state.devices.length) {
+      setRoute("add");
+      return true;
+    }
+    return false;
   }
 
   async function loadPlans() {
@@ -316,8 +407,7 @@
         <form id="reg-form">
           <div class="field"><label>Name</label><input name="name" autocomplete="name" required></div>
           <div class="field"><label>Email</label><input name="email" type="email" autocomplete="username" required></div>
-          <div class="field"><label>Country</label><input name="country" autocomplete="country-name" required></div>
-          <div class="field"><label>Address</label><textarea name="address" rows="2" required></textarea></div>
+          ${cityFieldsHtml("reg")}
           <div class="field"><label>Password</label><input name="password" type="password" autocomplete="new-password" minlength="8" required></div>
           <button type="submit" class="btn btn-primary">Register</button>
         </form>
@@ -329,8 +419,10 @@
           <a class="link" href="./legal/terms.html" target="_blank" rel="noopener">Terms</a>,
           <a class="link" href="./legal/privacy.html" target="_blank" rel="noopener">Privacy</a>, and
           <a class="link" href="./legal/refund.html" target="_blank" rel="noopener">Refund</a> policies.
+          City list: GeoNames CC BY 4.0.
         </p>
       </div>`;
+    wireCitySearch("reg");
     $("#reg-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const btn = e.target.querySelector('button[type="submit"]');
@@ -425,18 +517,28 @@
         <p class="lead">A few details to finish your account.</p>
         <form id="complete-form">
           <div class="field"><label>Name</label><input name="name" value="${esc(u.name || "")}" required></div>
-          <div class="field"><label>Country</label><input name="country" value="${esc(u.country || "")}" required></div>
-          <div class="field"><label>Address</label><textarea name="address" rows="2" required>${esc(u.address || "")}</textarea></div>
+          ${cityFieldsHtml("cp")}
           <button type="submit" class="btn btn-primary">Save</button>
         </form>
       </div>`;
+    const country = $("#cp-country");
+    const city = $("#cp-city");
+    const addr = app.querySelector('textarea[name="address"]');
+    if (country) country.value = u.country || "";
+    if (city) city.value = u.city || "";
+    if (addr) addr.value = u.address || "";
+    if (u.lat != null) $("#cp-lat").value = u.lat;
+    if (u.lon != null) $("#cp-lon").value = u.lon;
+    if (u.timezone) $("#cp-tz").value = u.timezone;
+    if (u.prayer_method) $("#cp-method").value = u.prayer_method;
+    wireCitySearch("cp");
     $("#complete-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         const data = await api("/api/user/me", { method: "PATCH", body: formData(e.target) });
         state.user = data.user || state.user;
         toast("Profile saved.", "ok");
-        setRoute("devices");
+        setRoute(claimFromStorage().code ? "add" : "devices");
       } catch (err) {
         toast(err.message, "error");
       }
@@ -483,8 +585,9 @@
     if (!state.devices.length) {
       app.innerHTML = `
         <div class="screen">
-          <div class="empty">No devices yet.</div>
-          <button type="button" class="btn btn-primary" id="go-add">Add a device</button>
+          <h2 style="margin:0 0 8px">Connect your device</h2>
+          <p class="lead">Scan the QR on the player or enter the 6-character claim code.</p>
+          <button type="button" class="btn btn-primary" id="go-add">Enter claim code</button>
         </div>`;
       $("#go-add").addEventListener("click", () => setRoute("add"));
       return;
@@ -544,20 +647,37 @@
     }
   }
 
+  function renderPostClaim(pid) {
+    screenTitle.textContent = "Device linked";
+    state.postClaimPid = pid || "";
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Your device is connected.</p>
+        <button type="button" class="btn btn-primary" id="go-pro">Go Pro</button>
+        <button type="button" class="btn btn-secondary" id="not-now" style="margin-top:10px">Not now</button>
+      </div>`;
+    $("#go-pro").addEventListener("click", () => {
+      const q = new URLSearchParams();
+      if (state.postClaimPid) q.set("pid", state.postClaimPid);
+      setRoute("subscribe", q);
+    });
+    $("#not-now").addEventListener("click", () => setRoute("devices"));
+  }
+
   function renderAdd() {
     screenTitle.textContent = MAIN_TITLES.add;
     const claim = claimFromStorage();
     app.innerHTML = `
       <div class="screen">
-        <p class="lead">Enter the claim code from your device or packaging. Product ID is optional if the code is unique.</p>
+        <p class="lead">Enter the 6-character claim code shown on the device. Product ID is optional.</p>
         <form id="claim-form">
-          <div class="field"><label>Claim code</label><input name="claim_code" required autocomplete="off"
-            value="${esc(claim.code)}" placeholder="e.g. XXXX-XXXX"></div>
+          <div class="field"><label>Claim code</label><input name="claim_code" required autocomplete="off" maxlength="8"
+            value="${esc(claim.code)}" placeholder="e.g. AB12CD"></div>
           <div class="field"><label>Product ID (optional)</label><input name="product_id" autocomplete="off"
             value="${esc(claim.product_id)}" placeholder="QP-XXXXXXXX"></div>
           <button type="submit" class="btn btn-primary">Claim device</button>
         </form>
-        <p class="scan-hint">Opened a link with a code? It is pre-filled above when available.</p>
+        <p class="scan-hint">Scanned a QR? The code is pre-filled when available.</p>
       </div>`;
     $("#claim-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -565,10 +685,11 @@
       const body = { claim_code: claim_code.trim() };
       if (product_id && product_id.trim()) body.product_id = product_id.trim();
       try {
-        await api("/api/user/devices/claim", { method: "POST", body });
+        const data = await api("/api/user/devices/claim", { method: "POST", body });
         clearClaimStorage();
-        toast("Device added.", "ok");
-        setRoute("devices");
+        toast("Device linked.", "ok");
+        const id = (data && data.device && data.device.id) || "";
+        renderPostClaim(id);
       } catch (err) {
         toast(err.message, "error");
       }
@@ -843,19 +964,37 @@
       setNavVisible(false);
       const ok = await loadUser();
       if (!ok) {
-        setRoute("login");
+        setRoute(claimFromStorage().code ? "register" : "login");
         return;
       }
+    }
+    if (state.user && (state.user.needs_profile || state.user.need_profile)
+        && view !== "complete-profile" && view !== "verify" && view !== "reset") {
+      setNavVisible(false);
+      renderCompleteProfile();
+      return;
     }
     if (state.user && AUTH_VIEWS.has(view) && view !== "complete-profile" && view !== "verify" && view !== "reset") {
       setNavVisible(true);
       syncNav("devices");
-      setRoute("devices");
+      setRoute(claimFromStorage().code ? "add" : "devices");
       return;
     }
     const authed = Boolean(state.user);
     setNavVisible(authed && !AUTH_VIEWS.has(view));
     if (authed && !AUTH_VIEWS.has(view)) syncNav(view);
+
+    if (authed && !AUTH_VIEWS.has(view) && view !== "add" && view !== "help" && view !== "profile") {
+      try {
+        if (!state.devices.length) await loadDevices();
+      } catch (_) {}
+      if (requireLinkedDevice(view)) {
+        if (view !== "add") {
+          renderAdd();
+          return;
+        }
+      }
+    }
 
     switch (view) {
       case "login": renderLogin(); break;
@@ -878,7 +1017,7 @@
     screenTitle.textContent = MAIN_TITLES.help;
     app.innerHTML = `
       <div class="screen">
-        <p class="lead">Pair a device by scanning its QR or entering Device ID + claim code. Never share the device token.</p>
+        <p class="lead">Pair a device by scanning its QR or entering the 6-character claim code. Never share the device token.</p>
         <div class="help-list">
           <a href="#/add">Add / claim a device</a>
           <a href="#/subscribe">Subscribe or renew Pro</a>
@@ -886,7 +1025,8 @@
           <a href="./legal/terms.html" target="_blank" rel="noopener">Terms (draft)</a>
           <a href="./legal/refund.html" target="_blank" rel="noopener">Refunds (draft)</a>
         </div>
-        <p class="lead" style="margin-top:16px">Pro includes AI, Hadith and Q&amp;A. Free: Quran, Ustaz, Adhan, Huruf, Songs, Wi-Fi setup.</p>
+        <p class="lead" style="margin-top:16px">Pro: AI, Hadith and Q&amp;A. Free: Quran, Ustaz, Adhan, Huruf, Songs.</p>
+        <p class="lead" style="font-size:0.75rem;margin-top:12px">City coordinates: GeoNames (CC BY 4.0).</p>
       </div>`;
   }
 

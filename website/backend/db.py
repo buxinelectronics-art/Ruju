@@ -25,7 +25,12 @@ CREATE TABLE IF NOT EXISTS app_users (
   email TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL DEFAULT '',
   country TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
   address TEXT NOT NULL DEFAULT '',
+  lat DOUBLE PRECISION,
+  lon DOUBLE PRECISION,
+  timezone TEXT NOT NULL DEFAULT '',
+  prayer_method TEXT NOT NULL DEFAULT '',
   password_hash TEXT,
   google_sub TEXT UNIQUE,
   email_verified BOOLEAN NOT NULL DEFAULT FALSE,
@@ -68,6 +73,7 @@ CREATE TABLE IF NOT EXISTS device_claim_attempts (
   product_id TEXT,
   claim_code_hint TEXT,
   ip TEXT,
+  user_id BIGINT,
   ok BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -219,6 +225,19 @@ def migrate(existing_store: dict | None = None) -> None:
             row = conn.execute("SELECT 1 FROM plan_settings WHERE id=1").fetchone()
             if not row:
                 conn.execute("INSERT INTO plan_settings (id) VALUES (1)")
+            # Safe additive columns (idempotent).
+            for stmt in (
+                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION",
+                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS lon DOUBLE PRECISION",
+                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS prayer_method TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE device_claim_attempts ADD COLUMN IF NOT EXISTS user_id BIGINT",
+            ):
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    pass
             # Import devices from legacy JSON blob once.
             if existing_store and isinstance(existing_store.get("devices"), dict):
                 for pid, dev in existing_store["devices"].items():
@@ -228,7 +247,7 @@ def migrate(existing_store: dict | None = None) -> None:
                     if exists:
                         continue
                     settings = {k: v for k, v in (dev or {}).items() if k not in ("name", "hash")}
-                    claim = secrets.token_urlsafe(9)[:12]
+                    claim = new_claim_code()
                     conn.execute(
                         """INSERT INTO devices_meta
                            (product_id, name, token_hash, claim_code_hash, claim_code_hint,
@@ -271,10 +290,30 @@ def hashlib_sha(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def site_url() -> str:
+    """GitHub Pages site root (no /app). Used for claim QR ?c=CODE (53 chars with 6-char code)."""
+    return (
+        os.getenv("SITE_URL")
+        or "https://buxinelectronics-art.github.io/Ruju"
+    ).rstrip("/")
+
+
+def app_url() -> str:
+    """User PWA base (GitHub Pages /app)."""
+    return (os.getenv("APP_URL") or f"{site_url()}/app").rstrip("/")
+
+
+def claim_qr_url(code: str) -> str:
+    """QR payload: APP site root + ?c=CODE. Never put the device token here."""
+    code = (code or "").strip().upper()
+    return f"{site_url()}/?c={code}"
+
+
 def new_claim_code() -> str:
-    # Short, QR-friendly, unambiguous charset
+    # 6-char QR-friendly code (unambiguous charset). Fits
+    # https://buxinelectronics-art.github.io/Ruju/?c=XXXXXX at 53 bytes (QR v3 L).
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    return "".join(secrets.choice(alphabet) for _ in range(10))
+    return "".join(secrets.choice(alphabet) for _ in range(6))
 
 
 def audit(actor: str, action: str, detail: str = "") -> None:

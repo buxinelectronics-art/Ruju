@@ -34,8 +34,8 @@ CORS(app, resources={
     r"/api/admin.*": {"origins": _FRONTEND},
     r"/api/user.*": {
         "origins": _FRONTEND,
-        "supports_credentials": True,
-        # "*" so Authorization / X-Ruju-Session preflights from GitHub Pages succeed
+        # Header tokens only (no cross-site cookies).
+        "supports_credentials": False,
         "allow_headers": "*",
         "expose_headers": ["Content-Type"],
     },
@@ -369,20 +369,48 @@ def hello_payload(d, pid=None):
         "prayer_isha": 1 if d["prayer_isha"] else 0,
         "pro": 0,
         "pro_features": [],
+        "linked": 0,
+        "plan": "free",
+        "claim_code": "",
         "claim_url": "",
+        "subscribe_url": "",
     }
     if pid and app_db and app_db.available():
         try:
             from user_app import device_has_pro
-            import billing as billing_mod
             pro = device_has_pro(pid)
             plan = app_db.plan_row()
             out["pro"] = 1 if pro else 0
             out["pro_features"] = plan.get("pro_features") or ["ai", "hadith", "qa"]
-            # Temporary claim QR URL (short) if unowned
+            out["plan"] = "pro" if pro else "free"
+            # Short Pro subscribe QR (≤53 bytes, GitHub Pages).
+            out["subscribe_url"] = f"{app_db.site_url()}/?g=pro"
             row = app_db.execute(
                 "SELECT owner_user_id FROM devices_meta WHERE product_id=%s", (pid,), fetch="one",
             )
+            linked = bool(row and row[0])
+            out["linked"] = 1 if linked else 0
+            # Prefer owner location / prayer settings from Neon when present.
+            meta = app_db.execute(
+                "SELECT settings_json FROM devices_meta WHERE product_id=%s", (pid,), fetch="one",
+            )
+            if meta and meta[0]:
+                try:
+                    sj = json.loads(meta[0] or "{}")
+                    for src, dst in (
+                        ("latitude", "latitude"), ("longitude", "longitude"),
+                        ("timezone", "timezone"), ("method", "method"),
+                        ("asr", "asr"), ("high_lat", "high_lat"),
+                        ("content_url", "content_url"),
+                    ):
+                        if sj.get(src) not in (None, ""):
+                            out[dst] = sj[src]
+                    if "volume" in sj and sj["volume"] is not None:
+                        out["volume"] = sj["volume"]
+                    if "reciter" in sj and sj["reciter"] is not None:
+                        out["reciter"] = sj["reciter"]
+                except Exception:
+                    pass
             if row and not row[0]:
                 # Reuse a still-valid temp claim so the on-device QR stays stable.
                 existing = app_db.execute(
@@ -402,9 +430,8 @@ def hello_payload(d, pid=None):
                                expires_at=EXCLUDED.expires_at""",
                         (pid, app_db.hashlib_sha(code), code),
                     )
-                base = (os.getenv("PUBLIC_URL") or "").rstrip("/")
-                if base:
-                    out["claim_url"] = f"{base}/c/{code}"
+                out["claim_code"] = code
+                out["claim_url"] = app_db.claim_qr_url(code)
         except Exception:
             app.logger.exception("hello pro/claim enrich failed")
     return out
@@ -594,13 +621,11 @@ def add_device():
                 (pid, name, token_hash, app_db.hashlib_sha(claim), claim[:4] + "…",
                  json.dumps(settings)),
             )
-            base = (os.getenv("PUBLIC_URL") or "").rstrip("/")
-            if base:
-                claim_url = f"{base}/c/{claim}"
+            claim_url = app_db.claim_qr_url(claim)
             app_db.audit("admin", "add_device", pid)
         except Exception:
             app.logger.exception("devices_meta insert failed")
-    return jsonify(product_id=pid, token=token, claim_code=claim, claim_url=claim_url)
+    return jsonify(product_id=pid, token=token, claim_code=claim, claim_url=claim_url, qr_text=claim_url)
 
 @app.post("/api/admin/devices/<pid>/settings")
 def device_settings(pid):

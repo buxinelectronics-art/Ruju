@@ -24,11 +24,9 @@ import db
 bp = Blueprint("user_app", __name__)
 
 PUBLIC_URL = lambda: (os.getenv("PUBLIC_URL") or "").rstrip("/")
-# User-facing PWA on GitHub Pages (not Render).
-APP_URL = lambda: (
-    os.getenv("APP_URL")
-    or "https://buxinelectronics-art.github.io/Ruju/app"
-).rstrip("/")
+# GitHub Pages: site root for QR (?c=), /app for the PWA.
+SITE_URL = lambda: db.site_url()
+APP_URL = lambda: db.app_url()
 GOOGLE_CLIENT_ID = lambda: (os.getenv("GOOGLE_CLIENT_ID") or "").strip()
 SMTP_FROM = lambda: (os.getenv("SMTP_FROM") or os.getenv("MAIL_FROM") or "").strip()
 
@@ -74,14 +72,12 @@ def _clear_session_cookie(resp):
 
 
 def _session_id_from_request() -> str:
-    # Prefer explicit token (works from GitHub Pages). Cookie is a fallback.
+    # Cross-origin (GitHub Pages → Render): Authorization / X-Ruju-Session only.
+    # Do not use cookies — browsers block many third-party cookies.
     auth = (request.headers.get("Authorization") or "").strip()
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    sid = (request.headers.get("X-Ruju-Session") or "").strip()
-    if sid:
-        return sid
-    return (request.cookies.get("ruju_sid") or "").strip()
+    return (request.headers.get("X-Ruju-Session") or "").strip()
 
 
 def _user_by_session():
@@ -89,8 +85,9 @@ def _user_by_session():
     if not sid or not db.available():
         return None, None
     row = db.execute(
-        """SELECT s.id, s.csrf, s.expires_at, u.id, u.email, u.name, u.country, u.address,
-                  u.email_verified, u.google_sub
+        """SELECT s.id, s.csrf, s.expires_at, u.id, u.email, u.name, u.country, u.city,
+                  u.address, u.email_verified, u.google_sub, u.lat, u.lon, u.timezone,
+                  u.prayer_method
            FROM user_sessions s JOIN app_users u ON u.id=s.user_id
            WHERE s.id=%s AND u.deleted_at IS NULL""",
         (sid,), fetch="one",
@@ -101,9 +98,14 @@ def _user_by_session():
     if exp and exp.replace(tzinfo=timezone.utc) < _now():
         db.execute("DELETE FROM user_sessions WHERE id=%s", (sid,))
         return None, None
+    needs = not (row[6] and row[7] and row[8])  # country, city, address
     user = {
-        "id": row[3], "email": row[4], "name": row[5], "country": row[6],
-        "address": row[7], "email_verified": bool(row[8]), "google_sub": row[9],
+        "id": row[3], "email": row[4], "name": row[5], "country": row[6] or "",
+        "city": row[7] or "", "address": row[8] or "",
+        "email_verified": bool(row[9]), "google_sub": row[10],
+        "lat": row[11], "lon": row[12], "timezone": row[13] or "",
+        "prayer_method": row[14] or "",
+        "needs_profile": needs, "need_profile": needs,
     }
     return user, {"id": row[0], "csrf": row[1]}
 
@@ -237,9 +239,9 @@ def app_page(filename=None):
 
 @bp.get("/c/<code>")
 def claim_redirect(code):
-    code = re.sub(r"[^A-Za-z0-9]", "", code)[:16]
-    # Short QR URL on Render → open GitHub Pages app with claim code in the hash.
-    return redirect(f"{APP_URL()}/#/add?code={code}", code=302)
+    # Legacy Render short link → GitHub Pages root ?c= (preferred QR target).
+    code = re.sub(r"[^A-Za-z0-9]", "", code)[:6].upper()
+    return redirect(db.claim_qr_url(code) if code else APP_URL() + "/", code=302)
 
 
 @bp.get("/legal/<page>")
@@ -282,28 +284,43 @@ def register():
     name = str(d.get("name") or "").strip()[:80]
     email = str(d.get("email") or "").strip().lower()[:120]
     country = str(d.get("country") or "").strip()[:80]
+    city = str(d.get("city") or "").strip()[:80]
     address = str(d.get("address") or "").strip()[:240]
     password = str(d.get("password") or "")
+    lat = d.get("lat")
+    lon = d.get("lon")
+    timezone_name = str(d.get("timezone") or "").strip()[:80]
+    prayer_method = str(d.get("prayer_method") or "").strip()[:40]
+    try:
+        lat_f = float(lat) if lat is not None and lat != "" else None
+        lon_f = float(lon) if lon is not None and lon != "" else None
+    except (TypeError, ValueError):
+        return _json_error("Invalid latitude/longitude")
     if not name or not EMAIL_RE.match(email) or len(password) < 8:
         return _json_error("Name, valid email and password (8+) required")
+    if not country or not city or not address:
+        return _json_error("Country, city and address required")
     if db.execute("SELECT 1 FROM app_users WHERE email=%s", (email,), fetch="one"):
         return _json_error("Email already registered", 409)
     vtok = secrets.token_urlsafe(24)
     db.execute(
-        """INSERT INTO app_users (email,name,country,address,password_hash,verify_token)
-           VALUES (%s,%s,%s,%s,%s,%s)""",
-        (email, name, country, address, generate_password_hash(password), vtok),
+        """INSERT INTO app_users
+           (email,name,country,city,address,lat,lon,timezone,prayer_method,password_hash,verify_token)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (email, name, country, city, address, lat_f, lon_f, timezone_name, prayer_method,
+         generate_password_hash(password), vtok),
     )
     row = db.execute("SELECT id FROM app_users WHERE email=%s", (email,), fetch="one")
     link = f"{APP_URL()}/#/verify?token={vtok}"
     _send_mail(email, "Verify your Ruju email", f"Open this link to verify:\n{link}\n")
     sid, csrf = _create_session(row[0])
-    resp = make_response(jsonify(ok=True, csrf=csrf, session_token=sid, user={
-        "id": row[0], "email": email, "name": name,
-        "country": country, "address": address,
-        "email_verified": False,
-    }))
-    _set_session_cookie(resp, sid)
+    user = {
+        "id": row[0], "email": email, "name": name, "country": country, "city": city,
+        "address": address, "lat": lat_f, "lon": lon_f, "timezone": timezone_name,
+        "prayer_method": prayer_method, "email_verified": False,
+        "needs_profile": False, "need_profile": False,
+    }
+    resp = make_response(jsonify(ok=True, csrf=csrf, session_token=sid, user=user))
     db.audit("user", "register", email)
     return resp
 
@@ -314,27 +331,29 @@ def login():
     email = str(d.get("email") or "").strip().lower()
     password = str(d.get("password") or "")
     row = db.execute(
-        "SELECT id,password_hash,name,country,address,email_verified FROM app_users WHERE email=%s AND deleted_at IS NULL",
+        """SELECT id,password_hash,name,country,city,address,email_verified,lat,lon,timezone,prayer_method
+           FROM app_users WHERE email=%s AND deleted_at IS NULL""",
         (email,), fetch="one",
     )
     if not row or not row[1] or not check_password_hash(row[1], password):
         return _json_error("Wrong email or password", 401)
     sid, csrf = _create_session(row[0])
-    resp = make_response(jsonify(ok=True, csrf=csrf, session_token=sid, user={
-        "id": row[0], "email": email, "name": row[2], "country": row[3],
-        "address": row[4], "email_verified": bool(row[5]),
-    }))
-    _set_session_cookie(resp, sid)
-    return resp
+    needs = not (row[3] and row[4] and row[5])
+    user = {
+        "id": row[0], "email": email, "name": row[2], "country": row[3] or "",
+        "city": row[4] or "", "address": row[5] or "", "email_verified": bool(row[6]),
+        "lat": row[7], "lon": row[8], "timezone": row[9] or "",
+        "prayer_method": row[10] or "",
+        "needs_profile": needs, "need_profile": needs,
+    }
+    return make_response(jsonify(ok=True, csrf=csrf, session_token=sid, user=user))
 
 
 @bp.post("/api/user/logout")
 @require_user
 def logout():
     db.execute("DELETE FROM user_sessions WHERE id=%s", (g.session["id"],))
-    resp = make_response(jsonify(ok=True))
-    _clear_session_cookie(resp)
-    return resp
+    return jsonify(ok=True)
 
 
 @bp.post("/api/user/verify-email")
@@ -406,7 +425,8 @@ def google_login():
     sub = info.get("sub") or ""
     name = (info.get("name") or email.split("@")[0])[:80]
     row = db.execute(
-        "SELECT id,name,country,address,email_verified FROM app_users WHERE google_sub=%s OR email=%s",
+        """SELECT id,name,country,city,address,email_verified,lat,lon,timezone,prayer_method
+           FROM app_users WHERE google_sub=%s OR email=%s""",
         (sub, email), fetch="one",
     )
     if row:
@@ -415,9 +435,14 @@ def google_login():
             (sub, row[0]),
         )
         uid = row[0]
-        need_profile = not (row[2] and row[3])
-        user = {"id": uid, "email": email, "name": row[1] or name, "country": row[2],
-                "address": row[3], "email_verified": True, "need_profile": need_profile}
+        need_profile = not (row[2] and row[3] and row[4])
+        user = {
+            "id": uid, "email": email, "name": row[1] or name,
+            "country": row[2] or "", "city": row[3] or "", "address": row[4] or "",
+            "email_verified": True, "lat": row[6], "lon": row[7],
+            "timezone": row[8] or "", "prayer_method": row[9] or "",
+            "need_profile": need_profile, "needs_profile": need_profile,
+        }
     else:
         db.execute(
             """INSERT INTO app_users (email,name,google_sub,email_verified)
@@ -425,12 +450,14 @@ def google_login():
             (email, name, sub),
         )
         uid = db.execute("SELECT id FROM app_users WHERE email=%s", (email,), fetch="one")[0]
-        user = {"id": uid, "email": email, "name": name, "country": "", "address": "",
-                "email_verified": True, "need_profile": True}
+        user = {
+            "id": uid, "email": email, "name": name, "country": "", "city": "",
+            "address": "", "email_verified": True, "lat": None, "lon": None,
+            "timezone": "", "prayer_method": "",
+            "need_profile": True, "needs_profile": True,
+        }
     sid, csrf = _create_session(uid)
-    resp = make_response(jsonify(ok=True, csrf=csrf, session_token=sid, user=user))
-    _set_session_cookie(resp, sid)
-    return resp
+    return make_response(jsonify(ok=True, csrf=csrf, session_token=sid, user=user))
 
 
 @bp.patch("/api/user/me")
@@ -439,13 +466,35 @@ def google_login():
 def patch_me():
     d = request.get_json(silent=True) or {}
     name = str(d.get("name") or g.user["name"]).strip()[:80]
-    country = str(d.get("country") or g.user["country"]).strip()[:80]
-    address = str(d.get("address") or g.user["address"]).strip()[:240]
+    country = str(d.get("country") or g.user.get("country") or "").strip()[:80]
+    city = str(d.get("city") or g.user.get("city") or "").strip()[:80]
+    address = str(d.get("address") or g.user.get("address") or "").strip()[:240]
+    timezone_name = str(d.get("timezone") or g.user.get("timezone") or "").strip()[:80]
+    prayer_method = str(d.get("prayer_method") or g.user.get("prayer_method") or "").strip()[:40]
+    lat_f, lon_f = g.user.get("lat"), g.user.get("lon")
+    if "lat" in d:
+        try:
+            lat_f = float(d["lat"]) if d["lat"] not in (None, "") else None
+        except (TypeError, ValueError):
+            return _json_error("Invalid latitude")
+    if "lon" in d:
+        try:
+            lon_f = float(d["lon"]) if d["lon"] not in (None, "") else None
+        except (TypeError, ValueError):
+            return _json_error("Invalid longitude")
+    if not country or not city or not address:
+        return _json_error("Country, city and address required")
     db.execute(
-        "UPDATE app_users SET name=%s, country=%s, address=%s WHERE id=%s",
-        (name, country, address, g.user["id"]),
+        """UPDATE app_users SET name=%s, country=%s, city=%s, address=%s,
+           lat=%s, lon=%s, timezone=%s, prayer_method=%s WHERE id=%s""",
+        (name, country, city, address, lat_f, lon_f, timezone_name, prayer_method, g.user["id"]),
     )
-    return jsonify(ok=True, user={**g.user, "name": name, "country": country, "address": address})
+    user = {
+        **g.user, "name": name, "country": country, "city": city, "address": address,
+        "lat": lat_f, "lon": lon_f, "timezone": timezone_name, "prayer_method": prayer_method,
+        "needs_profile": False, "need_profile": False,
+    }
+    return jsonify(ok=True, user=user)
 
 
 @bp.delete("/api/user/me")
@@ -464,9 +513,7 @@ def delete_me():
     db.execute("UPDATE devices_meta SET owner_user_id=NULL WHERE owner_user_id=%s", (g.user["id"],))
     db.execute("UPDATE app_users SET deleted_at=NOW(), email=email||'.deleted.'||id::text WHERE id=%s", (g.user["id"],))
     db.execute("DELETE FROM user_sessions WHERE user_id=%s", (g.user["id"],))
-    resp = make_response(jsonify(ok=True))
-    _clear_session_cookie(resp)
-    return resp
+    return jsonify(ok=True)
 
 
 @bp.get("/api/user/plans")
@@ -506,19 +553,32 @@ def claim_device():
     code = str(d.get("claim_code") or "").strip().upper()
     code = re.sub(r"[^A-Z0-9]", "", code)
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
-    # Rate limit attempts
-    recent = db.execute(
+    uid = g.user["id"]
+    # Strict rate limits (6-char codes): per IP, per account, overall.
+    ip_n = db.execute(
         "SELECT COUNT(*) FROM device_claim_attempts WHERE ip=%s AND created_at > NOW() - INTERVAL '15 minutes'",
         (ip,), fetch="one",
     )
-    if recent and recent[0] >= 20:
-        return _json_error("Too many claim attempts. Wait 15 minutes.", 429)
-    if len(code) < 8:
+    if ip_n and ip_n[0] >= 12:
+        return _json_error("Too many claim attempts from this network. Wait 15 minutes.", 429)
+    user_n = db.execute(
+        "SELECT COUNT(*) FROM device_claim_attempts WHERE user_id=%s AND created_at > NOW() - INTERVAL '15 minutes'",
+        (uid,), fetch="one",
+    )
+    if user_n and user_n[0] >= 8:
+        return _json_error("Too many claim attempts on this account. Wait 15 minutes.", 429)
+    all_n = db.execute(
+        "SELECT COUNT(*) FROM device_claim_attempts WHERE created_at > NOW() - INTERVAL '15 minutes'",
+        fetch="one",
+    )
+    if all_n and all_n[0] >= 200:
+        return _json_error("Claim temporarily unavailable. Try again later.", 429)
+    if len(code) != 6:
         db.execute(
-            "INSERT INTO device_claim_attempts (product_id, claim_code_hint, ip, ok) VALUES (%s,%s,%s,FALSE)",
-            (pid or None, code[:4], ip),
+            "INSERT INTO device_claim_attempts (product_id, claim_code_hint, ip, user_id, ok) VALUES (%s,%s,%s,%s,FALSE)",
+            (pid or None, code[:4], ip, uid),
         )
-        return _json_error("Claim code required (Device ID alone cannot claim)")
+        return _json_error("Enter the 6-character claim code (Device ID alone cannot claim)")
 
     code_hash = db.hashlib_sha(code)
     row = None
@@ -540,12 +600,12 @@ def claim_device():
             args = (code_hash, pid)
         row = db.execute(q, args, fetch="one")
     db.execute(
-        "INSERT INTO device_claim_attempts (product_id, claim_code_hint, ip, ok) VALUES (%s,%s,%s,%s)",
-        (pid or (row[0] if row else None), code[:4], ip, bool(row)),
+        "INSERT INTO device_claim_attempts (product_id, claim_code_hint, ip, user_id, ok) VALUES (%s,%s,%s,%s,%s)",
+        (pid or (row[0] if row else None), code[:4], ip, uid, bool(row)),
     )
     if not row:
         return _json_error("Wrong claim code or Device ID", 404)
-    if row[2] and row[2] != g.user["id"]:
+    if row[2] and row[2] != uid:
         return _json_error("Device already linked to another account", 409)
 
     plan = db.plan_row()
@@ -556,14 +616,44 @@ def claim_device():
         trial_ends = _now() + timedelta(days=trial_days)
         trial_used = True
 
+    # Apply owner location to device settings when available.
+    settings_extra = {}
+    if g.user.get("lat") is not None and g.user.get("lon") is not None:
+        settings_extra = {
+            "latitude": float(g.user["lat"]),
+            "longitude": float(g.user["lon"]),
+            "timezone": g.user.get("timezone") or "",
+            "method": g.user.get("prayer_method") or "",
+        }
+
     db.execute(
         """UPDATE devices_meta SET owner_user_id=%s, claimed_at=COALESCE(claimed_at,NOW()),
            trial_used=%s, trial_ends_at=COALESCE(trial_ends_at,%s) WHERE product_id=%s""",
-        (g.user["id"], trial_used, trial_ends, row[0]),
+        (uid, trial_used, trial_ends, row[0]),
     )
+    if settings_extra:
+        try:
+            meta = db.execute(
+                "SELECT settings_json, config_version FROM devices_meta WHERE product_id=%s",
+                (row[0],), fetch="one",
+            )
+            cur = json.loads(meta[0] or "{}") if meta else {}
+            for k, v in settings_extra.items():
+                if v != "" and v is not None:
+                    cur[k] = v
+            ver = int((meta[1] if meta else 1) or 1) + 1
+            db.execute(
+                "UPDATE devices_meta SET settings_json=%s, config_version=%s WHERE product_id=%s",
+                (json.dumps(cur), ver, row[0]),
+            )
+        except Exception:
+            current_app.logger.exception("claim location sync failed")
     db.execute("DELETE FROM device_temp_claims WHERE product_id=%s", (row[0],))
-    db.audit(f"user:{g.user['id']}", "claim_device", row[0])
-    return jsonify(ok=True, device={"id": row[0], "name": row[1], "trial_ends_at": trial_ends.isoformat() if trial_ends else None})
+    db.audit(f"user:{uid}", "claim_device", row[0])
+    return jsonify(ok=True, device={
+        "id": row[0], "name": row[1],
+        "trial_ends_at": trial_ends.isoformat() if trial_ends else None,
+    })
 
 
 @bp.patch("/api/user/devices/<pid>")
@@ -619,9 +709,20 @@ def unlink_device(pid):
             pp.cancel_subscription(billing.payment_mode(), sub[0], "Device unlinked")
         except Exception:
             current_app.logger.exception("paypal cancel on unlink")
+    code = db.new_claim_code()
     db.execute(
-        "UPDATE devices_meta SET owner_user_id=NULL WHERE product_id=%s AND owner_user_id=%s",
-        (pid, g.user["id"]),
+        """UPDATE devices_meta SET owner_user_id=NULL,
+           claim_code_hash=%s, claim_code_hint=%s
+           WHERE product_id=%s AND owner_user_id=%s""",
+        (db.hashlib_sha(code), code[:4] + "…", pid, g.user["id"]),
+    )
+    db.execute(
+        """INSERT INTO device_temp_claims (product_id, code_hash, code_plain, expires_at)
+           VALUES (%s,%s,%s,NOW()+INTERVAL '10 minutes')
+           ON CONFLICT (product_id) DO UPDATE
+           SET code_hash=EXCLUDED.code_hash, code_plain=EXCLUDED.code_plain,
+               expires_at=EXCLUDED.expires_at""",
+        (pid, db.hashlib_sha(code), code),
     )
     db.execute(
         "UPDATE subscriptions SET status='cancelled', cancel_at_period_end=TRUE WHERE product_id=%s AND status='active'",

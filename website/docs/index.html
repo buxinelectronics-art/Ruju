@@ -4,6 +4,23 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Admin Dashboard</title>
+<script>
+/* Claim QR lands on site root (?c=CODE). Forward into the PWA; keep admin when no claim. */
+(function () {
+  try {
+    var q = new URLSearchParams(location.search);
+    var c = (q.get("c") || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (c) {
+      sessionStorage.setItem("ruju_claim_code", c);
+      location.replace("app/#/add?code=" + encodeURIComponent(c));
+      return;
+    }
+    if (q.get("g") === "pro" || q.get("s") === "1") {
+      location.replace("app/#/subscribe");
+    }
+  } catch (e) {}
+})();
+</script>
 <style>
   body { font-family: system-ui, sans-serif; max-width: 640px; margin: auto; padding: 14px; }
   input, textarea, select, button { box-sizing: border-box; font: inherit; padding: 9px; margin: 4px 0; }
@@ -465,6 +482,7 @@ async function loadDeviceOwnerPanel(pid, box) {
       box.appendChild(el("p", { text: "Name: " + (info.owner_name || "—") }));
       box.appendChild(el("p", { text: "Email: " + (info.owner_email || "—") }));
       box.appendChild(el("p", { text: "Country: " + (info.owner_country || "—") }));
+      box.appendChild(el("p", { text: "City: " + (info.owner_city || "—") }));
       box.appendChild(el("p", { text: "Address: " + (info.owner_address || "—") }));
       box.appendChild(el("p", { class: "hint", text: "User #" + info.owner_user_id }));
     } else {
@@ -1300,6 +1318,7 @@ async function openUserModal(uid) {
   box.appendChild(el("p", { text: "Name: " + (u.name || "—") }));
   box.appendChild(el("p", { text: "Email: " + (u.email || "—") }));
   box.appendChild(el("p", { text: "Country: " + (u.country || "—") }));
+  box.appendChild(el("p", { text: "City: " + (u.city || "—") }));
   box.appendChild(el("p", { text: "Address: " + (u.address || "—") }));
   box.appendChild(el("p", { class: "hint", text: "Created " + fmtIso(u.created_at) }));
   box.appendChild(el("h3", { text: "Devices" }));

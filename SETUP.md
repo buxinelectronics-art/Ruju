@@ -17,7 +17,10 @@ business country **GM**, trial **7 days**, Modem Pay **GMD 150 / 1500**, PayPal 
 | `ADMIN_PASSWORD` | Admin dashboard password |
 | `SECRET_KEY` | Encrypts OpenAI key at rest |
 | `DATABASE_URL` | Neon Postgres (users, devices_meta, orders, payments, Pro content) |
-| `PUBLIC_URL` | This app’s HTTPS URL, **no trailing slash** (e.g. `https://ruju-xxxx.onrender.com`) |
+| `PUBLIC_URL` | Render API HTTPS URL, **no trailing slash** — webhooks + API only |
+| `APP_URL` | PWA on GitHub Pages, e.g. `https://buxinelectronics-art.github.io/Ruju/app` |
+| `SITE_URL` | optional site root for claim QR (default `https://buxinelectronics-art.github.io/Ruju`) |
+| `FRONTEND_ORIGIN` | `https://buxinelectronics-art.github.io` (CORS; no path) |
 | `PAYMENT_MODE` | `test` (default) or `live` — never switch to live from this checklist |
 
 ### GitHub / content
@@ -44,10 +47,10 @@ Without SMTP, verify/reset links are logged on the server only.
 ### Google Sign-In
 
 1. Google Cloud Console → APIs → OAuth client (Web).
-2. Authorized JavaScript origins: your `PUBLIC_URL` and GitHub Pages if needed.
-3. Authorized redirect URIs: `PUBLIC_URL` (GIS uses popup/token; origin must match).
-4. Set `GOOGLE_CLIENT_ID` on Render to the Web client ID.
-5. Server verifies ID tokens with Google `tokeninfo` and checks `aud`.
+2. Authorized JavaScript origins: **`https://buxinelectronics-art.github.io`** (required for the Pages app).
+3. Set `GOOGLE_CLIENT_ID` on Render to the Web client ID.
+4. Server verifies ID tokens with Google `tokeninfo` and checks `aud`.
+5. Auth uses **Bearer / X-Ruju-Session** headers (not cross-site cookies).
 
 ### Modem Pay (GMD prepaid)
 
@@ -90,59 +93,70 @@ Cloudinary / S3 env vars unchanged from before.
 
 ## User app (PWA) — GitHub Pages frontend
 
+- **Site root / Admin:** https://buxinelectronics-art.github.io/Ruju/
 - **App (frontend):** https://buxinelectronics-art.github.io/Ruju/app/
 - **API (backend):** `PUBLIC_URL` on Render (e.g. `https://ruju-zxb0.onrender.com`)
 - Set on Render:
   - `APP_URL=https://buxinelectronics-art.github.io/Ruju/app`
-  - `FRONTEND_ORIGIN=https://buxinelectronics-art.github.io` (exact Origin, no path)
+  - `SITE_URL=https://buxinelectronics-art.github.io/Ruju` (optional; this is the default)
+  - `FRONTEND_ORIGIN=https://buxinelectronics-art.github.io`
   - `PUBLIC_URL=https://ruju-zxb0.onrender.com`
-- Claim short links stay on Render for short QR: `PUBLIC_URL/c/<CLAIM_CODE>` → redirects to the GitHub app with `?code=`
-- Sign-in silently retries while Render wakes (no “sleeping” message)
-- Google Sign-In: add `https://buxinelectronics-art.github.io` as an authorized JavaScript origin
-- Legal drafts: under `website/docs/app/legal/` on GitHub Pages
+- **Claim QR (53 chars, QR v3 L):** `https://buxinelectronics-art.github.io/Ruju/?c=XXXXXX`  
+  (6-character code). Root page forwards `?c=` into the app and keeps the code through sign-up. Admin still loads when `?c=` is absent.
+- Legacy Render `/c/CODE` redirects to the same GitHub `?c=` URL.
+- Auth: session token in `Authorization` / `X-Ruju-Session` (no cross-site cookies).
+- Sign-in silently retries while Render wakes.
+- Google Sign-In: authorized JS origin `https://buxinelectronics-art.github.io`
+- City list: `app/data/cities.json` (GeoNames CC BY 4.0 subset)
+- Legal drafts: `website/docs/app/legal/`
 
 ## Admin (GitHub Pages)
 
-- UI: `https://buxinelectronics-art.github.io/Ruju/`
-- Point API base at your Render URL (existing setting in the page).
-- New tabs: **Users**, **Payments**. Device **View** shows owner, claim QR, grant/revoke Pro.
+- UI: `https://buxinelectronics-art.github.io/Ruju/` (same root; claim QR does not break it)
+- Tabs: Devices, Users, Billing, Subscriptions, Payments, Analysis, Audit, …
+- Device **View**: owner, claim QR (GitHub `?c=`), regen, unlink (new claim), grant/revoke Pro
+- Users: modal profile + devices; delete user
 
 ## Neon migration
 
-On first boot with `DATABASE_URL`, schema is created and existing devices from the JSON `store` blob are imported into `devices_meta` **keeping token hashes**. Claim codes for migrated devices are written once to `audit_log` (`migrate_claim`) so admin can recover them; regenerate from admin for printed labels.
+On first boot with `DATABASE_URL`, schema is created and existing devices from the JSON `store` blob are imported into `devices_meta` **keeping token hashes**. Claim codes for migrated devices are written once to `audit_log` (`migrate_claim`); regenerate from admin for printed labels. Additive columns (`city`, claim `user_id`, …) are applied with `ALTER … IF NOT EXISTS`.
 
 ## Firmware
 
-- Open `QuranPlayerV7/QuranPlayerV7.ino` (+ `huruf_bitmaps.h`, QR sources if present)
+- Open `QuranPlayerV7/QuranPlayerV7.ino` (+ `huruf_bitmaps.h`, QR sources)
 - Board: ESP32-C3, **Huge APP**, USB CDC On Boot Enabled
 - Libraries: U8g2, arduino-libhelix (+ QRCode vendor files)
 - Set `PRODUCT_ID` / `DEVICE_TOKEN` / `BACKEND_HOST`
-- Pro: AI / Hadith / Q&A gated; Free features work offline; cached Pro ≤ 3 days
+- Onboarding: Wi‑Fi → claim QR (poll 5 s) → Connected → Home; unlink returns to claim
+- Pro: AI / Hadith / Q&A only (“Go Pro”); **Ustaz is free**; cached Pro ≤ 3 days
+- Settings → Device Info (ID, claim, link, plan, Show QR)
 
 ## Test checklist (keep `PAYMENT_MODE=test`)
 
-- [ ] Register, email verify (or SMTP log), password reset
-- [ ] Google Sign-In → complete country/address
-- [ ] Admin add device → note claim code + QR URL
-- [ ] Claim with Device ID + claim code; reject Device ID alone; reject wrong code; rate limit
-- [ ] Temp claim from device hello QR (10 min)
-- [ ] Trial once per device; second claim no second trial
-- [ ] Subscribe Modem Pay test → webhook `charge.succeeded` unlocks Pro (return page alone does not)
-- [ ] Duplicate webhook ignored; bad `x-modem-signature` rejected
-- [ ] PayPal sandbox subscribe → activated / sale completed unlocks Pro
-- [ ] Bad PayPal signature rejected; foreign `app` metadata ignored
-- [ ] Renew early (Modem) extends expiry; cancel keeps access until period end
-- [ ] Refund / reverse removes or marks paid access per handler
-- [ ] Device: Pro lock screen + QR; KEY3 poll; KEY4 back; unlock without reboot
-- [ ] Unpaid AI/Hadith/Q&A → `pro_required`
-- [ ] Free: Quran, Ustaz, Adhan, Huruf, Songs, Wi-Fi still work with server down
-- [ ] Admin Users / Payments / CSV / audit / grant-revoke Pro / unlink
+- [ ] Register with country/city/address; email verify; password reset
+- [ ] Google Sign-In → complete city profile
+- [ ] QR `…/Ruju/?c=CODE` opens app (not admin); code survives signup
+- [ ] Admin add device → 6-char claim + GitHub QR URL (53 chars)
+- [ ] Claim with code; reject Device ID alone; reject wrong code; IP/account/global rate limit
+- [ ] Device hello temp claim QR; poll unlocks when claimed
+- [ ] Trial once per device
+- [ ] After claim: Go Pro / Not now
+- [ ] No linked device → only Connect / Add (not full app)
+- [ ] Modem Pay test → webhook unlocks Pro (return page alone does not)
+- [ ] Bad Modem signature rejected; duplicate ignored
+- [ ] PayPal sandbox subscribe → activated unlocks Pro
+- [ ] Bad PayPal signature / foreign `app` ignored
+- [ ] Renew / cancel / unlink regenerates claim; device returns to claim screen
+- [ ] Pro lock: AI/Hadith/Q&A; Ustaz never locked; KEY3/KEY4; unlock live
+- [ ] Free features offline when previously linked
+- [ ] Admin Users modal/delete; Billing/Subscriptions/Payments/Analysis/Audit pages
 - [ ] Account deletion blocked until renewals cancelled
 
 ## Could not test from this environment
 
 - Live Modem Pay / live PayPal (do **not** switch `PAYMENT_MODE` to live here)
-- Real SMTP delivery and Google OAuth consent on your domain
-- Physical ESP32 button/QR scan and OLED QR readability
+- Real SMTP delivery and Google OAuth on your phone
+- Physical ESP32 OLED QR scan on iPhone/Android
 - End-to-end webhook delivery until secrets + webhook URLs are set on Render
-- Exhaustive duplicate/refund matrix against provider sandboxes without your test keys
+- Exhaustive sandbox refund/reversal matrix without your test keys
+- Full iPhone Safari + Android Chrome payment-return walkthrough (Pages + Render cold start)

@@ -80,7 +80,7 @@
  #define BACKEND_HOST "ruju-zxb0.onrender.com"   // no https://, no slash
  #define PRODUCT_ID   "QP-F25ABFFA"
  #define DEVICE_TOKEN "owDMt4bJ-o9EkX7l37tgMX8nd_7kMt_s8UCP8GDNm80"
- #define FW_VERSION   "7.4"
+ #define FW_VERSION   "7.5"
  // Default content site (dashboard can override per device). No trailing slash.
  #define CONTENT_BASE_URL "https://buxinelectronics-art.github.io/Ruju"
  #define CONTENT_SURAH 255          // Clip.surah for GitHub Pages / content MP3s
@@ -138,6 +138,7 @@ static const uint32_t HELLO_MS       = 300000;             // check in every 5 m
  static const uint32_t TLS_HEAP_MIN   = 55000;              // free heap before a TLS handshake
  static const uint32_t PRO_MAX_AGE_S  = 3UL * 86400UL;      // cached Pro max age (3 days)
  static const uint32_t PRO_POLL_MS    = 15000;              // Pro lock screen re-check
+ static const uint32_t CLAIM_POLL_MS  = 5000;               // claim / link check-in
 
 // =====================================================================
 //                              QURAN DATA
@@ -291,7 +292,8 @@ struct Download {
  enum Screen : uint8_t {
    SCR_HOME = 0, SCR_PLAYER = 1, SCR_AYAHS = 2, SCR_SETTINGS = 3, SCR_AI = 4,
    SCR_ADHAN = 5, SCR_HURUF = 6, SCR_HADITH = 7, SCR_QA = 8, SCR_SONGS = 9,
-   SCR_PRO = 10
+   SCR_PRO = 10, SCR_CLAIM = 11, SCR_CLAIM_WAIT = 12, SCR_LINKED = 13,
+   SCR_DEVINFO = 14, SCR_DEVQR = 15
  };
 enum PlayMode : uint8_t { MODE_SURAH = 0, MODE_AYAH = 1 };
 enum BootPhase : uint8_t { BOOT_WIFI, BOOT_BISMILLAH, BOOT_DONE };
@@ -341,7 +343,11 @@ static uint8_t ringBuf[RING_SIZE];
  // Pro (AI / Hadith / Q&A) — online is source of truth; cache max 3 days
  static volatile bool proCached = false;
  static uint32_t proCachedEpoch = 0;          // unix time, or uptime-sec if no NTP
- static char claimUrl[72] = "";               // short /c/CODE URL for QR
+ static char claimUrl[72] = "";               // CONTENT_BASE_URL/?c=CODE (or claim_url)
+ static char claimCode[8] = "";               // 6-char claim code
+ static char planName[8] = "free";            // free / pro
+ static char subscribeUrl[72] = "";           // Pro subscribe QR target
+ static volatile bool deviceLinked = false;   // persisted; free features OK if server down
  static ProFeat proPending = PF_NONE;
  static volatile bool proPollWant = false;
  static volatile int8_t proPollResult = 0;    // 0 idle, 1 pro, -1 free, -2 error
@@ -349,9 +355,20 @@ static uint8_t ringBuf[RING_SIZE];
  static bool proNeedNow = false;
  static uint32_t proLastPollMs = 0;
  static volatile bool proRequiredFlag = false; // AI/content 402 -> UI lock screen
+ static volatile bool claimNeedNow = false;
+ static volatile int8_t claimHelloResult = 0; // 0 idle, 1 linked, -1 unlinked, -2 error
+ static uint32_t claimLinkedAt = 0;
+ static uint32_t claimLastPollMs = 0;
  static void openProGate(ProFeat f);
  static void tryOpenPro(ProFeat f);
  static void proPollUi();
+ static void claimPollUi();
+ static void linkSavePrefs();
+ static void buildClaimUrlFromCode();
+ static void fillSubscribeQrUrl(char* out, size_t n);
+ static void fillDeviceQrUrl(char* out, size_t n);
+ static bool requireLinkedOrClaim();
+ void finishBoot();
  
  // Adhan auto-play runtime (Phase 2)
  enum AdhanRun : uint8_t { AR_IDLE = 0, AR_WAIT_AI = 1, AR_PLAYING = 2, AR_BEEP = 3, AR_HOLD = 4 };
@@ -1886,12 +1903,51 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    return false;
  }
  
+ static void buildClaimUrlFromCode() {
+   if (!claimCode[0]) return;
+   snprintf(claimUrl, sizeof(claimUrl), "%s/?c=%s", CONTENT_BASE_URL, claimCode);
+ }
+ 
+ static void fillSubscribeQrUrl(char* out, size_t n) {
+   if (!out || n == 0) return;
+   if (subscribeUrl[0]) snprintf(out, n, "%s", subscribeUrl);
+   else snprintf(out, n, "%s/?g=pro", CONTENT_BASE_URL);
+ }
+ 
+ static void fillDeviceQrUrl(char* out, size_t n) {
+   if (!out || n == 0) return;
+   if (!deviceLinked) {
+     if (claimUrl[0]) snprintf(out, n, "%s", claimUrl);
+     else if (claimCode[0]) {
+       buildClaimUrlFromCode();
+       snprintf(out, n, "%s", claimUrl);
+     } else out[0] = 0;
+     return;
+   }
+   fillSubscribeQrUrl(out, n);
+ }
+ 
+ static void linkSavePrefs() {
+   Preferences p;
+   if (!p.begin("pro", false)) return;
+   p.putBool("linked", (bool)deviceLinked);
+   p.putString("code", claimCode);
+   p.putString("plan", planName);
+   p.putString("sub", subscribeUrl);
+   p.putString("claim", claimUrl);
+   p.end();
+ }
+ 
  static void proSavePrefs() {
    Preferences p;
    if (!p.begin("pro", false)) return;
    p.putBool("ok", (bool)proCached);
    p.putULong("at", proCachedEpoch);
    p.putString("claim", claimUrl);
+   p.putBool("linked", (bool)deviceLinked);
+   p.putString("code", claimCode);
+   p.putString("plan", planName);
+   p.putString("sub", subscribeUrl);
    p.end();
  }
  
@@ -1900,9 +1956,17 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    if (!p.begin("pro", true)) return;
    proCached = p.getBool("ok", false);
    proCachedEpoch = p.getULong("at", 0);
+   deviceLinked = p.getBool("linked", false);
    String c = p.getString("claim", "");
+   String code = p.getString("code", "");
+   String plan = p.getString("plan", "free");
+   String sub = p.getString("sub", "");
    p.end();
    snprintf(claimUrl, sizeof(claimUrl), "%s", c.c_str());
+   snprintf(claimCode, sizeof(claimCode), "%s", code.c_str());
+   snprintf(planName, sizeof(planName), "%s", plan.c_str());
+   snprintf(subscribeUrl, sizeof(subscribeUrl), "%s", sub.c_str());
+   if (!claimUrl[0] && claimCode[0]) buildClaimUrlFromCode();
    if (!proCacheValid()) proCached = false;
  }
  
@@ -1916,14 +1980,65 @@ static int jsonInt(const char* json, const char* key, int fallback) {
  
  static void proApplyHelloBody() {
    int pro = jsonInt(aiBody, "\"pro\"", -1);
-   char curl[72];
-   if (jsonFind(aiBody, "claim_url", curl, sizeof(curl))) {
-     if (strcmp(claimUrl, curl) != 0) {
-       snprintf(claimUrl, sizeof(claimUrl), "%s", curl);
-       proSavePrefs();
+   int linked = jsonInt(aiBody, "\"linked\"", -1);
+   bool prefsDirty = false;
+   bool wasLinked = deviceLinked;
+ 
+   char code[8];
+   if (jsonFind(aiBody, "claim_code", code, sizeof(code)) && code[0]) {
+     code[6] = 0;   // keep 6-char claim codes
+     if (strcmp(claimCode, code) != 0) {
+       snprintf(claimCode, sizeof(claimCode), "%s", code);
+       prefsDirty = true;
+     }
+     char built[72];
+     snprintf(built, sizeof(built), "%s/?c=%s", CONTENT_BASE_URL, claimCode);
+     if (strcmp(claimUrl, built) != 0) {
+       snprintf(claimUrl, sizeof(claimUrl), "%s", built);
+       prefsDirty = true;
+     }
+   } else {
+     char curl[72];
+     if (jsonFind(aiBody, "claim_url", curl, sizeof(curl)) && curl[0]) {
+       if (strcmp(claimUrl, curl) != 0) {
+         snprintf(claimUrl, sizeof(claimUrl), "%s", curl);
+         prefsDirty = true;
+       }
      }
    }
+ 
+   char sub[72];
+   if (jsonFind(aiBody, "subscribe_url", sub, sizeof(sub)) && sub[0]) {
+     if (strcmp(subscribeUrl, sub) != 0) {
+       snprintf(subscribeUrl, sizeof(subscribeUrl), "%s", sub);
+       prefsDirty = true;
+     }
+   }
+ 
+   char plan[8];
+   if (jsonFind(aiBody, "plan", plan, sizeof(plan)) && plan[0]) {
+     if (strcmp(planName, plan) != 0) {
+       snprintf(planName, sizeof(planName), "%s", plan);
+       prefsDirty = true;
+     }
+   } else if (pro >= 0) {
+     const char* pn = (pro != 0) ? "pro" : "free";
+     if (strcmp(planName, pn) != 0) {
+       snprintf(planName, sizeof(planName), "%s", pn);
+       prefsDirty = true;
+     }
+   }
+ 
+   if (linked >= 0) {
+     deviceLinked = (linked != 0);
+     if (deviceLinked != wasLinked) prefsDirty = true;
+     if (deviceLinked && !wasLinked) claimHelloResult = 1;
+     else if (!deviceLinked) claimHelloResult = -1;
+   }
+ 
+   if (prefsDirty) linkSavePrefs();
    if (pro >= 0) proSet(pro != 0);
+   else if (prefsDirty) proSavePrefs();
  }
  
  static void proStatusFetch(uint32_t gen) {
@@ -1948,7 +2063,11 @@ static void helloStep() {
   bool idle = !sh.active && !sh.ai.open;
   uint32_t gen = sh.ai.gen;
   unlockSh();
-  if (!idle || WiFi.status() != WL_CONNECTED || millis() - last < wait) return;
+  if (!idle || WiFi.status() != WL_CONNECTED) return;
+  bool force = claimNeedNow;
+  uint32_t need = (!deviceLinked || force) ? CLAIM_POLL_MS : wait;
+  if (!force && millis() - last < need) return;
+  claimNeedNow = false;
   client.stop();
   helloRunning = true;
   int code = aiOpenRequest(gen, "/api/device/hello", "application/json", 2) && aiSend(gen, "{}", 2)
@@ -1956,9 +2075,14 @@ static void helloStep() {
   helloRunning = false;
   aiClient.stop();
   last = millis();
-  wait = (code == 200) ? HELLO_MS : 60000;
-  if (code != 200) { LOGF("hello failed: %d\n", code); return; }
-   proApplyHelloBody();                 // always refresh Pro / claim_url
+  if (code != 200) {
+    LOGF("hello failed: %d\n", code);
+    if (!deviceLinked) claimHelloResult = -2;
+    wait = deviceLinked ? 60000UL : CLAIM_POLL_MS;
+    return;
+  }
+  wait = deviceLinked ? HELLO_MS : CLAIM_POLL_MS;
+   proApplyHelloBody();                 // always refresh Pro / claim / link
   uint32_t v = (uint32_t)jsonInt(aiBody, "\"config_version\"", 0);
    if (v == 0) v = 1;
    if (v == version && version != 0) return;     // apply only when changed
@@ -2576,7 +2700,7 @@ Screen screen = SCR_HOME;
 Screen prevScreen = SCR_HOME;
  int homeSel = 0;   // 0 Quran .. 7 Settings
  int homeTop = 0;   // first visible home row
-int setSel = 0;    // 0 Reciter, 1 Volume
+int setSel = 0;    // 0 Reciter, 1 Volume, 2 Device Info
  static const int HOME_COUNT = 8;
  static const int HOME_VISIBLE = 4;
  static const char* const HOME_LABELS[8] = {
@@ -2788,12 +2912,18 @@ void drawBootSplash() {
   drawMosque(12, 14);
   u8g2.setFont(u8g2_font_6x10_tr);
   u8g2.drawStr(31, 14, "Quran Player");
-  txtC(30, status);
-  char rb[28];
-  snprintf(rb, sizeof(rb), "Reset: %s", bootReason);
-  u8g2.setFont(u8g2_font_5x7_tr);
-  txtC(44, rb);
-  drawFooter(nullptr, "Back = skip", nullptr);
+  if (WiFi.status() != WL_CONNECTED) {
+    txtC(28, "Connect your device");
+    txtC(40, "to Wi-Fi");
+    drawFooter(nullptr, "OK Setup", nullptr);
+  } else {
+    txtC(30, status);
+    char rb[28];
+    snprintf(rb, sizeof(rb), "Reset: %s", bootReason);
+    u8g2.setFont(u8g2_font_5x7_tr);
+    txtC(44, rb);
+    drawFooter(nullptr, nullptr, nullptr);
+  }
 }
 
  // ---------------- HOME (scrolling menu) ----------------
@@ -3326,18 +3456,74 @@ static char (&qaAnswer)[1504] = hadithText;
  
  void drawPro() {
    u8g2.setFont(u8g2_font_6x10_tr);
-   txtC(0, "This is for Pro");
-   if (proChecking && !claimUrl[0]) {
+   txtC(0, "Go Pro");
+   char url[80];
+   fillSubscribeQrUrl(url, sizeof(url));
+   if (proChecking && !url[0]) {
      txtC(28, "Checking...");
    } else {
-     char url[80];
-     if (claimUrl[0]) snprintf(url, sizeof(url), "%s", claimUrl);
-     else snprintf(url, sizeof(url), "https://buxinelectronics-art.github.io/Ruju/app/#/subscribe");
      drawProQr(url);
      u8g2.setFont(u8g2_font_5x7_tr);
      txtC(46, proChecking ? "Checking..." : "Scan to subscribe");
    }
    drawFooter("<Back", "OK Check", nullptr);
+ }
+ 
+ void drawClaim() {
+   u8g2.setFont(u8g2_font_6x10_tr);
+   txtC(0, "Scan to connect");
+   char url[80];
+   fillDeviceQrUrl(url, sizeof(url));
+   if (url[0]) drawProQr(url);
+   else txtC(28, "Getting code...");
+   u8g2.setFont(u8g2_font_5x7_tr);
+   if (claimCode[0]) {
+     char line[20];
+     snprintf(line, sizeof(line), "Code %s", claimCode);
+     txtC(46, line);
+   } else {
+     txtC(46, "Waiting...");
+   }
+   drawFooter(nullptr, "OK Check", nullptr);
+ }
+ 
+ void drawClaimWait() {
+   u8g2.setFont(u8g2_font_6x10_tr);
+   txtC(22, "Please wait");
+   txtC(36, "Connecting...");
+   drawFooter(nullptr, "OK Retry", nullptr);
+ }
+ 
+ void drawLinked() {
+   u8g2.setFont(u8g2_font_6x10_tr);
+   txtC(28, "Connected");
+   drawFooter(nullptr, nullptr, nullptr);
+ }
+ 
+ void drawDevInfo() {
+   drawStatusBar();
+   u8g2.setFont(u8g2_font_5x7_tr);
+   char line[40];
+   snprintf(line, sizeof(line), "ID %s", PRODUCT_ID);
+   u8g2.drawStr(0, 12, line);
+   snprintf(line, sizeof(line), "Claim %s", claimCode[0] ? claimCode : "-");
+   u8g2.drawStr(0, 22, line);
+   snprintf(line, sizeof(line), "Link %s", deviceLinked ? "yes" : "no");
+   u8g2.drawStr(0, 32, line);
+   snprintf(line, sizeof(line), "Plan %s", planName[0] ? planName : (proCached ? "pro" : "free"));
+   u8g2.drawStr(0, 42, line);
+   drawFooter("<Back", "OK Show QR", nullptr);
+ }
+ 
+ void drawDevQr() {
+   u8g2.setFont(u8g2_font_6x10_tr);
+   txtC(0, deviceLinked ? "Go Pro" : "Scan to connect");
+   char url[80];
+   fillDeviceQrUrl(url, sizeof(url));
+   drawProQr(url);
+   u8g2.setFont(u8g2_font_5x7_tr);
+   txtC(46, deviceLinked ? "Subscribe" : (claimCode[0] ? claimCode : ""));
+   drawFooter("<Back", nullptr, nullptr);
  }
  
  void drawHadith() {
@@ -3579,11 +3765,14 @@ void drawSettings() {
   u8g2.drawStr(123 - u8g2.getStrWidth(buf), y + 1, buf);
 
   y = 44;
-  u8g2.drawStr(5, y + 1, "WiFi");
+  if (setSel == 2) u8g2.drawRFrame(0, y, 128, 10, 3);
+  u8g2.drawStr(5, y + 1, "Device Info");
   const char* ws = (WiFi.status() == WL_CONNECTED) ? "Online" : "Offline";
-  u8g2.drawStr(123 - u8g2.getStrWidth(ws), y + 1, ws);
+  u8g2.setFont(u8g2_font_5x7_tr);
+  u8g2.drawStr(123 - u8g2.getStrWidth(ws), y + 2, ws);
+  u8g2.setFont(u8g2_font_6x10_tr);
 
-  drawFooter("<Back", "1/2 change", "OK Row");
+  drawFooter("<Back", "1/2 change", setSel == 2 ? "OK Open" : "OK Row");
 }
 
 // ---------------- AI ----------------
@@ -3692,6 +3881,11 @@ void drawUI() {
       case SCR_QA:       drawQA();     break;
       case SCR_SONGS:    drawSongs();  break;
       case SCR_PRO:      drawPro();    break;
+      case SCR_CLAIM:    drawClaim();  break;
+      case SCR_CLAIM_WAIT: drawClaimWait(); break;
+      case SCR_LINKED:   drawLinked(); break;
+      case SCR_DEVINFO:  drawDevInfo(); break;
+      case SCR_DEVQR:    drawDevQr();  break;
     }
   }
   u8g2.sendBuffer();
@@ -3793,6 +3987,15 @@ void goScreen(Screen s) {
   goScreen(SCR_AI);
 }
  
+ static bool requireLinkedOrClaim() {
+   if (deviceLinked) return true;
+   if (screen != SCR_CLAIM && screen != SCR_CLAIM_WAIT && screen != SCR_LINKED)
+     goScreen(SCR_CLAIM);
+   claimNeedNow = true;
+   dirty = true;
+   return false;
+ }
+ 
  static void openProFeature(ProFeat f) {
    ProFeat feat = f;
    proPending = PF_NONE;
@@ -3813,7 +4016,9 @@ void goScreen(Screen s) {
  }
  
  // Prefer online check; if cache valid open immediately; else SCR_PRO.
+ // Ustaz must never call this.
  static void tryOpenPro(ProFeat f) {
+   if (!requireLinkedOrClaim()) return;
    if (WiFi.status() == WL_CONNECTED) {
      if (proCacheValid()) {
        openProFeature(f);
@@ -3824,6 +4029,47 @@ void goScreen(Screen s) {
    }
    if (proCacheValid()) openProFeature(f);
    else openProGate(f);
+ }
+ 
+ static void claimPollUi() {
+   if (claimHelloResult != 0) {
+     int8_t r = claimHelloResult;
+     claimHelloResult = 0;
+     if (r == 1 && deviceLinked) {
+       if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT) {
+         claimLinkedAt = millis();
+         goScreen(SCR_LINKED);
+       }
+       dirty = true;
+     } else if (r == -1 && !deviceLinked) {
+       if (screen != SCR_CLAIM) goScreen(SCR_CLAIM);
+       dirty = true;
+     } else if (r == -2 && !deviceLinked) {
+       if (screen == SCR_CLAIM || screen == SCR_HOME || screen == SCR_CLAIM_WAIT)
+         goScreen(SCR_CLAIM_WAIT);
+       dirty = true;
+     }
+   }
+ 
+   if (screen == SCR_LINKED && (millis() - claimLinkedAt >= 2000UL)) {
+     finishBoot();
+     return;
+   }
+ 
+   // Unlinked while on a normal screen (owner cleared link) → claim gate.
+   if (!deviceLinked && bootPhase == BOOT_DONE &&
+       screen != SCR_CLAIM && screen != SCR_CLAIM_WAIT && screen != SCR_LINKED &&
+       screen != SCR_DEVINFO && screen != SCR_DEVQR) {
+     goScreen(SCR_CLAIM);
+   }
+ 
+   if ((screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT) &&
+       WiFi.status() == WL_CONNECTED) {
+     if (claimNeedNow || (millis() - claimLastPollMs >= CLAIM_POLL_MS)) {
+       claimNeedNow = true;
+       claimLastPollMs = millis();
+     }
+   }
  }
  
  static void proPollUi() {
@@ -3910,6 +4156,16 @@ void goBack() {
      goScreen(SCR_HOME);
      return;
    }
+   if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT || screen == SCR_LINKED)
+     return;                                   // menu locked until linked
+   if (screen == SCR_DEVQR) {
+     goScreen(SCR_DEVINFO);
+     return;
+   }
+   if (screen == SCR_DEVINFO) {
+     goScreen(SCR_SETTINGS);
+     return;
+   }
    if (screen == SCR_QA && qaMode == QA_ITEM) {
      stopContentAudio();
      docCancel();
@@ -3989,7 +4245,9 @@ void finishBoot() {
    if (adhanResumeScreen == SCR_ADHAN || adhanResumeScreen == SCR_AI ||
        adhanResumeScreen == SCR_HURUF || adhanResumeScreen == SCR_HADITH ||
        adhanResumeScreen == SCR_QA || adhanResumeScreen == SCR_SONGS ||
-       adhanResumeScreen == SCR_PRO)
+       adhanResumeScreen == SCR_PRO || adhanResumeScreen == SCR_CLAIM ||
+       adhanResumeScreen == SCR_CLAIM_WAIT || adhanResumeScreen == SCR_LINKED ||
+       adhanResumeScreen == SCR_DEVINFO || adhanResumeScreen == SCR_DEVQR)
      adhanResumeScreen = SCR_PLAYER;
    adhanResumeWantPlay = session && !paused && surah >= 1 && surah <= 114;
  
@@ -4061,6 +4319,7 @@ void finishBoot() {
  
  static void adhanTick() {
    if (bootPhase != BOOT_DONE) return;
+   if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT || screen == SCR_LINKED) return;
  
    if (adhanRun == AR_BEEP) {
      lockSh(); uint8_t left = sh.beepLeft; unlockSh();
@@ -4204,19 +4463,42 @@ void handleKey(const KeyEvent& ev) {
   if (isRepeat && k != KEY1 && k != KEY2) return;
 
   if (bootPhase != BOOT_DONE) {
-    if (k == KEY4 || k == KEY5) finishBoot();
-    if (k == KEY5) openAI();
+    // No skip-to-Home. KEY3 retries Wi-Fi setup when still disconnected.
+    if (k == KEY3 && bootPhase == BOOT_WIFI && WiFi.status() != WL_CONNECTED)
+      runWifiSetup(true);                      // never returns
     return;
   }
+ 
+   if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT) {
+     if (k == KEY3) {
+       claimNeedNow = true;
+       claimLastPollMs = millis();
+       if (screen == SCR_CLAIM_WAIT) goScreen(SCR_CLAIM);
+       dirty = true;
+     }
+     return;                                   // menu locked
+   }
+   if (screen == SCR_LINKED) return;
  
    if (screen == SCR_PRO) {
      if (k == KEY4) { goBack(); return; }
      if (k == KEY3) { proNeedNow = true; proChecking = true; dirty = true; return; }
      return;                                   // ignore KEY5 / nav on lock screen
    }
+ 
+   if (screen == SCR_DEVINFO) {
+     if (k == KEY4) { goBack(); return; }
+     if (k == KEY3) { goScreen(SCR_DEVQR); return; }
+     return;
+   }
+   if (screen == SCR_DEVQR) {
+     if (k == KEY4) { goBack(); return; }
+     return;
+   }
 
   if (k == KEY4) { goBack(); return; }
   if (k == KEY5) {
+     if (!requireLinkedOrClaim()) return;
      if (adhanAlert) {                         // clear Adhan so AI does not overlap
        if (session) stopPlayback("Stopped");
        adhanRun = AR_IDLE;
@@ -4415,14 +4697,17 @@ void handleKey(const KeyEvent& ev) {
 
     case SCR_SETTINGS:
       if (k == KEY3) {
-        setSel ^= 1;
+        if (setSel == 2) goScreen(SCR_DEVINFO);
+        else setSel = (setSel + 1) % 3;
       } else if (setSel == 0) {
         reciterIdx = (reciterIdx + dir + RECITER_COUNT) % RECITER_COUNT;
-      } else {
+      } else if (setSel == 1) {
         volLevel += 0.05f * dir;
         if (volLevel < 0.05f) volLevel = 0.05f;
         if (volLevel > 1.0f) volLevel = 1.0f;
         playerVolume(volLevel);
+      } else {
+        setSel = (setSel + dir + 3) % 3;       // leave Device Info row without opening
       }
       dirty = true;
       break;
@@ -4537,20 +4822,31 @@ void loop() {
     do { handleKey(ev); } while (xQueueReceive(keyQueue, &ev, 0) == pdTRUE);
   }
 
-  // ---- boot: WiFi -> Bismillah -> Home ----
+  // ---- boot: WiFi -> (linked ? Bismillah -> Home : claim gate) ----
   if (bootPhase == BOOT_WIFI) {
     if (WiFi.status() == WL_CONNECTED && audioOk) {
-      bootPhase = BOOT_BISMILLAH;
-      playMode = MODE_AYAH;
-      surah = 1;
-      ayah = 1;
-      startPlayback();
-      status = "Bismillah...";
-    } else if (millis() - bootStart > BOOT_WIFI_MS || (!audioOk && millis() - bootStart > 3000)) {
-      bool noAudio = !audioOk;
-      if (!noAudio) runWifiSetup(true);        // saved Wi-Fi not reachable
-      finishBoot();
-      status = noAudio ? "No audio mem" : "No WiFi";
+      if (deviceLinked) {
+        bootPhase = BOOT_BISMILLAH;
+        playMode = MODE_AYAH;
+        surah = 1;
+        ayah = 1;
+        startPlayback();
+        status = "Bismillah...";
+      } else {
+        bootPhase = BOOT_DONE;
+        screen = prevScreen = SCR_CLAIM;
+        status = "Ready";
+        claimNeedNow = true;
+        claimLastPollMs = millis();
+        dirty = true;
+      }
+    } else if (!audioOk && millis() - bootStart > 3000) {
+      status = "No audio mem";
+      dirty = true;
+    } else if (millis() - bootStart > BOOT_WIFI_MS) {
+      // Stay on Wi-Fi-needed splash; KEY3 runs setup. Do not finishBoot/Home.
+      static bool wifiNeedShown = false;
+      if (!wifiNeedShown) { wifiNeedShown = true; status = "No WiFi"; dirty = true; }
     }
   }
 
@@ -4562,6 +4858,7 @@ void loop() {
    applyCloudSettings();
    adhanTick();
    contentPollDocs();
+   claimPollUi();
    proPollUi();
 
   if (bootPhase == BOOT_BISMILLAH && !session) finishBoot();
@@ -4592,7 +4889,8 @@ void loop() {
     else if (aiPhase == AI_LISTENED || aiPhase == AI_THINKING) period = 350;
   }
    if (screen == SCR_ADHAN || adhanAlert || adhanRun == AR_WAIT_AI) period = 500;
-   if (screen == SCR_PRO) period = 500;
+   if (screen == SCR_PRO || screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT ||
+       screen == SCR_LINKED) period = 500;
   if (dirty || now - lastDraw >= period) {
     dirty = false;
     lastDraw = now;

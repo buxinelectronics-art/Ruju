@@ -27,27 +27,29 @@ def users_list():
     q = str(request.args.get("q") or "").strip()
     if q:
         rows = db.execute(
-            """SELECT id,email,name,country,address,email_verified,created_at
+            """SELECT id,email,name,country,city,address,email_verified,created_at
                FROM app_users WHERE deleted_at IS NULL AND
-               (email ILIKE %s OR name ILIKE %s) ORDER BY id DESC LIMIT 100""",
-            (f"%{q}%", f"%{q}%"), fetch="all",
+               (email ILIKE %s OR name ILIKE %s OR city ILIKE %s) ORDER BY id DESC LIMIT 100""",
+            (f"%{q}%", f"%{q}%", f"%{q}%"), fetch="all",
         ) or []
     else:
         rows = db.execute(
-            """SELECT id,email,name,country,address,email_verified,created_at
+            """SELECT id,email,name,country,city,address,email_verified,created_at
                FROM app_users WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 100""",
             fetch="all",
         ) or []
     return jsonify(users=[{
-        "id": r[0], "email": r[1], "name": r[2], "country": r[3], "address": r[4],
-        "email_verified": bool(r[5]), "created_at": r[6].isoformat() if r[6] else None,
+        "id": r[0], "email": r[1], "name": r[2], "country": r[3], "city": r[4],
+        "address": r[5], "email_verified": bool(r[6]),
+        "created_at": r[7].isoformat() if r[7] else None,
     } for r in rows])
 
 
 @bp.get("/api/admin/users/<int:uid>")
 def user_detail(uid):
     row = db.execute(
-        "SELECT id,email,name,country,address,email_verified,created_at FROM app_users WHERE id=%s AND deleted_at IS NULL",
+        """SELECT id,email,name,country,city,address,email_verified,created_at,lat,lon,timezone
+           FROM app_users WHERE id=%s AND deleted_at IS NULL""",
         (uid,), fetch="one",
     )
     if not row:
@@ -60,8 +62,9 @@ def user_detail(uid):
     return jsonify(
         user={
             "id": row[0], "email": row[1], "name": row[2], "country": row[3],
-            "address": row[4], "email_verified": bool(row[5]),
-            "created_at": row[6].isoformat() if row[6] else None,
+            "city": row[4], "address": row[5], "email_verified": bool(row[6]),
+            "created_at": row[7].isoformat() if row[7] else None,
+            "lat": row[8], "lon": row[9], "timezone": row[10] or "",
         },
         devices=[{
             "id": d[0], "name": d[1], "plan": d[2],
@@ -188,7 +191,7 @@ def device_owner(pid):
     row = db.execute(
         """SELECT d.product_id,d.name,d.owner_user_id,d.claimed_at,d.plan,d.plan_expires_at,
                   d.trial_used,d.trial_ends_at,d.cancel_at_period_end,d.last_seen_at,d.claim_code_hint,
-                  u.email,u.name,u.country,u.address
+                  u.email,u.name,u.country,u.city,u.address
            FROM devices_meta d LEFT JOIN app_users u ON u.id=d.owner_user_id
            WHERE d.product_id=%s""",
         (pid,), fetch="one",
@@ -207,7 +210,8 @@ def device_owner(pid):
         "cancel_at_period_end": bool(row[8]),
         "last_seen_at": row[9].isoformat() if row[9] else None,
         "claim_code_hint": row[10],
-        "owner_email": row[11], "owner_name": row[12], "owner_country": row[13], "owner_address": row[14],
+        "owner_email": row[11], "owner_name": row[12], "owner_country": row[13],
+        "owner_city": row[14], "owner_address": row[15],
     }, payments=[{
         "id": p[0], "provider": p[1], "amount": float(p[2]), "currency": p[3], "status": p[4],
         "created_at": p[5].isoformat() if p[5] else None,
@@ -217,24 +221,45 @@ def device_owner(pid):
 @bp.post("/api/admin/devices/<pid>/claim-code")
 def regen_claim(pid):
     code = db.new_claim_code()
-    n = db.execute(
-        "UPDATE devices_meta SET claim_code_hash=%s, claim_code_hint=%s WHERE product_id=%s",
-        (db.hashlib_sha(code), code[:4] + "…", pid),
-    )
     exists = db.execute("SELECT 1 FROM devices_meta WHERE product_id=%s", (pid,), fetch="one")
     if not exists:
         return jsonify(error="Unknown device"), 404
-    pub = (billing.provider_status().get("public_url") or "").rstrip("/")
-    url = f"{pub}/c/{code}" if pub else f"/c/{code}"
+    db.execute(
+        "UPDATE devices_meta SET claim_code_hash=%s, claim_code_hint=%s WHERE product_id=%s",
+        (db.hashlib_sha(code), code[:4] + "…", pid),
+    )
+    # Refresh short-lived on-device QR code as well.
+    db.execute(
+        """INSERT INTO device_temp_claims (product_id, code_hash, code_plain, expires_at)
+           VALUES (%s,%s,%s,NOW()+INTERVAL '10 minutes')
+           ON CONFLICT (product_id) DO UPDATE
+           SET code_hash=EXCLUDED.code_hash, code_plain=EXCLUDED.code_plain,
+               expires_at=EXCLUDED.expires_at""",
+        (pid, db.hashlib_sha(code), code),
+    )
+    url = db.claim_qr_url(code)
     db.audit("admin", "regen_claim", pid)
     return jsonify(ok=True, claim_code=code, claim_url=url, qr_text=url)
 
 
 @bp.post("/api/admin/devices/<pid>/unlink")
 def admin_unlink(pid):
-    db.execute("UPDATE devices_meta SET owner_user_id=NULL WHERE product_id=%s", (pid,))
-    db.audit("admin", "unlink", pid)
-    return jsonify(ok=True)
+    code = db.new_claim_code()
+    db.execute(
+        """UPDATE devices_meta SET owner_user_id=NULL,
+           claim_code_hash=%s, claim_code_hint=%s WHERE product_id=%s""",
+        (db.hashlib_sha(code), code[:4] + "…", pid),
+    )
+    db.execute(
+        """INSERT INTO device_temp_claims (product_id, code_hash, code_plain, expires_at)
+           VALUES (%s,%s,%s,NOW()+INTERVAL '10 minutes')
+           ON CONFLICT (product_id) DO UPDATE
+           SET code_hash=EXCLUDED.code_hash, code_plain=EXCLUDED.code_plain,
+               expires_at=EXCLUDED.expires_at""",
+        (pid, db.hashlib_sha(code), code),
+    )
+    db.audit("admin", "unlink", f"{pid}:{code[:4]}")
+    return jsonify(ok=True, claim_code=code, claim_url=db.claim_qr_url(code), qr_text=db.claim_qr_url(code))
 
 
 @bp.post("/api/admin/devices/<pid>/grant-pro")
