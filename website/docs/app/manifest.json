@@ -1,0 +1,19 @@
+{
+  "name": "Ruju",
+  "short_name": "Ruju",
+  "description": "Manage your Ruju Quran Player devices",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0a0f0e",
+  "theme_color": "#0d5c4a",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

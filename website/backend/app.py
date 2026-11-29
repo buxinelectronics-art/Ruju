@@ -24,9 +24,16 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024   # default; songs routes raise to 10 MB
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 app.json.ensure_ascii = False
+# GitHub Pages origin (path /Ruju/app is not part of Origin). Credentials need an exact origin.
+_FRONTEND = (os.getenv("FRONTEND_ORIGIN") or "https://buxinelectronics-art.github.io").rstrip("/")
 CORS(app, resources={
-    r"/api/admin.*": {"origins": os.getenv("FRONTEND_ORIGIN", "*").rstrip("/")},
-    r"/api/user.*": {"origins": os.getenv("FRONTEND_ORIGIN", "*").rstrip("/"), "supports_credentials": True},
+    r"/api/admin.*": {"origins": _FRONTEND},
+    r"/api/user.*": {
+        "origins": _FRONTEND,
+        "supports_credentials": True,
+        "allow_headers": ["Content-Type", "X-CSRF-Token", "Accept"],
+        "expose_headers": ["Content-Type"],
+    },
 })
 
 # User PWA + billing admin extensions (Neon tables). Soft-fail if DB missing at import.
@@ -483,10 +490,11 @@ def ai_failed(e):
 
 @app.get("/")
 def home():
-    # Prefer the installable user app; admin stays on GitHub Pages.
+    # User app is on GitHub Pages; API root stays JSON for devices/health checks.
+    app_url = (os.getenv("APP_URL") or "https://buxinelectronics-art.github.io/Ruju/app").rstrip("/")
     if request.accept_mimetypes.best_match(["text/html", "application/json"]) == "text/html":
-        return redirect("/app")
-    return jsonify(ok=True, app="/app")
+        return redirect(app_url + "/")
+    return jsonify(ok=True, app=app_url + "/")
 
 # ---------- admin dashboard ----------
 @app.before_request

@@ -14,8 +14,7 @@ from typing import Any
 
 import requests
 from flask import (
-    Blueprint, Response, current_app, g, jsonify, make_response,
-    redirect, render_template, request, send_from_directory,
+    Blueprint, current_app, g, jsonify, make_response, redirect, request,
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -25,6 +24,11 @@ import db
 bp = Blueprint("user_app", __name__)
 
 PUBLIC_URL = lambda: (os.getenv("PUBLIC_URL") or "").rstrip("/")
+# User-facing PWA on GitHub Pages (not Render).
+APP_URL = lambda: (
+    os.getenv("APP_URL")
+    or "https://buxinelectronics-art.github.io/Ruju/app"
+).rstrip("/")
 GOOGLE_CLIENT_ID = lambda: (os.getenv("GOOGLE_CLIENT_ID") or "").strip()
 SMTP_FROM = lambda: (os.getenv("SMTP_FROM") or os.getenv("MAIL_FROM") or "").strip()
 
@@ -49,19 +53,31 @@ def _json_error(msg, code=400):
 
 
 def _cookie_secure():
-    return request.is_secure or (PUBLIC_URL() or "").startswith("https://")
+    return True  # always Secure so cross-site (GitHub Pages → Render) works with SameSite=None
+
+
+def _cookie_samesite() -> str:
+    # Cross-origin browser app needs SameSite=None; same-host legacy can use Lax.
+    app_u = APP_URL()
+    api_u = PUBLIC_URL()
+    if app_u and api_u and app_u.rstrip("/") != api_u.rstrip("/") and not app_u.startswith(api_u):
+        return "None"
+    return "Lax"
 
 
 def _set_session_cookie(resp, sid: str):
     resp.set_cookie(
         "ruju_sid", sid,
-        httponly=True, samesite="Lax", secure=_cookie_secure(),
+        httponly=True, samesite=_cookie_samesite(), secure=_cookie_secure(),
         max_age=SESSION_DAYS * 86400, path="/",
     )
 
 
 def _clear_session_cookie(resp):
-    resp.set_cookie("ruju_sid", "", expires=0, path="/")
+    resp.set_cookie(
+        "ruju_sid", "", expires=0, path="/",
+        httponly=True, samesite=_cookie_samesite(), secure=_cookie_secure(),
+    )
 
 
 def _user_by_session():
@@ -209,61 +225,34 @@ def extend_pro(product_id: str, days: int, user_id: int | None = None):
 # ---------- pages ----------
 @bp.get("/app")
 @bp.get("/app/")
-def app_page():
-    return render_template(
-        "app.html",
-        google_client_id=GOOGLE_CLIENT_ID(),
-        public_url=PUBLIC_URL(),
-    )
-
-
 @bp.get("/app/<path:filename>")
-def app_static_alias(filename):
-    # Allow /app/manifest.json style if needed; primary is /static/app/
-    root = os.path.join(current_app.root_path, "static", "app")
-    return send_from_directory(root, filename)
+def app_page(filename=None):
+    # Frontend lives on GitHub Pages; keep /app on Render as a redirect.
+    return redirect(APP_URL() + "/", code=302)
 
 
 @bp.get("/c/<code>")
 def claim_redirect(code):
     code = re.sub(r"[^A-Za-z0-9]", "", code)[:16]
-    # Landing page sets sessionStorage then goes to /app
-    html = f"""<!doctype html><meta charset=utf-8>
-<script>
-sessionStorage.setItem('ruju_claim_code',{json.dumps(code)});
-location.replace('/app#/add');
-</script>
-<p>Opening Ruju…</p>"""
-    return Response(html, mimetype="text/html")
+    # Short QR URL on Render → open GitHub Pages app with claim code in the hash.
+    return redirect(f"{APP_URL()}/#/add?code={code}", code=302)
 
 
 @bp.get("/legal/<page>")
 def legal(page):
     if page not in ("privacy", "terms", "refund"):
         return _json_error("Not found", 404)
-    titles = {"privacy": "Privacy Policy (draft)", "terms": "Terms of Service (draft)", "refund": "Refund Policy (draft)"}
-    body = f"<h1>{titles[page]}</h1><p>Draft — replace with your final legal text. Business country default: Gambia (GM). Currency: Modem Pay GMD, PayPal USD.</p><p><a href='/app'>Back to app</a></p>"
-    return Response(f"<!doctype html><meta charset=utf-8><body style='font-family:system-ui;max-width:640px;margin:24px auto;padding:12px'>{body}</body>", mimetype="text/html")
+    return redirect(f"{APP_URL()}/legal/{page}.html", code=302)
 
 
 @bp.get("/pay/success")
 def pay_success():
-    return Response(
-        "<!doctype html><meta charset=utf-8><body style='font-family:system-ui;padding:24px'>"
-        "<h1>Payment received</h1><p>Pro unlocks after the payment is confirmed on our server "
-        "(usually within a minute). This page alone does not activate Pro.</p>"
-        "<p><a href='/app#/devices'>Back to devices</a></p></body>",
-        mimetype="text/html",
-    )
+    return redirect(f"{APP_URL()}/#/devices?paid=1", code=302)
 
 
 @bp.get("/pay/cancel")
 def pay_cancel():
-    return Response(
-        "<!doctype html><meta charset=utf-8><body style='font-family:system-ui;padding:24px'>"
-        "<h1>Checkout cancelled</h1><p><a href='/app#/subscribe'>Try again</a></p></body>",
-        mimetype="text/html",
-    )
+    return redirect(f"{APP_URL()}/#/subscribe?cancelled=1", code=302)
 
 
 # ---------- auth API ----------
@@ -296,7 +285,7 @@ def register():
         (email, name, country, address, generate_password_hash(password), vtok),
     )
     row = db.execute("SELECT id FROM app_users WHERE email=%s", (email,), fetch="one")
-    link = f"{PUBLIC_URL() or request.url_root.rstrip('/')}/app#/verify?token={vtok}"
+    link = f"{APP_URL()}/#/verify?token={vtok}"
     _send_mail(email, "Verify your Ruju email", f"Open this link to verify:\n{link}\n")
     sid, csrf = _create_session(row[0])
     resp = make_response(jsonify(ok=True, csrf=csrf, user={"id": row[0], "email": email, "name": name,
@@ -358,7 +347,7 @@ def forgot():
             "UPDATE app_users SET reset_token=%s, reset_expires=%s WHERE id=%s",
             (tok, _now() + timedelta(hours=2), row[0]),
         )
-        link = f"{PUBLIC_URL() or request.url_root.rstrip('/')}/app#/reset?token={tok}"
+        link = f"{APP_URL()}/#/reset?token={tok}"
         _send_mail(email, "Reset your Ruju password", f"Reset link (2 hours):\n{link}\n")
     return jsonify(ok=True)  # do not reveal whether email exists
 

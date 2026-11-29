@@ -88,11 +88,18 @@ Tag every payment with `app=ruju` + order id; ignore foreign events (shared merc
 
 Cloudinary / S3 env vars unchanged from before.
 
-## User app (PWA)
+## User app (PWA) — GitHub Pages frontend
 
-- Served by Flask: `PUBLIC_URL/app`
-- Claim short links: `PUBLIC_URL/c/<CLAIM_CODE>` (QR-friendly; **never** puts the device token in a QR)
-- Legal drafts: `/legal/privacy`, `/legal/terms`, `/legal/refund`
+- **App (frontend):** https://buxinelectronics-art.github.io/Ruju/app/
+- **API (backend):** `PUBLIC_URL` on Render (e.g. `https://ruju-zxb0.onrender.com`)
+- Set on Render:
+  - `APP_URL=https://buxinelectronics-art.github.io/Ruju/app`
+  - `FRONTEND_ORIGIN=https://buxinelectronics-art.github.io` (exact Origin, no path)
+  - `PUBLIC_URL=https://ruju-zxb0.onrender.com`
+- Claim short links stay on Render for short QR: `PUBLIC_URL/c/<CLAIM_CODE>` → redirects to the GitHub app with `?code=`
+- Sign-in silently retries while Render wakes (no “sleeping” message)
+- Google Sign-In: add `https://buxinelectronics-art.github.io` as an authorized JavaScript origin
+- Legal drafts: under `website/docs/app/legal/` on GitHub Pages
 
 ## Admin (GitHub Pages)
 
