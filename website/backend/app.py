@@ -35,7 +35,8 @@ CORS(app, resources={
     r"/api/user.*": {
         "origins": _FRONTEND,
         "supports_credentials": True,
-        "allow_headers": ["Content-Type", "X-CSRF-Token", "X-Ruju-Session", "Authorization", "Accept"],
+        # "*" so Authorization / X-Ruju-Session preflights from GitHub Pages succeed
+        "allow_headers": "*",
         "expose_headers": ["Content-Type"],
     },
 })

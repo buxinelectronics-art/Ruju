@@ -82,6 +82,10 @@
     }
   }
 
+  function isPublicAuthPath(path) {
+    return /\/api\/user\/(login|register|google|forgot-password|reset-password|verify-email)(\?|$)/.test(path);
+  }
+
   async function api(path, opts = {}) {
     const method = (opts.method || "GET").toUpperCase();
     const wake = opts.wake !== false; // retry while Render boots
@@ -91,11 +95,13 @@
       credentials: "include",
       headers: { Accept: "application/json", ...(opts.headers || {}) },
     };
-    if (state.sessionToken) {
+    // Do not send session headers on login/register — they force a CORS preflight
+    // that fails if an old/stale token is in localStorage.
+    if (state.sessionToken && !isPublicAuthPath(path) && opts.auth !== false) {
       init.headers["Authorization"] = "Bearer " + state.sessionToken;
       init.headers["X-Ruju-Session"] = state.sessionToken;
     }
-    if (state.csrf && method !== "GET" && method !== "HEAD") {
+    if (state.csrf && method !== "GET" && method !== "HEAD" && !isPublicAuthPath(path)) {
       init.headers["X-CSRF-Token"] = state.csrf;
     }
     if (opts.body !== undefined) {
@@ -282,9 +288,13 @@
       e.preventDefault();
       const btn = e.target.querySelector('button[type="submit"]');
       setBusy(btn, true, "Signing in…");
+      clearSession(); // drop stale token so login is a simple CORS request
       try {
         const body = formData(e.target);
-        const data = await api("/api/user/login", { method: "POST", body, wake: true });
+        const data = await api("/api/user/login", { method: "POST", body, wake: true, auth: false });
+        if (!data || !data.session_token) {
+          throw new Error("Sign-in failed. Wait for the server update, then try again.");
+        }
         saveSession(data.session_token, data.csrf);
         state.user = data.user;
         await bootAuthed();
@@ -325,8 +335,9 @@
       e.preventDefault();
       const btn = e.target.querySelector('button[type="submit"]');
       setBusy(btn, true, "Creating…");
+      clearSession();
       try {
-        const data = await api("/api/user/register", { method: "POST", body: formData(e.target), wake: true });
+        const data = await api("/api/user/register", { method: "POST", body: formData(e.target), wake: true, auth: false });
         saveSession(data.session_token, data.csrf);
         state.user = data.user;
         toast("Account created. Check your email to verify.", "ok");
@@ -789,11 +800,13 @@
   async function onGoogleCredential(res) {
     const wrap = $("#google-btn-wrap");
     if (wrap) wrap.innerHTML = `<p class="lead">Signing in…</p>`;
+    clearSession();
     try {
       const data = await api("/api/user/google", {
         method: "POST",
         body: { credential: res.credential },
         wake: true,
+        auth: false,
       });
       saveSession(data.session_token, data.csrf);
       state.user = data.user || null;
