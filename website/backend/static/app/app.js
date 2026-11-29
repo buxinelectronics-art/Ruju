@@ -1,0 +1,816 @@
+(function () {
+  "use strict";
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const app = $("#app");
+  const topBar = $("#top-bar");
+  const bottomNav = $("#bottom-nav");
+  const screenTitle = $("#screen-title");
+  const toastEl = $("#toast");
+
+  const AUTH_VIEWS = new Set([
+    "login", "register", "forgot", "reset", "verify", "complete-profile",
+  ]);
+  const MAIN_TITLES = {
+    devices: "My Devices",
+    add: "Add Device",
+    subscribe: "Subscribe",
+    payments: "Payments",
+    profile: "Profile",
+    help: "Help",
+  };
+
+  const state = {
+    user: null,
+    csrf: "",
+    devices: [],
+    plans: null,
+    providers: null,
+    payments: [],
+    subscribePid: "",
+    selectedPlan: { period: "monthly", provider: "modempay" },
+  };
+
+  let toastTimer = 0;
+
+  function toast(msg, kind) {
+    clearTimeout(toastTimer);
+    toastEl.textContent = msg;
+    toastEl.className = "toast" + (kind ? " " + kind : "");
+    toastEl.classList.remove("hidden");
+    toastTimer = setTimeout(() => toastEl.classList.add("hidden"), 4000);
+  }
+
+  async function api(path, opts = {}) {
+    const method = (opts.method || "GET").toUpperCase();
+    const init = {
+      method,
+      credentials: "include",
+      headers: { Accept: "application/json", ...(opts.headers || {}) },
+    };
+    if (state.csrf && method !== "GET" && method !== "HEAD") {
+      init.headers["X-CSRF-Token"] = state.csrf;
+    }
+    if (opts.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      const body = typeof opts.body === "object" && opts.body !== null
+        ? { ...opts.body, csrf: state.csrf || undefined }
+        : opts.body;
+      init.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, init);
+    let data = null;
+    const ct = res.headers.get("content-type") || "";
+    if (ct.includes("application/json")) {
+      try {
+        data = await res.json();
+      } catch (_) {
+        data = null;
+      }
+    }
+    if (!res.ok) {
+      const err = (data && (data.error || data.message)) || res.statusText || "Request failed";
+      throw new Error(err);
+    }
+    return data;
+  }
+
+  function esc(s) {
+    const d = document.createElement("div");
+    d.textContent = s == null ? "" : String(s);
+    return d.innerHTML;
+  }
+
+  function fmtDate(ts) {
+    if (!ts) return "—";
+    const d = new Date(typeof ts === "number" && ts < 1e12 ? ts * 1000 : ts);
+    if (Number.isNaN(d.getTime())) return "—";
+    return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  }
+
+  function parseRoute() {
+    const hash = location.hash.replace(/^#\/?/, "") || "devices";
+    const [view, query] = hash.split("?");
+    const params = new URLSearchParams(query || "");
+    const qs = new URLSearchParams(location.search);
+    ["token", "pid"].forEach((k) => {
+      if (qs.get(k) && !params.get(k)) params.set(k, qs.get(k));
+    });
+    return { view: view || "devices", params };
+  }
+
+  function setRoute(view, params) {
+    const q = params && [...params.entries()].length
+      ? "?" + new URLSearchParams(params).toString()
+      : "";
+    const next = "#/" + view + q;
+    if (location.hash !== next) location.hash = next;
+    else render();
+  }
+
+  function setNavVisible(on) {
+    topBar.classList.toggle("hidden", !on);
+    bottomNav.classList.toggle("hidden", !on);
+  }
+
+  function syncNav(view) {
+    bottomNav.querySelectorAll("button").forEach((btn) => {
+      const on = btn.dataset.nav === view;
+      btn.toggleAttribute("aria-current", on ? "page" : false);
+    });
+  }
+
+  function formData(form) {
+    const fd = new FormData(form);
+    const o = {};
+    fd.forEach((v, k) => {
+      o[k] = v;
+    });
+    return o;
+  }
+
+  async function loadUser() {
+    try {
+      const data = await api("/api/user/me");
+      if (!data || !data.user) {
+        state.user = null;
+        state.csrf = "";
+        return false;
+      }
+      state.user = data.user;
+      state.csrf = data.csrf || "";
+      if (data.plans) state.plans = data.plans;
+      if (data.providers) state.providers = data.providers;
+      return true;
+    } catch (_) {
+      state.user = null;
+      state.csrf = "";
+      return false;
+    }
+  }
+
+  async function loadDevices() {
+    const data = await api("/api/user/devices");
+    state.devices = data.devices || [];
+    if (!Array.isArray(state.devices)) state.devices = [];
+  }
+
+  async function loadPlans() {
+    const data = await api("/api/user/plans");
+    state.plans = data.plans || data;
+    state.providers = data.providers || state.providers;
+  }
+
+  async function loadPayments() {
+    const data = await api("/api/user/payments");
+    state.payments = data.payments || data || [];
+    if (!Array.isArray(state.payments)) state.payments = [];
+  }
+
+  function claimFromStorage() {
+    return {
+      code: sessionStorage.getItem("ruju_claim_code") || "",
+      product_id: sessionStorage.getItem("ruju_claim_product_id") || "",
+    };
+  }
+
+  function clearClaimStorage() {
+    sessionStorage.removeItem("ruju_claim_code");
+    sessionStorage.removeItem("ruju_claim_product_id");
+  }
+
+  /* ---------- views ---------- */
+
+  function renderLogin() {
+    screenTitle.textContent = "Sign in";
+    app.innerHTML = `
+      <div class="screen">
+        <p class="splash-logo">Ruju</p>
+        <p class="lead">Sign in to manage your Quran Player devices.</p>
+        <form id="login-form">
+          <div class="field"><label>Email</label><input name="email" type="email" autocomplete="username" required></div>
+          <div class="field"><label>Password</label><input name="password" type="password" autocomplete="current-password" required></div>
+          <button type="submit" class="btn btn-primary">Sign in</button>
+        </form>
+        <a class="link link-block" href="#/forgot">Forgot password?</a>
+        <div class="divider">or</div>
+        <div id="google-btn-wrap"></div>
+        <a class="link link-block" href="#/register">Create account</a>
+      </div>`;
+    $("#login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const body = formData(e.target);
+        const data = await api("/api/user/login", { method: "POST", body });
+        state.csrf = data.csrf || "";
+        state.user = data.user;
+        await bootAuthed();
+        maybeGoClaim();
+        setRoute(claimFromStorage().code ? "add" : "devices");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    mountGoogle();
+  }
+
+  function renderRegister() {
+    screenTitle.textContent = "Create account";
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Register to claim and subscribe devices.</p>
+        <form id="reg-form">
+          <div class="field"><label>Name</label><input name="name" autocomplete="name" required></div>
+          <div class="field"><label>Email</label><input name="email" type="email" autocomplete="username" required></div>
+          <div class="field"><label>Country</label><input name="country" autocomplete="country-name" required></div>
+          <div class="field"><label>Address</label><textarea name="address" rows="2" required></textarea></div>
+          <div class="field"><label>Password</label><input name="password" type="password" autocomplete="new-password" minlength="8" required></div>
+          <button type="submit" class="btn btn-primary">Register</button>
+        </form>
+        <div class="divider">or</div>
+        <div id="google-btn-wrap"></div>
+        <a class="link link-block" href="#/login">Already have an account?</a>
+        <p class="lead" style="margin-top:24px;font-size:0.8rem">
+          By registering you agree to our
+          <a class="link" href="/legal/terms" target="_blank" rel="noopener">Terms</a>,
+          <a class="link" href="/legal/privacy" target="_blank" rel="noopener">Privacy</a>, and
+          <a class="link" href="/legal/refund" target="_blank" rel="noopener">Refund</a> policies.
+        </p>
+      </div>`;
+    $("#reg-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const data = await api("/api/user/register", { method: "POST", body: formData(e.target) });
+        state.csrf = data.csrf || "";
+        state.user = data.user;
+        toast("Account created. Check your email to verify.", "ok");
+        maybeGoClaim();
+        setRoute(claimFromStorage().code ? "add" : "devices");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    mountGoogle();
+  }
+
+  function renderForgot() {
+    screenTitle.textContent = "Forgot password";
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">We will email you a reset link.</p>
+        <form id="forgot-form">
+          <div class="field"><label>Email</label><input name="email" type="email" required></div>
+          <button type="submit" class="btn btn-primary">Send reset link</button>
+        </form>
+        <a class="link link-block" href="#/login">Back to sign in</a>
+      </div>`;
+    $("#forgot-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/user/forgot-password", { method: "POST", body: formData(e.target) });
+        toast("If that email exists, a reset link was sent.", "ok");
+        setRoute("login");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  function renderReset(token) {
+    screenTitle.textContent = "New password";
+    if (!token) {
+      app.innerHTML = `<div class="screen empty">Invalid or missing reset link.</div>`;
+      return;
+    }
+    app.innerHTML = `
+      <div class="screen">
+        <form id="reset-form">
+          <div class="field"><label>New password</label><input name="password" type="password" minlength="8" required></div>
+          <button type="submit" class="btn btn-primary">Update password</button>
+        </form>
+      </div>`;
+    $("#reset-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const { password } = formData(e.target);
+        await api("/api/user/reset-password", { method: "POST", body: { token, password } });
+        toast("Password updated.", "ok");
+        history.replaceState(null, "", location.pathname);
+        setRoute("login");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  async function renderVerify(token) {
+    screenTitle.textContent = "Verify email";
+    app.innerHTML = `<div class="screen empty">Verifying…</div>`;
+    if (!token) {
+      app.innerHTML = `<div class="screen empty">Invalid verification link.</div>`;
+      return;
+    }
+    try {
+      await api("/api/user/verify-email", { method: "POST", body: { token } });
+      app.innerHTML = `<div class="screen"><p class="lead">Email verified. You can sign in now.</p>
+        <a class="btn btn-primary" href="#/login">Sign in</a></div>`;
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderCompleteProfile() {
+    screenTitle.textContent = "Complete profile";
+    const u = state.user || {};
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">A few details to finish your account.</p>
+        <form id="complete-form">
+          <div class="field"><label>Name</label><input name="name" value="${esc(u.name || "")}" required></div>
+          <div class="field"><label>Country</label><input name="country" value="${esc(u.country || "")}" required></div>
+          <div class="field"><label>Address</label><textarea name="address" rows="2" required>${esc(u.address || "")}</textarea></div>
+          <button type="submit" class="btn btn-primary">Save</button>
+        </form>
+      </div>`;
+    $("#complete-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const data = await api("/api/user/me", { method: "PATCH", body: formData(e.target) });
+        state.user = data.user || state.user;
+        toast("Profile saved.", "ok");
+        setRoute("devices");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  function deviceCard(d) {
+    const plan = d.plan || "free";
+    const expiry = d.plan_expires_at;
+    const cancelAtEnd = d.cancel_at_period_end;
+    const renewBtn = plan === "pro"
+      ? (cancelAtEnd
+        ? `<span class="badge">Ends ${esc(fmtDate(expiry))}</span>`
+        : `<button type="button" class="btn btn-sm btn-secondary" data-act="cancel">Cancel renew</button>`)
+      : "";
+    return `
+      <article class="card" data-pid="${esc(d.id)}">
+        <h2>${esc(d.name || "Device")}</h2>
+        <p class="meta">
+          ID: <strong>${esc(d.id)}</strong><br>
+          <span class="badge ${d.online ? "badge-on" : "badge-off"}">${d.online ? "Online" : "Offline"}</span>
+          <span class="badge badge-plan">${esc(plan)}</span>
+          · ${plan === "pro" ? "Until " + esc(fmtDate(expiry)) : "Free"}
+          ${cancelAtEnd ? " · Cancelling" : ""}
+        </p>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm btn-secondary" data-act="rename">Rename</button>
+          <button type="button" class="btn btn-sm btn-primary" data-act="subscribe">${plan === "pro" ? "Renew" : "Subscribe"}</button>
+          ${renewBtn}
+          <button type="button" class="btn btn-sm btn-danger" data-act="remove">Remove</button>
+        </div>
+      </article>`;
+  }
+
+  async function renderDevices() {
+    screenTitle.textContent = MAIN_TITLES.devices;
+    app.innerHTML = `<div class="screen empty">Loading devices…</div>`;
+    try {
+      await loadDevices();
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    if (!state.devices.length) {
+      app.innerHTML = `
+        <div class="screen">
+          <div class="empty">No devices yet.</div>
+          <button type="button" class="btn btn-primary" id="go-add">Add a device</button>
+        </div>`;
+      $("#go-add").addEventListener("click", () => setRoute("add"));
+      return;
+    }
+    app.innerHTML = `<div class="screen">${state.devices.map(deviceCard).join("")}</div>`;
+    app.querySelectorAll(".card").forEach((card) => {
+      const pid = card.dataset.pid;
+      card.querySelectorAll("[data-act]").forEach((btn) => {
+        btn.addEventListener("click", () => deviceAction(pid, btn.dataset.act, card));
+      });
+    });
+  }
+
+  async function deviceAction(pid, act) {
+    if (act === "rename") {
+      const name = prompt("Device name");
+      if (!name || !name.trim()) return;
+      try {
+        await api("/api/user/devices/" + encodeURIComponent(pid), {
+          method: "PATCH",
+          body: { name: name.trim().slice(0, 60) },
+        });
+        toast("Renamed.", "ok");
+        renderDevices();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      return;
+    }
+    if (act === "subscribe") {
+      setRoute("subscribe", new URLSearchParams({ pid }));
+      return;
+    }
+    if (act === "cancel") {
+      if (!confirm("Cancel auto-renewal for this device?")) return;
+      try {
+        await api("/api/user/devices/" + encodeURIComponent(pid) + "/cancel", { method: "POST" });
+        toast("Renewal cancelled.", "ok");
+        renderDevices();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      return;
+    }
+    if (act === "remove") {
+      if (!confirm(
+        "Remove this device? Cancel auto-renewal first if it is still renewing. "
+        + "Remaining paid time stays on the device until it expires; after unlink you cannot manage renewals."
+      )) return;
+      try {
+        await api("/api/user/devices/" + encodeURIComponent(pid), { method: "DELETE" });
+        toast("Device removed.", "ok");
+        renderDevices();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    }
+  }
+
+  function renderAdd() {
+    screenTitle.textContent = MAIN_TITLES.add;
+    const claim = claimFromStorage();
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Enter the claim code from your device or packaging. Product ID is optional if the code is unique.</p>
+        <form id="claim-form">
+          <div class="field"><label>Claim code</label><input name="claim_code" required autocomplete="off"
+            value="${esc(claim.code)}" placeholder="e.g. XXXX-XXXX"></div>
+          <div class="field"><label>Product ID (optional)</label><input name="product_id" autocomplete="off"
+            value="${esc(claim.product_id)}" placeholder="QP-XXXXXXXX"></div>
+          <button type="submit" class="btn btn-primary">Claim device</button>
+        </form>
+        <p class="scan-hint">Opened a link with a code? It is pre-filled above when available.</p>
+      </div>`;
+    $("#claim-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const { claim_code, product_id } = formData(e.target);
+      const body = { claim_code: claim_code.trim() };
+      if (product_id && product_id.trim()) body.product_id = product_id.trim();
+      try {
+        await api("/api/user/devices/claim", { method: "POST", body });
+        clearClaimStorage();
+        toast("Device added.", "ok");
+        setRoute("devices");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  function priceLabel(plans, providers, period, provider) {
+    const p = plans || {};
+    if (provider === "modempay") {
+      const amt = period === "yearly" ? p.modem_yearly_gmd : p.modem_monthly_gmd;
+      return amt != null ? `GMD ${amt}` : "GMD —";
+    }
+    const amt = period === "yearly" ? p.paypal_yearly_usd : p.paypal_monthly_usd;
+    return amt != null ? `USD ${amt}` : "USD —";
+  }
+
+  async function renderSubscribe(params) {
+    screenTitle.textContent = MAIN_TITLES.subscribe;
+    const pid = params.get("pid") || state.subscribePid || "";
+    app.innerHTML = `<div class="screen empty">Loading plans…</div>`;
+    try {
+      await loadPlans();
+      if (!state.devices.length) await loadDevices();
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    const plans = state.plans || {};
+    const prov = state.providers || {};
+    const modemOk = prov.modempay && prov.modempay.configured;
+    const paypalOk = prov.paypal && prov.paypal.configured;
+    if (!modemOk && state.selectedPlan.provider === "modempay" && paypalOk) {
+      state.selectedPlan.provider = "paypal";
+    }
+    if (!paypalOk && state.selectedPlan.provider === "paypal" && modemOk) {
+      state.selectedPlan.provider = "modempay";
+    }
+    const provider = state.selectedPlan.provider;
+    const period = state.selectedPlan.period;
+    const m = priceLabel(plans, prov, "monthly", provider);
+    const y = priceLabel(plans, prov, "yearly", provider);
+    const trial = plans.trial_days ? `${plans.trial_days}-day trial once per device` : "No free trial";
+    const mode = (prov.mode || "test").toUpperCase();
+    const devOpts = state.devices
+      .map((d) => {
+        const id = d.id;
+        return `<option value="${esc(id)}" ${id === pid ? "selected" : ""}>${esc(d.name || id)}</option>`;
+      })
+      .join("");
+    const providerOpts = [
+      modemOk ? `<option value="modempay" ${provider === "modempay" ? "selected" : ""}>Modem Pay (GMD)</option>` : "",
+      paypalOk ? `<option value="paypal" ${provider === "paypal" ? "selected" : ""}>PayPal (USD, auto-renew)</option>` : "",
+    ].join("");
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Pro unlocks AI, Hadith and Q&amp;A on one device. Mode: ${esc(mode)}. ${esc(trial)}.</p>
+        ${!modemOk && !paypalOk ? `<p class="lead" style="color:#a00">Payments are not configured yet.</p>` : ""}
+        <form id="sub-form">
+          <div class="field"><label>Device</label>
+            <select name="pid" required>${devOpts || '<option value="">No devices</option>'}</select>
+          </div>
+          <div class="plan-grid">
+            <div class="plan-card ${period === "monthly" ? "selected" : ""}" data-period="monthly">
+              <div class="price">${esc(m)}</div>
+              <div class="period">Monthly</div>
+            </div>
+            <div class="plan-card ${period === "yearly" ? "selected" : ""}" data-period="yearly">
+              <div class="price">${esc(y)}</div>
+              <div class="period">Yearly</div>
+            </div>
+          </div>
+          <div class="field" style="margin-top:16px"><label>Payment provider</label>
+            <select name="provider">${providerOpts || '<option value="">Unavailable</option>'}</select>
+          </div>
+          <button type="submit" class="btn btn-primary" ${!devOpts || !providerOpts ? "disabled" : ""}>Continue to pay</button>
+        </form>
+        <p class="lead" style="font-size:0.8rem;margin-top:16px">Success pages do not unlock Pro — only a verified payment does.
+          <a class="link" href="/legal/refund" target="_blank" rel="noopener">Refund policy</a>.</p>
+      </div>`;
+    app.querySelectorAll(".plan-card").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.selectedPlan.period = el.dataset.period;
+        renderSubscribe(params);
+      });
+    });
+    const sel = app.querySelector('select[name="provider"]');
+    if (sel) sel.addEventListener("change", () => {
+      state.selectedPlan.provider = sel.value;
+      renderSubscribe(params);
+    });
+    $("#sub-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = formData(e.target);
+      try {
+        const res = await api("/api/user/devices/" + encodeURIComponent(fd.pid) + "/subscribe", {
+          method: "POST",
+          body: { provider: fd.provider, period: state.selectedPlan.period },
+        });
+        if (res.checkout_url) {
+          location.href = res.checkout_url;
+          return;
+        }
+        toast("Checkout started.", "ok");
+        setRoute("devices");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  async function renderPayments() {
+    screenTitle.textContent = MAIN_TITLES.payments;
+    app.innerHTML = `<div class="screen empty">Loading…</div>`;
+    try {
+      await loadPayments();
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    if (!state.payments.length) {
+      app.innerHTML = `<div class="screen"><div class="empty">No payments yet.</div></div>`;
+      return;
+    }
+    const rows = state.payments
+      .map((p) => {
+        const amt = p.amount != null ? p.amount + (p.currency ? " " + p.currency : "") : "—";
+        return `<div class="row"><span>${esc(p.description || p.device_name || p.id || "Payment")}<br>
+          <small style="color:var(--muted)">${esc(fmtDate(p.created_at || p.date))}</small></span>
+          <span>${esc(amt)}<br><small>${esc(p.status || "")}</small></span></div>`;
+      })
+      .join("");
+    app.innerHTML = `<div class="screen"><div class="card pay-list">${rows}</div></div>`;
+  }
+
+  function renderProfile() {
+    screenTitle.textContent = MAIN_TITLES.profile;
+    const u = state.user || {};
+    app.innerHTML = `
+      <div class="screen">
+        <form id="prof-form">
+          <div class="field"><label>Name</label><input name="name" value="${esc(u.name || "")}"></div>
+          <div class="field"><label>Email</label><input value="${esc(u.email || "")}" disabled></div>
+          <div class="field"><label>Country</label><input name="country" value="${esc(u.country || "")}"></div>
+          <div class="field"><label>Address</label><textarea name="address" rows="2">${esc(u.address || "")}</textarea></div>
+          <button type="submit" class="btn btn-primary">Save changes</button>
+        </form>
+        <div class="profile-section">
+          <h3>Help &amp; legal</h3>
+          <div class="help-list">
+            <a href="mailto:support@ruju.app">Contact support</a>
+            <a href="/legal/privacy" target="_blank" rel="noopener">Privacy policy</a>
+            <a href="/legal/terms" target="_blank" rel="noopener">Terms of service</a>
+            <a href="/legal/refund" target="_blank" rel="noopener">Refund policy</a>
+          </div>
+        </div>
+        <button type="button" class="btn btn-danger" id="logout-btn" style="margin-top:24px">Sign out</button>
+        <button type="button" class="btn btn-secondary" id="delete-btn" style="margin-top:12px">Delete account</button>
+      </div>`;
+    $("#prof-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const data = await api("/api/user/me", { method: "PATCH", body: formData(e.target) });
+        state.user = data.user || state.user;
+        toast("Profile updated.", "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("#logout-btn").addEventListener("click", async () => {
+      try {
+        await api("/api/user/logout", { method: "POST" });
+      } catch (_) { /* noop */ }
+      state.user = null;
+      state.csrf = "";
+      state.devices = [];
+      setNavVisible(false);
+      setRoute("login");
+    });
+    $("#delete-btn").addEventListener("click", async () => {
+      if (!confirm("Permanently delete your account? Cancel renewals on all devices first.")) return;
+      try {
+        await api("/api/user/me", { method: "DELETE" });
+        state.user = null;
+        state.csrf = "";
+        setNavVisible(false);
+        setRoute("login");
+        toast("Account deleted.", "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  /* ---------- Google ---------- */
+
+  let gsiLoaded = false;
+
+  function mountGoogle() {
+    const cid = window.RUJU_GOOGLE_CLIENT_ID;
+    const wrap = $("#google-btn-wrap");
+    if (!wrap || !cid) {
+      if (wrap) wrap.innerHTML = "";
+      return;
+    }
+  const renderBtn = () => {
+      if (!window.google || !google.accounts) return;
+      google.accounts.id.initialize({
+        client_id: cid,
+        callback: onGoogleCredential,
+      });
+      google.accounts.id.renderButton(wrap, {
+        theme: "filled_black",
+        size: "large",
+        width: Math.min(320, window.innerWidth - 48),
+      });
+    };
+    if (gsiLoaded && window.google) {
+      renderBtn();
+      return;
+    }
+    const s = document.createElement("script");
+    s.src = "https://accounts.google.com/gsi/client";
+    s.async = true;
+    s.onload = () => {
+      gsiLoaded = true;
+      renderBtn();
+    };
+    document.head.appendChild(s);
+  }
+
+  async function onGoogleCredential(res) {
+    try {
+      const data = await api("/api/user/google", {
+        method: "POST",
+        body: { credential: res.credential },
+      });
+      state.csrf = data.csrf || "";
+      state.user = data.user || null;
+      await bootAuthed();
+      if ((data.user && data.user.need_profile) || !(state.user && state.user.country && state.user.address)) {
+        setRoute("complete-profile");
+      } else {
+        maybeGoClaim();
+        setRoute(claimFromStorage().code ? "add" : "devices");
+      }
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  /* ---------- boot & router ---------- */
+
+  function maybeGoClaim() {
+    const c = claimFromStorage();
+    if (c.code) setRoute("add");
+  }
+
+  async function bootAuthed() {
+    await loadUser();
+    if (state.user && state.user.needs_profile) {
+      setRoute("complete-profile");
+    }
+  }
+
+  async function render() {
+    const { view, params } = parseRoute();
+    if (!state.user && !AUTH_VIEWS.has(view)) {
+      setNavVisible(false);
+      const ok = await loadUser();
+      if (!ok) {
+        setRoute("login");
+        return;
+      }
+    }
+    if (state.user && AUTH_VIEWS.has(view) && view !== "complete-profile" && view !== "verify" && view !== "reset") {
+      setNavVisible(true);
+      syncNav("devices");
+      setRoute("devices");
+      return;
+    }
+    const authed = Boolean(state.user);
+    setNavVisible(authed && !AUTH_VIEWS.has(view));
+    if (authed && !AUTH_VIEWS.has(view)) syncNav(view);
+
+    switch (view) {
+      case "login": renderLogin(); break;
+      case "register": renderRegister(); break;
+      case "forgot": renderForgot(); break;
+      case "reset": renderReset(params.get("token")); break;
+      case "verify": await renderVerify(params.get("token")); break;
+      case "complete-profile": renderCompleteProfile(); break;
+      case "add": renderAdd(); break;
+      case "subscribe": await renderSubscribe(params); break;
+      case "payments": await renderPayments(); break;
+      case "profile": renderProfile(); break;
+      case "help": renderHelp(); break;
+      case "devices":
+      default: await renderDevices(); break;
+    }
+  }
+
+  function renderHelp() {
+    screenTitle.textContent = MAIN_TITLES.help;
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Pair a device by scanning its QR or entering Device ID + claim code. Never share the device token.</p>
+        <div class="help-list">
+          <a href="#/add">Add / claim a device</a>
+          <a href="#/subscribe">Subscribe or renew Pro</a>
+          <a href="/legal/privacy" target="_blank" rel="noopener">Privacy (draft)</a>
+          <a href="/legal/terms" target="_blank" rel="noopener">Terms (draft)</a>
+          <a href="/legal/refund" target="_blank" rel="noopener">Refunds (draft)</a>
+        </div>
+        <p class="lead" style="margin-top:16px">Pro includes AI, Hadith and Q&amp;A. Free: Quran, Ustaz, Adhan, Huruf, Songs, Wi-Fi setup.</p>
+      </div>`;
+  }
+
+  bottomNav.querySelectorAll("button").forEach((btn) => {
+    btn.addEventListener("click", () => setRoute(btn.dataset.nav));
+  });
+
+  window.addEventListener("hashchange", () => render());
+
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/static/app/sw.js", { scope: "/" }).catch(() => {});
+    });
+  }
+
+  (async function init() {
+    const claim = claimFromStorage();
+    const { view } = parseRoute();
+    const hasSession = await loadUser();
+    if (hasSession) {
+      setNavVisible(true);
+      if (claim.code && view === "devices") {
+        setRoute("add");
+        return;
+      }
+    }
+    render();
+  })();
+})();

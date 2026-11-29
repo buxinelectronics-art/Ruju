@@ -1,0 +1,961 @@
+"""User PWA routes: auth, devices, claim, subscribe, payments, legal, webhooks."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+from typing import Any
+
+import requests
+from flask import (
+    Blueprint, Response, current_app, g, jsonify, make_response,
+    redirect, render_template, request, send_from_directory,
+)
+from werkzeug.security import check_password_hash, generate_password_hash
+
+import billing
+import db
+
+bp = Blueprint("user_app", __name__)
+
+PUBLIC_URL = lambda: (os.getenv("PUBLIC_URL") or "").rstrip("/")
+GOOGLE_CLIENT_ID = lambda: (os.getenv("GOOGLE_CLIENT_ID") or "").strip()
+SMTP_FROM = lambda: (os.getenv("SMTP_FROM") or os.getenv("MAIL_FROM") or "").strip()
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+SESSION_DAYS = 30
+
+# Optional hook set by app.py to sync device name into the legacy JSON store.
+_sync_device_name = None
+
+
+def set_device_name_sync(fn):
+    global _sync_device_name
+    _sync_device_name = fn
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _json_error(msg, code=400):
+    return jsonify(error=msg), code
+
+
+def _cookie_secure():
+    return request.is_secure or (PUBLIC_URL() or "").startswith("https://")
+
+
+def _set_session_cookie(resp, sid: str):
+    resp.set_cookie(
+        "ruju_sid", sid,
+        httponly=True, samesite="Lax", secure=_cookie_secure(),
+        max_age=SESSION_DAYS * 86400, path="/",
+    )
+
+
+def _clear_session_cookie(resp):
+    resp.set_cookie("ruju_sid", "", expires=0, path="/")
+
+
+def _user_by_session():
+    sid = request.cookies.get("ruju_sid") or ""
+    if not sid or not db.available():
+        return None, None
+    row = db.execute(
+        """SELECT s.id, s.csrf, s.expires_at, u.id, u.email, u.name, u.country, u.address,
+                  u.email_verified, u.google_sub
+           FROM user_sessions s JOIN app_users u ON u.id=s.user_id
+           WHERE s.id=%s AND u.deleted_at IS NULL""",
+        (sid,), fetch="one",
+    )
+    if not row:
+        return None, None
+    exp = row[2]
+    if exp and exp.replace(tzinfo=timezone.utc) < _now():
+        db.execute("DELETE FROM user_sessions WHERE id=%s", (sid,))
+        return None, None
+    user = {
+        "id": row[3], "email": row[4], "name": row[5], "country": row[6],
+        "address": row[7], "email_verified": bool(row[8]), "google_sub": row[9],
+    }
+    return user, {"id": row[0], "csrf": row[1]}
+
+
+def require_user(fn):
+    @wraps(fn)
+    def wrap(*a, **k):
+        user, sess = _user_by_session()
+        if not user:
+            return _json_error("Login required", 401)
+        g.user = user
+        g.session = sess
+        return fn(*a, **k)
+    return wrap
+
+
+def require_csrf(fn):
+    @wraps(fn)
+    def wrap(*a, **k):
+        token = request.headers.get("X-CSRF-Token") or (request.get_json(silent=True) or {}).get("csrf") or ""
+        if not g.session or not hmac.compare_digest(str(token), str(g.session["csrf"])):
+            return _json_error("Bad CSRF token", 403)
+        return fn(*a, **k)
+    return wrap
+
+
+def _create_session(user_id: int):
+    sid = secrets.token_urlsafe(32)
+    csrf = secrets.token_urlsafe(24)
+    exp = _now() + timedelta(days=SESSION_DAYS)
+    db.execute(
+        "INSERT INTO user_sessions (id, user_id, csrf, expires_at) VALUES (%s,%s,%s,%s)",
+        (sid, user_id, csrf, exp),
+    )
+    return sid, csrf
+
+
+def _send_mail(to: str, subject: str, body: str) -> bool:
+    """Best-effort SMTP. If not configured, log link for admin/dev."""
+    host = (os.getenv("SMTP_HOST") or "").strip()
+    if not host:
+        current_app.logger.warning("EMAIL (no SMTP) to=%s subject=%s body=%s", to, subject, body[:500])
+        return False
+    import smtplib
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["From"] = SMTP_FROM() or "noreply@ruju.local"
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
+    port = int(os.getenv("SMTP_PORT") or "587")
+    user = os.getenv("SMTP_USER") or ""
+    password = os.getenv("SMTP_PASSWORD") or ""
+    with smtplib.SMTP(host, port, timeout=20) as s:
+        s.starttls()
+        if user:
+            s.login(user, password)
+        s.send_message(msg)
+    return True
+
+
+def _device_online(last_seen) -> bool:
+    if not last_seen:
+        return False
+    if last_seen.tzinfo is None:
+        last_seen = last_seen.replace(tzinfo=timezone.utc)
+    return (_now() - last_seen).total_seconds() < 660
+
+
+def _effective_plan(dev: dict) -> tuple[str, Any]:
+    plan = (dev.get("plan") or "free").lower()
+    exp = dev.get("plan_expires_at")
+    trial_end = dev.get("trial_ends_at")
+    if plan == "pro" and exp:
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp > _now():
+            return "pro", exp
+        return "free", exp
+    if trial_end:
+        if trial_end.tzinfo is None:
+            trial_end = trial_end.replace(tzinfo=timezone.utc)
+        if trial_end > _now():
+            return "pro", trial_end
+    return "free", exp
+
+
+def device_has_pro(product_id: str) -> bool:
+    if not db.available():
+        return False
+    row = db.execute(
+        "SELECT plan, plan_expires_at, trial_ends_at FROM devices_meta WHERE product_id=%s",
+        (product_id,), fetch="one",
+    )
+    if not row:
+        return False
+    plan, exp = _effective_plan({"plan": row[0], "plan_expires_at": row[1], "trial_ends_at": row[2]})
+    return plan == "pro"
+
+
+def extend_pro(product_id: str, days: int, user_id: int | None = None):
+    row = db.execute(
+        "SELECT plan_expires_at FROM devices_meta WHERE product_id=%s",
+        (product_id,), fetch="one",
+    )
+    base = _now()
+    if row and row[0]:
+        cur = row[0]
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=timezone.utc)
+        if cur > base:
+            base = cur
+    new_exp = base + timedelta(days=days)
+    db.execute(
+        """UPDATE devices_meta SET plan='pro', plan_expires_at=%s,
+           cancel_at_period_end=FALSE, owner_user_id=COALESCE(owner_user_id,%s)
+           WHERE product_id=%s""",
+        (new_exp, user_id, product_id),
+    )
+    return new_exp
+
+
+# ---------- pages ----------
+@bp.get("/app")
+@bp.get("/app/")
+def app_page():
+    return render_template(
+        "app.html",
+        google_client_id=GOOGLE_CLIENT_ID(),
+        public_url=PUBLIC_URL(),
+    )
+
+
+@bp.get("/app/<path:filename>")
+def app_static_alias(filename):
+    # Allow /app/manifest.json style if needed; primary is /static/app/
+    root = os.path.join(current_app.root_path, "static", "app")
+    return send_from_directory(root, filename)
+
+
+@bp.get("/c/<code>")
+def claim_redirect(code):
+    code = re.sub(r"[^A-Za-z0-9]", "", code)[:16]
+    # Landing page sets sessionStorage then goes to /app
+    html = f"""<!doctype html><meta charset=utf-8>
+<script>
+sessionStorage.setItem('ruju_claim_code',{json.dumps(code)});
+location.replace('/app#/add');
+</script>
+<p>Opening Ruju…</p>"""
+    return Response(html, mimetype="text/html")
+
+
+@bp.get("/legal/<page>")
+def legal(page):
+    if page not in ("privacy", "terms", "refund"):
+        return _json_error("Not found", 404)
+    titles = {"privacy": "Privacy Policy (draft)", "terms": "Terms of Service (draft)", "refund": "Refund Policy (draft)"}
+    body = f"<h1>{titles[page]}</h1><p>Draft — replace with your final legal text. Business country default: Gambia (GM). Currency: Modem Pay GMD, PayPal USD.</p><p><a href='/app'>Back to app</a></p>"
+    return Response(f"<!doctype html><meta charset=utf-8><body style='font-family:system-ui;max-width:640px;margin:24px auto;padding:12px'>{body}</body>", mimetype="text/html")
+
+
+@bp.get("/pay/success")
+def pay_success():
+    return Response(
+        "<!doctype html><meta charset=utf-8><body style='font-family:system-ui;padding:24px'>"
+        "<h1>Payment received</h1><p>Pro unlocks after the payment is confirmed on our server "
+        "(usually within a minute). This page alone does not activate Pro.</p>"
+        "<p><a href='/app#/devices'>Back to devices</a></p></body>",
+        mimetype="text/html",
+    )
+
+
+@bp.get("/pay/cancel")
+def pay_cancel():
+    return Response(
+        "<!doctype html><meta charset=utf-8><body style='font-family:system-ui;padding:24px'>"
+        "<h1>Checkout cancelled</h1><p><a href='/app#/subscribe'>Try again</a></p></body>",
+        mimetype="text/html",
+    )
+
+
+# ---------- auth API ----------
+@bp.get("/api/user/me")
+def me():
+    user, sess = _user_by_session()
+    if not user:
+        return jsonify(user=None)
+    return jsonify(user=user, csrf=sess["csrf"], plans=db.plan_row(), providers=billing.provider_status())
+
+
+@bp.post("/api/user/register")
+def register():
+    if not db.available():
+        return _json_error("Database not configured", 503)
+    d = request.get_json(silent=True) or {}
+    name = str(d.get("name") or "").strip()[:80]
+    email = str(d.get("email") or "").strip().lower()[:120]
+    country = str(d.get("country") or "").strip()[:80]
+    address = str(d.get("address") or "").strip()[:240]
+    password = str(d.get("password") or "")
+    if not name or not EMAIL_RE.match(email) or len(password) < 8:
+        return _json_error("Name, valid email and password (8+) required")
+    if db.execute("SELECT 1 FROM app_users WHERE email=%s", (email,), fetch="one"):
+        return _json_error("Email already registered", 409)
+    vtok = secrets.token_urlsafe(24)
+    db.execute(
+        """INSERT INTO app_users (email,name,country,address,password_hash,verify_token)
+           VALUES (%s,%s,%s,%s,%s,%s)""",
+        (email, name, country, address, generate_password_hash(password), vtok),
+    )
+    row = db.execute("SELECT id FROM app_users WHERE email=%s", (email,), fetch="one")
+    link = f"{PUBLIC_URL() or request.url_root.rstrip('/')}/app#/verify?token={vtok}"
+    _send_mail(email, "Verify your Ruju email", f"Open this link to verify:\n{link}\n")
+    sid, csrf = _create_session(row[0])
+    resp = make_response(jsonify(ok=True, csrf=csrf, user={"id": row[0], "email": email, "name": name,
+                                                           "country": country, "address": address,
+                                                           "email_verified": False}))
+    _set_session_cookie(resp, sid)
+    db.audit("user", "register", email)
+    return resp
+
+
+@bp.post("/api/user/login")
+def login():
+    d = request.get_json(silent=True) or {}
+    email = str(d.get("email") or "").strip().lower()
+    password = str(d.get("password") or "")
+    row = db.execute(
+        "SELECT id,password_hash,name,country,address,email_verified FROM app_users WHERE email=%s AND deleted_at IS NULL",
+        (email,), fetch="one",
+    )
+    if not row or not row[1] or not check_password_hash(row[1], password):
+        return _json_error("Wrong email or password", 401)
+    sid, csrf = _create_session(row[0])
+    resp = make_response(jsonify(ok=True, csrf=csrf, user={
+        "id": row[0], "email": email, "name": row[2], "country": row[3],
+        "address": row[4], "email_verified": bool(row[5]),
+    }))
+    _set_session_cookie(resp, sid)
+    return resp
+
+
+@bp.post("/api/user/logout")
+@require_user
+def logout():
+    db.execute("DELETE FROM user_sessions WHERE id=%s", (g.session["id"],))
+    resp = make_response(jsonify(ok=True))
+    _clear_session_cookie(resp)
+    return resp
+
+
+@bp.post("/api/user/verify-email")
+def verify_email():
+    token = str((request.get_json(silent=True) or {}).get("token") or "")
+    if not token:
+        return _json_error("token required")
+    db.execute(
+        "UPDATE app_users SET email_verified=TRUE, verify_token=NULL WHERE verify_token=%s",
+        (token,),
+    )
+    return jsonify(ok=True)
+
+
+@bp.post("/api/user/forgot-password")
+def forgot():
+    email = str((request.get_json(silent=True) or {}).get("email") or "").strip().lower()
+    row = db.execute("SELECT id FROM app_users WHERE email=%s AND deleted_at IS NULL", (email,), fetch="one")
+    if row:
+        tok = secrets.token_urlsafe(24)
+        db.execute(
+            "UPDATE app_users SET reset_token=%s, reset_expires=%s WHERE id=%s",
+            (tok, _now() + timedelta(hours=2), row[0]),
+        )
+        link = f"{PUBLIC_URL() or request.url_root.rstrip('/')}/app#/reset?token={tok}"
+        _send_mail(email, "Reset your Ruju password", f"Reset link (2 hours):\n{link}\n")
+    return jsonify(ok=True)  # do not reveal whether email exists
+
+
+@bp.post("/api/user/reset-password")
+def reset_password():
+    d = request.get_json(silent=True) or {}
+    token = str(d.get("token") or "")
+    password = str(d.get("password") or "")
+    if len(password) < 8:
+        return _json_error("Password must be 8+ characters")
+    row = db.execute(
+        "SELECT id, reset_expires FROM app_users WHERE reset_token=%s",
+        (token,), fetch="one",
+    )
+    if not row:
+        return _json_error("Invalid token", 400)
+    exp = row[1]
+    if not exp or exp.replace(tzinfo=timezone.utc) < _now():
+        return _json_error("Token expired", 400)
+    db.execute(
+        "UPDATE app_users SET password_hash=%s, reset_token=NULL, reset_expires=NULL WHERE id=%s",
+        (generate_password_hash(password), row[0]),
+    )
+    return jsonify(ok=True)
+
+
+@bp.post("/api/user/google")
+def google_login():
+    cred = str((request.get_json(silent=True) or {}).get("credential") or "")
+    cid = GOOGLE_CLIENT_ID()
+    if not cid:
+        return _json_error("Google Sign-In not configured", 503)
+    # Verify token with Google tokeninfo (simple, server-side)
+    r = requests.get("https://oauth2.googleapis.com/tokeninfo", params={"id_token": cred}, timeout=15)
+    if not r.ok:
+        return _json_error("Invalid Google token", 401)
+    info = r.json()
+    if info.get("aud") != cid:
+        return _json_error("Google audience mismatch", 401)
+    if info.get("email_verified") not in (True, "true"):
+        return _json_error("Google email not verified", 401)
+    email = (info.get("email") or "").lower()
+    sub = info.get("sub") or ""
+    name = (info.get("name") or email.split("@")[0])[:80]
+    row = db.execute(
+        "SELECT id,name,country,address,email_verified FROM app_users WHERE google_sub=%s OR email=%s",
+        (sub, email), fetch="one",
+    )
+    if row:
+        db.execute(
+            "UPDATE app_users SET google_sub=COALESCE(google_sub,%s), email_verified=TRUE WHERE id=%s",
+            (sub, row[0]),
+        )
+        uid = row[0]
+        need_profile = not (row[2] and row[3])
+        user = {"id": uid, "email": email, "name": row[1] or name, "country": row[2],
+                "address": row[3], "email_verified": True, "need_profile": need_profile}
+    else:
+        db.execute(
+            """INSERT INTO app_users (email,name,google_sub,email_verified)
+               VALUES (%s,%s,%s,TRUE)""",
+            (email, name, sub),
+        )
+        uid = db.execute("SELECT id FROM app_users WHERE email=%s", (email,), fetch="one")[0]
+        user = {"id": uid, "email": email, "name": name, "country": "", "address": "",
+                "email_verified": True, "need_profile": True}
+    sid, csrf = _create_session(uid)
+    resp = make_response(jsonify(ok=True, csrf=csrf, user=user))
+    _set_session_cookie(resp, sid)
+    return resp
+
+
+@bp.patch("/api/user/me")
+@require_user
+@require_csrf
+def patch_me():
+    d = request.get_json(silent=True) or {}
+    name = str(d.get("name") or g.user["name"]).strip()[:80]
+    country = str(d.get("country") or g.user["country"]).strip()[:80]
+    address = str(d.get("address") or g.user["address"]).strip()[:240]
+    db.execute(
+        "UPDATE app_users SET name=%s, country=%s, address=%s WHERE id=%s",
+        (name, country, address, g.user["id"]),
+    )
+    return jsonify(ok=True, user={**g.user, "name": name, "country": country, "address": address})
+
+
+@bp.delete("/api/user/me")
+@require_user
+@require_csrf
+def delete_me():
+    # Soft-delete; unlink devices first if renew cancelled
+    rows = db.execute(
+        "SELECT product_id, cancel_at_period_end, plan, plan_expires_at FROM devices_meta WHERE owner_user_id=%s",
+        (g.user["id"],), fetch="all",
+    ) or []
+    for r in rows:
+        plan, exp = _effective_plan({"plan": r[2], "plan_expires_at": r[3], "trial_ends_at": None})
+        if plan == "pro" and not r[1]:
+            return _json_error("Cancel auto-renewal on all devices before deleting your account")
+    db.execute("UPDATE devices_meta SET owner_user_id=NULL WHERE owner_user_id=%s", (g.user["id"],))
+    db.execute("UPDATE app_users SET deleted_at=NOW(), email=email||'.deleted.'||id::text WHERE id=%s", (g.user["id"],))
+    db.execute("DELETE FROM user_sessions WHERE user_id=%s", (g.user["id"],))
+    resp = make_response(jsonify(ok=True))
+    _clear_session_cookie(resp)
+    return resp
+
+
+@bp.get("/api/user/plans")
+def plans():
+    return jsonify(plans=db.plan_row() if db.available() else {}, providers=billing.provider_status())
+
+
+# ---------- devices ----------
+@bp.get("/api/user/devices")
+@require_user
+def list_devices():
+    rows = db.execute(
+        """SELECT product_id, name, plan, plan_expires_at, trial_ends_at, cancel_at_period_end,
+                  last_seen_at, claimed_at
+           FROM devices_meta WHERE owner_user_id=%s ORDER BY claimed_at DESC NULLS LAST""",
+        (g.user["id"],), fetch="all",
+    ) or []
+    out = []
+    for r in rows:
+        plan, exp = _effective_plan({"plan": r[2], "plan_expires_at": r[3], "trial_ends_at": r[4]})
+        out.append({
+            "id": r[0], "name": r[1], "plan": plan,
+            "plan_expires_at": exp.isoformat() if exp else None,
+            "cancel_at_period_end": bool(r[5]),
+            "online": _device_online(r[6]),
+            "claimed_at": r[7].isoformat() if r[7] else None,
+        })
+    return jsonify(devices=out)
+
+
+@bp.post("/api/user/devices/claim")
+@require_user
+@require_csrf
+def claim_device():
+    d = request.get_json(silent=True) or {}
+    pid = str(d.get("product_id") or "").strip().upper()
+    code = str(d.get("claim_code") or "").strip().upper()
+    code = re.sub(r"[^A-Z0-9]", "", code)
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
+    # Rate limit attempts
+    recent = db.execute(
+        "SELECT COUNT(*) FROM device_claim_attempts WHERE ip=%s AND created_at > NOW() - INTERVAL '15 minutes'",
+        (ip,), fetch="one",
+    )
+    if recent and recent[0] >= 20:
+        return _json_error("Too many claim attempts. Wait 15 minutes.", 429)
+    if len(code) < 8:
+        db.execute(
+            "INSERT INTO device_claim_attempts (product_id, claim_code_hint, ip, ok) VALUES (%s,%s,%s,FALSE)",
+            (pid or None, code[:4], ip),
+        )
+        return _json_error("Claim code required (Device ID alone cannot claim)")
+
+    code_hash = db.hashlib_sha(code)
+    row = None
+    # Temp QR claim (10 min)
+    temp = db.execute(
+        "SELECT product_id FROM device_temp_claims WHERE code_hash=%s AND expires_at > NOW()",
+        (code_hash,), fetch="one",
+    )
+    if temp:
+        row = db.execute(
+            "SELECT product_id, name, owner_user_id, trial_used FROM devices_meta WHERE product_id=%s",
+            (temp[0],), fetch="one",
+        )
+    if not row:
+        q = "SELECT product_id, name, owner_user_id, trial_used FROM devices_meta WHERE claim_code_hash=%s"
+        args: tuple = (code_hash,)
+        if pid:
+            q += " AND product_id=%s"
+            args = (code_hash, pid)
+        row = db.execute(q, args, fetch="one")
+    db.execute(
+        "INSERT INTO device_claim_attempts (product_id, claim_code_hint, ip, ok) VALUES (%s,%s,%s,%s)",
+        (pid or (row[0] if row else None), code[:4], ip, bool(row)),
+    )
+    if not row:
+        return _json_error("Wrong claim code or Device ID", 404)
+    if row[2] and row[2] != g.user["id"]:
+        return _json_error("Device already linked to another account", 409)
+
+    plan = db.plan_row()
+    trial_days = int(plan.get("trial_days") or 0)
+    trial_ends = None
+    trial_used = bool(row[3])
+    if trial_days > 0 and not trial_used:
+        trial_ends = _now() + timedelta(days=trial_days)
+        trial_used = True
+
+    db.execute(
+        """UPDATE devices_meta SET owner_user_id=%s, claimed_at=COALESCE(claimed_at,NOW()),
+           trial_used=%s, trial_ends_at=COALESCE(trial_ends_at,%s) WHERE product_id=%s""",
+        (g.user["id"], trial_used, trial_ends, row[0]),
+    )
+    db.execute("DELETE FROM device_temp_claims WHERE product_id=%s", (row[0],))
+    db.audit(f"user:{g.user['id']}", "claim_device", row[0])
+    return jsonify(ok=True, device={"id": row[0], "name": row[1], "trial_ends_at": trial_ends.isoformat() if trial_ends else None})
+
+
+@bp.patch("/api/user/devices/<pid>")
+@require_user
+@require_csrf
+def rename_device(pid):
+    name = str((request.get_json(silent=True) or {}).get("name") or "").strip()[:60]
+    if not name:
+        return _json_error("Name required")
+    owned = db.execute(
+        "SELECT 1 FROM devices_meta WHERE product_id=%s AND owner_user_id=%s",
+        (pid, g.user["id"]), fetch="one",
+    )
+    if not owned:
+        return _json_error("Device not found", 404)
+    db.execute(
+        "UPDATE devices_meta SET name=%s WHERE product_id=%s AND owner_user_id=%s",
+        (name, pid, g.user["id"]),
+    )
+    if _sync_device_name:
+        try:
+            _sync_device_name(pid, name)
+        except Exception:
+            current_app.logger.exception("legacy rename sync failed")
+    return jsonify(ok=True)
+
+
+@bp.delete("/api/user/devices/<pid>")
+@require_user
+@require_csrf
+def unlink_device(pid):
+    row = db.execute(
+        "SELECT cancel_at_period_end, plan, plan_expires_at, trial_ends_at FROM devices_meta WHERE product_id=%s AND owner_user_id=%s",
+        (pid, g.user["id"]), fetch="one",
+    )
+    if not row:
+        return _json_error("Device not found", 404)
+    plan, exp = _effective_plan({"plan": row[1], "plan_expires_at": row[2], "trial_ends_at": row[3]})
+    if plan == "pro" and not row[0]:
+        return _json_error(
+            "Cancel auto-renewal before removing this device. "
+            "Remaining paid time stays on the device until it expires; after unlink you cannot manage renewals.",
+            400,
+        )
+    # Cancel PayPal if any
+    sub = db.execute(
+        "SELECT provider_sub_id, provider FROM subscriptions WHERE product_id=%s AND status='active' ORDER BY id DESC LIMIT 1",
+        (pid,), fetch="one",
+    )
+    if sub and sub[1] == "paypal" and sub[0]:
+        try:
+            from billing import paypal as pp
+            pp.cancel_subscription(billing.payment_mode(), sub[0], "Device unlinked")
+        except Exception:
+            current_app.logger.exception("paypal cancel on unlink")
+    db.execute(
+        "UPDATE devices_meta SET owner_user_id=NULL WHERE product_id=%s AND owner_user_id=%s",
+        (pid, g.user["id"]),
+    )
+    db.execute(
+        "UPDATE subscriptions SET status='cancelled', cancel_at_period_end=TRUE WHERE product_id=%s AND status='active'",
+        (pid,),
+    )
+    db.audit(f"user:{g.user['id']}", "unlink_device", pid)
+    return jsonify(ok=True)
+
+
+@bp.post("/api/user/devices/<pid>/subscribe")
+@require_user
+@require_csrf
+def subscribe(pid):
+    d = request.get_json(silent=True) or {}
+    provider = str(d.get("provider") or "").lower()
+    period = str(d.get("period") or "monthly").lower()
+    if provider not in ("modempay", "paypal"):
+        return _json_error("provider must be modempay or paypal")
+    if period not in ("monthly", "yearly"):
+        return _json_error("period must be monthly or yearly")
+    row = db.execute(
+        "SELECT product_id FROM devices_meta WHERE product_id=%s AND owner_user_id=%s",
+        (pid, g.user["id"]), fetch="one",
+    )
+    if not row:
+        return _json_error("Device not found", 404)
+    # Prevent double active sub
+    active = db.execute(
+        "SELECT 1 FROM subscriptions WHERE product_id=%s AND status='active' AND cancel_at_period_end=FALSE",
+        (pid,), fetch="one",
+    )
+    if active and provider == "paypal":
+        return _json_error("This device already has an active auto-renewing subscription")
+
+    plan = db.plan_row()
+    if provider == "modempay":
+        amount = plan["modem_monthly_gmd"] if period == "monthly" else plan["modem_yearly_gmd"]
+        currency = "GMD"
+    else:
+        amount = plan["paypal_monthly_usd"] if period == "monthly" else plan["paypal_yearly_usd"]
+        currency = "USD"
+
+    st = billing.provider_status()
+    if provider == "modempay" and not st["modempay"]["configured"]:
+        return _json_error(st["modempay"]["message"] or "Modem Pay unavailable", 503)
+    if provider == "paypal" and not st["paypal"]["configured"]:
+        return _json_error(st["paypal"]["message"] or "PayPal unavailable", 503)
+
+    order_id = "ord_" + secrets.token_hex(8)
+    base = PUBLIC_URL() or request.url_root.rstrip("/")
+    db.execute(
+        """INSERT INTO orders (id,user_id,product_id,provider,period,amount,currency,status,metadata_json)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,'pending',%s)""",
+        (order_id, g.user["id"], pid, provider, period, amount, currency,
+         json.dumps({"app": "ruju"})),
+    )
+    try:
+        checkout = billing.create_checkout(
+            provider=provider, order_id=order_id, amount=amount, currency=currency,
+            period=period, user_email=g.user["email"], user_name=g.user["name"],
+            product_id=pid,
+            return_url=f"{base}/pay/success?order={order_id}",
+            cancel_url=f"{base}/pay/cancel?order={order_id}",
+        )
+    except Exception as ex:
+        db.execute("UPDATE orders SET status='failed', updated_at=NOW() WHERE id=%s", (order_id,))
+        return _json_error(str(ex), 502)
+    db.execute(
+        "UPDATE orders SET provider_ref=%s, updated_at=NOW() WHERE id=%s",
+        (checkout.get("provider_ref") or "", order_id),
+    )
+    return jsonify(ok=True, order_id=order_id, checkout_url=checkout["checkout_url"])
+
+
+@bp.post("/api/user/devices/<pid>/cancel")
+@require_user
+@require_csrf
+def cancel_renew(pid):
+    row = db.execute(
+        "SELECT product_id FROM devices_meta WHERE product_id=%s AND owner_user_id=%s",
+        (pid, g.user["id"]), fetch="one",
+    )
+    if not row:
+        return _json_error("Device not found", 404)
+    db.execute(
+        "UPDATE devices_meta SET cancel_at_period_end=TRUE WHERE product_id=%s",
+        (pid,),
+    )
+    sub = db.execute(
+        "SELECT id, provider, provider_sub_id FROM subscriptions WHERE product_id=%s AND status='active' ORDER BY id DESC LIMIT 1",
+        (pid,), fetch="one",
+    )
+    if sub:
+        db.execute(
+            "UPDATE subscriptions SET cancel_at_period_end=TRUE, updated_at=NOW() WHERE id=%s",
+            (sub[0],),
+        )
+        if sub[1] == "paypal" and sub[2]:
+            try:
+                from billing import paypal as pp
+                pp.cancel_subscription(billing.payment_mode(), sub[2], "User cancelled renewal")
+                db.execute("UPDATE subscriptions SET status='cancelled' WHERE id=%s", (sub[0],))
+            except Exception as ex:
+                return _json_error(f"Marked local cancel; PayPal: {ex}", 502)
+    return jsonify(ok=True, message="Access continues until the paid period ends.")
+
+
+@bp.get("/api/user/payments")
+@require_user
+def user_payments():
+    rows = db.execute(
+        """SELECT id, order_id, product_id, provider, amount, currency, status, created_at
+           FROM payments WHERE user_id=%s ORDER BY id DESC LIMIT 100""",
+        (g.user["id"],), fetch="all",
+    ) or []
+    out = []
+    for r in rows:
+        out.append({
+            "id": r[0], "order_id": r[1], "product_id": r[2], "provider": r[3],
+            "amount": float(r[4]), "currency": r[5], "status": r[6],
+            "created_at": r[7].isoformat() if r[7] else None,
+        })
+    return jsonify(payments=out)
+
+
+# ---------- webhooks ----------
+@bp.post("/api/webhooks/modempay")
+def webhook_modem():
+    raw = request.get_data()
+    sig = request.headers.get("x-modem-signature", "")
+    if not billing.verify_modem_signature(raw, sig):
+        return "Invalid signature", 400
+    try:
+        event = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return "Bad JSON", 400
+    eid = str((event.get("payload") or {}).get("id") or "") + ":" + str(event.get("event") or "")
+    if not eid.strip(":"):
+        eid = "modem:" + hashlib.sha256(raw).hexdigest()[:32]
+    if db.execute("SELECT 1 FROM webhook_events WHERE id=%s", (eid,), fetch="one"):
+        return "", 200
+    db.execute(
+        "INSERT INTO webhook_events (id, provider, event_type, raw_json) VALUES (%s,'modempay',%s,%s)",
+        (eid, str(event.get("event") or ""), raw.decode("utf-8", "replace")),
+    )
+    ev = event.get("event") or ""
+    payload = event.get("payload") or {}
+    if ev == "charge.succeeded":
+        _activate_modem_charge(payload)
+    elif ev in ("charge.failed", "charge.cancelled"):
+        _modem_fail(payload, ev)
+    elif ev == "charge.refunded":
+        _modem_refund(payload)
+    db.execute("UPDATE webhook_events SET processed=TRUE WHERE id=%s", (eid,))
+    return "", 200
+
+
+def _modem_fail(payload: dict, ev: str):
+    meta = payload.get("metadata") or {}
+    if meta.get("app") != "ruju":
+        return
+    order_id = meta.get("order_id")
+    if not order_id:
+        return
+    db.execute(
+        "UPDATE orders SET status=%s, updated_at=NOW() WHERE id=%s AND status='pending'",
+        ("failed" if "fail" in ev else "cancelled", order_id),
+    )
+
+
+def _modem_refund(payload: dict):
+    meta = payload.get("metadata") or {}
+    if meta.get("app") != "ruju":
+        return
+    order_id = meta.get("order_id")
+    amount = float(payload.get("amount") or 0)
+    currency = str(payload.get("currency") or "GMD").upper()
+    db.execute(
+        """INSERT INTO payments (order_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json)
+           VALUES (%s,%s,'modempay',%s,%s,%s,'refunded',%s)""",
+        (order_id, meta.get("product_id"), str(payload.get("id") or ""), amount, currency, json.dumps(payload)),
+    )
+    if order_id:
+        order = db.execute(
+            "SELECT product_id FROM orders WHERE id=%s", (order_id,), fetch="one",
+        )
+        if order:
+            db.execute(
+                "UPDATE devices_meta SET plan='free', plan_expires_at=NOW() WHERE product_id=%s",
+                (order[0],),
+            )
+
+
+def _activate_modem_charge(payload: dict):
+    meta = payload.get("metadata") or {}
+    if meta.get("app") != "ruju":
+        return
+    order_id = meta.get("order_id")
+    if not order_id:
+        return
+    order = db.execute(
+        "SELECT id,user_id,product_id,period,amount,currency,status FROM orders WHERE id=%s",
+        (order_id,), fetch="one",
+    )
+    if not order or order[6] == "paid":
+        return
+    amount = float(payload.get("amount") or 0)
+    currency = str(payload.get("currency") or "").upper()
+    if abs(amount - float(order[4])) > 0.01 or currency != str(order[5]).upper():
+        db.audit("webhook", "modem_amount_mismatch", f"{order_id}:{amount}:{currency}")
+        return
+    days = 30 if order[3] == "monthly" else 365
+    extend_pro(order[2], days, order[1])
+    db.execute("UPDATE orders SET status='paid', updated_at=NOW() WHERE id=%s", (order_id,))
+    db.execute(
+        """INSERT INTO payments (order_id,user_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json)
+           VALUES (%s,%s,%s,'modempay',%s,%s,%s,'succeeded',%s)""",
+        (order_id, order[1], order[2], str(payload.get("id") or ""), amount, currency, json.dumps(payload)),
+    )
+    db.execute(
+        """INSERT INTO subscriptions (user_id,product_id,provider,period,status,current_period_end,cancel_at_period_end)
+           VALUES (%s,%s,'modempay',%s,'active',NOW()+(%s||' days')::interval,TRUE)""",
+        (order[1], order[2], order[3], str(days)),
+    )
+
+
+@bp.post("/api/webhooks/paypal")
+def webhook_paypal():
+    body = request.get_json(silent=True) or {}
+    headers = {k.upper().replace("_", "-"): v for k, v in request.headers.items()}
+    # Normalize common PayPal header names
+    hmap = {k: request.headers.get(k) for k in (
+        "PAYPAL-AUTH-ALGO", "PAYPAL-CERT-URL", "PAYPAL-TRANSMISSION-ID",
+        "PAYPAL-TRANSMISSION-SIG", "PAYPAL-TRANSMISSION-TIME",
+    )}
+    if not billing.verify_paypal_webhook(hmap, body):
+        return "Invalid signature", 400
+    eid = str(body.get("id") or "")
+    if not eid:
+        return "Missing id", 400
+    if db.execute("SELECT 1 FROM webhook_events WHERE id=%s", (eid,), fetch="one"):
+        return "", 200
+    db.execute(
+        "INSERT INTO webhook_events (id, provider, event_type, raw_json) VALUES (%s,'paypal',%s,%s)",
+        (eid, str(body.get("event_type") or ""), json.dumps(body)),
+    )
+    et = body.get("event_type") or ""
+    resource = body.get("resource") or {}
+    if et in ("BILLING.SUBSCRIPTION.ACTIVATED", "PAYMENT.SALE.COMPLETED"):
+        _activate_paypal(resource, et)
+    elif et in ("BILLING.SUBSCRIPTION.CANCELLED", "BILLING.SUBSCRIPTION.SUSPENDED", "BILLING.SUBSCRIPTION.EXPIRED"):
+        _paypal_status(resource, et)
+    elif et in ("PAYMENT.SALE.REFUNDED", "PAYMENT.SALE.REVERSED"):
+        _paypal_refund(resource)
+    db.execute("UPDATE webhook_events SET processed=TRUE WHERE id=%s", (eid,))
+    return "", 200
+
+
+def _activate_paypal(resource: dict, et: str):
+    custom = str(resource.get("custom_id") or resource.get("custom") or "")
+    order_id = ""
+    if custom.startswith("ruju:"):
+        order_id = custom.split(":", 1)[1]
+    # SALE completed may nest custom differently
+    if not order_id and "billing_agreement_id" in resource:
+        sub_id = resource.get("billing_agreement_id")
+        sub = db.execute(
+            "SELECT product_id, user_id, period FROM subscriptions WHERE provider_sub_id=%s ORDER BY id DESC LIMIT 1",
+            (sub_id,), fetch="one",
+        )
+        if sub:
+            days = 30 if sub[2] == "monthly" else 365
+            extend_pro(sub[0], days, sub[1])
+            amount = float((resource.get("amount") or {}).get("total") or 0)
+            currency = (resource.get("amount") or {}).get("currency") or "USD"
+            db.execute(
+                """INSERT INTO payments (user_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json)
+                   VALUES (%s,%s,'paypal',%s,%s,%s,'succeeded',%s)""",
+                (sub[1], sub[0], str(resource.get("id") or ""), amount, currency, json.dumps(resource)),
+            )
+            return
+    if not order_id:
+        return
+    order = db.execute(
+        "SELECT id,user_id,product_id,period,amount,currency,status FROM orders WHERE id=%s",
+        (order_id,), fetch="one",
+    )
+    if not order:
+        return
+    days = 30 if order[3] == "monthly" else 365
+    extend_pro(order[2], days, order[1])
+    db.execute("UPDATE orders SET status='paid', updated_at=NOW() WHERE id=%s", (order_id,))
+    sub_id = resource.get("id") if et.startswith("BILLING") else resource.get("billing_agreement_id")
+    if sub_id:
+        db.execute(
+            """INSERT INTO subscriptions (user_id,product_id,provider,provider_sub_id,period,status,current_period_end)
+               VALUES (%s,%s,'paypal',%s,%s,'active',NOW()+(%s||' days')::interval)""",
+            (order[1], order[2], sub_id, order[3], str(days)),
+        )
+    amount = float(order[4])
+    db.execute(
+        """INSERT INTO payments (order_id,user_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json)
+           VALUES (%s,%s,%s,'paypal',%s,%s,%s,'succeeded',%s)""",
+        (order_id, order[1], order[2], str(resource.get("id") or ""), amount, order[5], json.dumps(resource)),
+    )
+
+
+def _paypal_status(resource: dict, et: str):
+    sub_id = resource.get("id")
+    if not sub_id:
+        return
+    status = "cancelled" if "CANCEL" in et or "EXPIRED" in et else "suspended"
+    db.execute(
+        "UPDATE subscriptions SET status=%s, cancel_at_period_end=TRUE, updated_at=NOW() WHERE provider_sub_id=%s",
+        (status, sub_id),
+    )
+    row = db.execute(
+        "SELECT product_id FROM subscriptions WHERE provider_sub_id=%s ORDER BY id DESC LIMIT 1",
+        (sub_id,), fetch="one",
+    )
+    if row:
+        db.execute(
+            "UPDATE devices_meta SET cancel_at_period_end=TRUE WHERE product_id=%s",
+            (row[0],),
+        )
+
+
+def _paypal_refund(resource: dict):
+    db.execute(
+        """INSERT INTO payments (provider,provider_payment_id,amount,currency,status,raw_json)
+           VALUES ('paypal',%s,%s,%s,'refunded',%s)""",
+        (
+            str(resource.get("id") or ""),
+            float((resource.get("amount") or {}).get("total") or 0),
+            (resource.get("amount") or {}).get("currency") or "USD",
+            json.dumps(resource),
+        ),
+    )

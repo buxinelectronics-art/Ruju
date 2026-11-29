@@ -71,15 +71,16 @@
  #include <math.h>
  #include <time.h>
  #include "huruf_bitmaps.h"
+ #include "qrcode.h"                 // ricmoo QRCode (LOCK_VERSION 3 in qrcode.h)
  
  // Wi-Fi is NOT written in the code: the owner enters it from a phone.
  #define SETUP_AP_NAME  "Quran Player"
  
  // ---- your backend (copy ID and token from the dashboard; do not commit real secrets) ----
  #define BACKEND_HOST "ruju-zxb0.onrender.com"   // no https://, no slash
- #define PRODUCT_ID   "YOUR_PRODUCT_ID"
- #define DEVICE_TOKEN "YOUR_DEVICE_TOKEN"
- #define FW_VERSION   "7.3"
+ #define PRODUCT_ID   "QP-F25ABFFA"
+ #define DEVICE_TOKEN "owDMt4bJ-o9EkX7l37tgMX8nd_7kMt_s8UCP8GDNm80"
+ #define FW_VERSION   "7.4"
  // Default content site (dashboard can override per device). No trailing slash.
  #define CONTENT_BASE_URL "https://buxinelectronics-art.github.io/Ruju"
  #define CONTENT_SURAH 255          // Clip.surah for GitHub Pages / content MP3s
@@ -108,7 +109,7 @@
  U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, 6, 5);
  
  // ---------------- tuning ----------------
- static const size_t   RING_SIZE      = 32768;  // compressed audio buffer (~4 s at 64 kbps)
+ static const size_t   RING_SIZE      = 24576;  // compressed audio buffer (saves RAM for TLS)
  static const size_t   PREBUFFER      = 12288;  // fill this much before (re)starting sound
  static const size_t   LOW_WATER      = 1600;   // fade out before the buffer runs dry
  static const size_t   IN_SIZE        = 4096;   // decoder input window
@@ -134,6 +135,9 @@
  static const size_t   FLAC_BLOCK     = 1024;
  static const uint32_t AI_REPLY_MS    = 60000;              // a sleeping server is slow
  static const uint32_t HELLO_MS       = 300000;             // check in every 5 minutes
+ static const uint32_t TLS_HEAP_MIN   = 55000;              // free heap before a TLS handshake
+ static const uint32_t PRO_MAX_AGE_S  = 3UL * 86400UL;      // cached Pro max age (3 days)
+ static const uint32_t PRO_POLL_MS    = 15000;              // Pro lock screen re-check
  
  // =====================================================================
  //                              QURAN DATA
@@ -264,7 +268,8 @@
    bool     docWant;
    bool     docDone;
    bool     docOk;
-   uint8_t  docErr;             // 0 ok, 1 wifi, 2 notfound, 3 other
+   bool     docAuth;            // true = GET backend /api/device/content/... (Bearer)
+   uint8_t  docErr;             // 0 ok, 1 wifi, 2 notfound, 3 other, 4 pro_required
    uint32_t docGen;
    char     docReq[80];
    char     docBuf[4096];
@@ -285,7 +290,8 @@
  
  enum Screen : uint8_t {
    SCR_HOME = 0, SCR_PLAYER = 1, SCR_AYAHS = 2, SCR_SETTINGS = 3, SCR_AI = 4,
-   SCR_ADHAN = 5, SCR_HURUF = 6, SCR_HADITH = 7, SCR_QA = 8, SCR_SONGS = 9
+   SCR_ADHAN = 5, SCR_HURUF = 6, SCR_HADITH = 7, SCR_QA = 8, SCR_SONGS = 9,
+   SCR_PRO = 10
  };
  enum PlayMode : uint8_t { MODE_SURAH = 0, MODE_AYAH = 1 };
  enum BootPhase : uint8_t { BOOT_WIFI, BOOT_BISMILLAH, BOOT_DONE };
@@ -295,8 +301,9 @@
  enum MethodId : uint8_t { METH_MWL = 0, METH_ISNA = 1, METH_EGYPT = 2, METH_UMM = 3, METH_KARACHI = 4 };
  enum AsrId : uint8_t { ASR_SHAFI = 0, ASR_HANAFI = 1 };
  enum HighLatId : uint8_t { HL_NONE = 0, HL_MIDNIGHT = 1, HL_ONESEVENTH = 2, HL_ANGLE = 3 };
- enum DocErr : uint8_t { DOC_OK = 0, DOC_WIFI = 1, DOC_NOTFOUND = 2, DOC_BAD = 3 };
+ enum DocErr : uint8_t { DOC_OK = 0, DOC_WIFI = 1, DOC_NOTFOUND = 2, DOC_BAD = 3, DOC_PRO = 4 };
  struct KeyEvent { uint8_t key; uint8_t repeat; };   // repeat 0 = fresh press
+ enum ProFeat : uint8_t { PF_NONE = 0, PF_AI = 1, PF_HADITH = 2, PF_QA = 3 };
  
  // Cloud / Preferences settings used by Adhan and (later) content screens.
  struct DeviceSettings {
@@ -330,6 +337,21 @@
  static char adhanSavedUrl[2][252];   // 0=adhan 1=fajr — survive restarts
  static char songUrls[10][252];
  static char itemAudioUrl[252];       // Hadith / Q&A optional absolute URL
+ 
+ // Pro (AI / Hadith / Q&A) — online is source of truth; cache max 3 days
+ static volatile bool proCached = false;
+ static uint32_t proCachedEpoch = 0;          // unix time, or uptime-sec if no NTP
+ static char claimUrl[72] = "";               // short /c/CODE URL for QR
+ static ProFeat proPending = PF_NONE;
+ static volatile bool proPollWant = false;
+ static volatile int8_t proPollResult = 0;    // 0 idle, 1 pro, -1 free, -2 error
+ static bool proChecking = false;
+ static bool proNeedNow = false;
+ static uint32_t proLastPollMs = 0;
+ static volatile bool proRequiredFlag = false; // AI/content 402 -> UI lock screen
+ static void openProGate(ProFeat f);
+ static void tryOpenPro(ProFeat f);
+ static void proPollUi();
  
  // Adhan auto-play runtime (Phase 2)
  enum AdhanRun : uint8_t { AR_IDLE = 0, AR_WAIT_AI = 1, AR_PLAYING = 2, AR_BEEP = 3, AR_HOLD = 4 };
@@ -481,7 +503,11 @@
    return true;
  }
  
- static void putBits(BitWriter& w, uint32_t v, int count) {   // count <= 24
+// One work area for two jobs that never run together (both in the audio task):
+// the FLAC encoder (mic mode) and the MP3 decoder output (playback).
+static int32_t workBuf[1152];
+
+static void putBits(BitWriter& w, uint32_t v, int count) {   // count <= 24
    w.acc = (w.acc << count) | (v & ((1UL << count) - 1));
    w.bits += count;
    while (w.bits >= 8) { w.bits -= 8; w.p[w.n++] = (uint8_t)(w.acc >> w.bits); }
@@ -513,7 +539,7 @@
  
  // Encode one block of FLAC_BLOCK samples. Returns bytes written (< 2 KB).
  static size_t flacFrame(const int16_t* in, uint32_t frameNo, uint8_t* out) {
-   static int32_t r[FLAC_BLOCK];
+   int32_t* r = workBuf;
    BitWriter w = {out, 0, 0, 0};
    putBits(w, 0xFFF8, 16);
    putBits(w, 0xA, 4);                 // 1024 samples
@@ -574,6 +600,7 @@
  static const char* const HOST = "everyayah.com";
  static WiFiClientSecure client;
  static WiFiClientSecure aiClient;        // our backend (certificate verified)
+ static bool tlsHeapOk();                 // >= TLS_HEAP_MIN free (stops idle TLS)
  
  // Reserve a slot for a new clip. Waits while all slots are full.
  static bool openClip(uint32_t gen, const Clip& c, uint32_t len) {
@@ -716,6 +743,21 @@
    sh.docWant = true;
    sh.docDone = false;
    sh.docOk = false;
+   sh.docAuth = false;
+   sh.docErr = DOC_BAD;
+   sh.docBuf[0] = 0;
+   unlockSh();
+ }
+ 
+ // Authenticated Pro content: kindAndItem e.g. "hadith/index.json"
+ static void proDocRequest(const char* kindAndItem) {
+   lockSh();
+   sh.docGen++;
+   snprintf(sh.docReq, sizeof(sh.docReq), "%s", kindAndItem);
+   sh.docWant = true;
+   sh.docDone = false;
+   sh.docOk = false;
+   sh.docAuth = true;
    sh.docErr = DOC_BAD;
    sh.docBuf[0] = 0;
    unlockSh();
@@ -729,7 +771,13 @@
    unlockSh();
  }
  
- // Fetch a small JSON/text file from the content host into sh.docBuf.
+ // Forward decls used by authenticated doc fetch
+ static bool aiGetRequest(uint32_t gen, const char* path);
+ static int  aiReadReply(uint32_t gen);
+ static bool tlsHeapOk();
+ static char aiBody[4096];                 // reply from the server (also used by Pro content GET)
+ 
+ // Fetch a small JSON/text file from the content host (or Pro backend) into sh.docBuf.
  static void docFetchOnce(uint32_t gen) {
    if (WiFi.status() != WL_CONNECTED) {
      lockSh();
@@ -738,11 +786,62 @@
      return;
    }
    char reqPath[96], rel[72];
-   lockSh(); snprintf(rel, sizeof(rel), "%s", sh.docReq); unlockSh();
+   bool auth = false;
+   lockSh();
+   snprintf(rel, sizeof(rel), "%s", sh.docReq);
+   auth = sh.docAuth;
+   unlockSh();
+ 
+   // ---- Pro content via backend (Bearer + X-Product-ID) ----
+   if (auth) {
+     client.stop();
+     if (!tlsHeapOk()) {
+       lockSh();
+       if (gen == sh.docGen) { sh.docDone = true; sh.docOk = false; sh.docErr = DOC_WIFI; sh.docWant = false; }
+       unlockSh();
+       return;
+     }
+     char api[96];
+     snprintf(api, sizeof(api), "/api/device/content/%s", rel);
+     lockSh(); uint32_t agen = sh.ai.gen; unlockSh();
+     helloRunning = true;
+     int code = aiGetRequest(agen, api) ? aiReadReply(agen) : 0;
+     helloRunning = false;
+     size_t got = 0;
+     if (code == 200) {
+       got = strlen(aiBody);
+       if (got >= sizeof(sh.docBuf)) got = sizeof(sh.docBuf) - 1;
+       lockSh();
+       if (gen == sh.docGen) {
+         memcpy(sh.docBuf, aiBody, got);
+         sh.docBuf[got] = 0;
+       }
+       unlockSh();
+     }
+     aiClient.stop();
+     lockSh();
+     if (gen == sh.docGen) {
+       sh.docDone = true;
+       sh.docWant = false;
+       if (code == 402) { sh.docOk = false; sh.docErr = DOC_PRO; }
+       else if (code == 404) { sh.docOk = false; sh.docErr = DOC_NOTFOUND; }
+       else if (code != 200 || got == 0) { sh.docOk = false; sh.docErr = DOC_BAD; }
+       else { sh.docOk = true; sh.docErr = DOC_OK; }
+     }
+     unlockSh();
+     return;
+   }
+ 
    if (contentBase[0]) snprintf(reqPath, sizeof(reqPath), "%s/%s", contentBase, rel);
    else snprintf(reqPath, sizeof(reqPath), "/%s", rel);
  
    client.stop();
+   if (!tlsHeapOk()) {
+     lockSh();
+     if (gen == sh.docGen) { sh.docDone = true; sh.docOk = false; sh.docErr = DOC_WIFI; sh.docWant = false; }
+     unlockSh();
+     return;
+   }
    client.useBuiltinCACertBundle();
    client.setHandshakeTimeout(12);
    if (!client.connect(contentHost, 443, 8000)) {
@@ -835,7 +934,15 @@
  static FetchResult fetchOnce(uint32_t gen, const Clip& c, Download& dl) {
    const bool voice = (c.surah == 0);          // AI answer from our backend
    const bool content = (c.surah == CONTENT_SURAH);
-   WiFiClientSecure& cl = voice ? aiClient : client;
+   char target[256] = "";
+   if (content) {
+     lockSh();
+     snprintf(target, sizeof(target), "%s", sh.contentPath);
+     unlockSh();
+   }
+   const bool backendContent = content && (strncmp(target, "/api/", 5) == 0);
+   // One TLS session: backend traffic shares aiClient; Pages/Quran use client.
+   WiFiClientSecure& cl = (voice || backendContent) ? aiClient : client;
  
    char hostBuf[96];
    char path[280];
@@ -849,14 +956,20 @@
      unlockSh();
      snprintf(auth, sizeof(auth), "Authorization: Bearer %s\r\nX-Product-ID: %s\r\n", DEVICE_TOKEN, PRODUCT_ID);
    } else if (content) {
-     char target[256];
-     lockSh();
-     snprintf(target, sizeof(target), "%s", sh.contentPath);
-     unlockSh();
-     if (strncmp(target, "https://", 8) == 0) {
+     if (backendContent) {
+       // Pro Hadith/Q&A MP3 on our backend (same auth as voice)
+       client.stop();
+       snprintf(hostBuf, sizeof(hostBuf), "%s", BACKEND_HOST);
+       snprintf(path, sizeof(path), "%s", target);
+       snprintf(auth, sizeof(auth), "Authorization: Bearer %s\r\nX-Product-ID: %s\r\n",
+                DEVICE_TOKEN, PRODUCT_ID);
+     } else if (strncmp(target, "https://", 8) == 0) {
        absContent = true;
        if (!parseHttpsUrl(target, hostBuf, sizeof(hostBuf), path, sizeof(path)))
          return FR_NOTFOUND;
+       if (strcmp(hostBuf, BACKEND_HOST) == 0)
+         snprintf(auth, sizeof(auth), "Authorization: Bearer %s\r\nX-Product-ID: %s\r\n",
+                  DEVICE_TOKEN, PRODUCT_ID);
      } else {
        snprintf(hostBuf, sizeof(hostBuf), "%s", contentHost);
        if (contentBase[0])
@@ -885,7 +998,8 @@
      if (absContent) needNew = true;
      if (needNew) {
        cl.stop();
-       if (voice || content) cl.useBuiltinCACertBundle(); else cl.setInsecure();
+       if (!tlsHeapOk()) return FR_RETRY;
+       if (voice || content || backendContent) cl.useBuiltinCACertBundle(); else cl.setInsecure();
        cl.setHandshakeTimeout(12);
        if (!cl.connect(hostBuf, 443, 8000)) {
          LOGF("connect failed, heap=%u\n", (unsigned)ESP.getFreeHeap());
@@ -1067,7 +1181,7 @@
  // =====================================================================
  //                  DEEN AI  (runs inside the network task)
  // =====================================================================
- static char aiBody[4096];                 // reply from the server
+ // aiBody declared earlier (Pro content fetch + AI replies)
  
  // ---- UTF-8 -> screen-safe ASCII ----
  static void asciiClean(const char* in, char* out, size_t outSz) {
@@ -1184,22 +1298,50 @@
    return true;
  }
  
- static bool aiOpenRequest(uint32_t gen, const char* path, const char* type, size_t length) {
-   if (!aiClient.connected()) {
-     aiClient.stop();
-     aiClient.useBuiltinCACertBundle();
-     aiClient.setHandshakeTimeout(20);          // Render free tier can be slow to wake
-     if (!aiClient.connect(BACKEND_HOST, 443, 20000)) {
-       LOGF("backend connect failed, heap=%u\n", (unsigned)ESP.getFreeHeap());
-       return false;
-     }
+ static bool tlsHeapOk() {
+   if (ESP.getFreeHeap() >= TLS_HEAP_MIN) return true;
+   client.stop();
+   aiClient.stop();
+   vTaskDelay(pdMS_TO_TICKS(20));
+   if (ESP.getFreeHeap() >= TLS_HEAP_MIN) return true;
+   LOGF("TLS heap low: %u\n", (unsigned)ESP.getFreeHeap());
+   return false;
+ }
+ 
+ static bool aiConnect(uint32_t gen) {
+   if (!tlsHeapOk()) return false;
+   if (aiClient.connected()) return true;
+   aiClient.stop();
+   aiClient.useBuiltinCACertBundle();
+   aiClient.setHandshakeTimeout(20);          // Render free tier can be slow to wake
+   if (!aiClient.connect(BACKEND_HOST, 443, 20000)) {
+     LOGF("backend connect failed, heap=%u\n", (unsigned)ESP.getFreeHeap());
+     return false;
    }
+   if (aiStale(gen)) { aiClient.stop(); return false; }
+   return true;
+ }
+ 
+ static bool aiOpenRequest(uint32_t gen, const char* path, const char* type, size_t length) {
+   if (!aiConnect(gen)) return false;
    char h[480];
    int n = snprintf(h, sizeof(h),
                     "POST %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nX-Product-ID: %s\r\n"
                     "X-Firmware: " FW_VERSION "\r\nAccept-Encoding: identity\r\n"
                     "Content-Type: %s\r\nContent-Length: %u\r\nConnection: keep-alive\r\n\r\n",
                     path, BACKEND_HOST, DEVICE_TOKEN, PRODUCT_ID, type, (unsigned)length);
+   return n < (int)sizeof(h) && aiSend(gen, h, n);
+ }
+ 
+ // Authenticated GET (Pro status / Pro content). One TLS client at a time.
+ static bool aiGetRequest(uint32_t gen, const char* path) {
+   if (!aiConnect(gen)) return false;
+   char h[400];
+   int n = snprintf(h, sizeof(h),
+                    "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nX-Product-ID: %s\r\n"
+                    "X-Firmware: " FW_VERSION "\r\nAccept: */*\r\nAccept-Encoding: identity\r\n"
+                    "Connection: keep-alive\r\n\r\n",
+                    path, BACKEND_HOST, DEVICE_TOKEN, PRODUCT_ID);
    return n < (int)sizeof(h) && aiSend(gen, h, n);
  }
  
@@ -1262,6 +1404,15 @@
  static void aiHttpError(uint32_t gen, int code) {
    char msg[24];
    LOGF("backend HTTP %d: %.200s\n", code, code ? aiBody : "");
+   if (code == 402) {
+     // Pro required — UI shows the lock / QR screen
+     lockSh();
+     if (gen == sh.ai.gen) { sh.ai.phase = AI_IDLE; sh.ai.open = false; }
+     unlockSh();
+     proPending = PF_AI;
+     proRequiredFlag = true;
+     return;
+   }
    if (code == 0) snprintf(msg, sizeof(msg), "No connection");
    else if (code == 401) snprintf(msg, sizeof(msg), "Bad login");
    else if (code == 503) snprintf(msg, sizeof(msg), "Server busy");
@@ -1725,6 +1876,71 @@
    unlockSh();
  }
  
+ static bool proCacheValid() {
+   if (!proCached) return false;
+   time_t now = time(nullptr);
+   if (now > 1700000000L && proCachedEpoch > 1700000000UL)
+     return ((uint32_t)now - proCachedEpoch) <= PRO_MAX_AGE_S;
+   if (proCachedEpoch < 1700000000UL)
+     return ((millis() / 1000UL) - proCachedEpoch) <= PRO_MAX_AGE_S;
+   return false;
+ }
+ 
+ static void proSavePrefs() {
+   Preferences p;
+   if (!p.begin("pro", false)) return;
+   p.putBool("ok", (bool)proCached);
+   p.putULong("at", proCachedEpoch);
+   p.putString("claim", claimUrl);
+   p.end();
+ }
+ 
+ static void proLoadPrefs() {
+   Preferences p;
+   if (!p.begin("pro", true)) return;
+   proCached = p.getBool("ok", false);
+   proCachedEpoch = p.getULong("at", 0);
+   String c = p.getString("claim", "");
+   p.end();
+   snprintf(claimUrl, sizeof(claimUrl), "%s", c.c_str());
+   if (!proCacheValid()) proCached = false;
+ }
+ 
+ static void proSet(bool on) {
+   proCached = on;
+   time_t now = time(nullptr);
+   if (now > 1700000000L) proCachedEpoch = (uint32_t)now;
+   else proCachedEpoch = millis() / 1000UL;
+   proSavePrefs();
+ }
+ 
+ static void proApplyHelloBody() {
+   int pro = jsonInt(aiBody, "\"pro\"", -1);
+   char curl[72];
+   if (jsonFind(aiBody, "claim_url", curl, sizeof(curl))) {
+     if (strcmp(claimUrl, curl) != 0) {
+       snprintf(claimUrl, sizeof(claimUrl), "%s", curl);
+       proSavePrefs();
+     }
+   }
+   if (pro >= 0) proSet(pro != 0);
+ }
+ 
+ static void proStatusFetch(uint32_t gen) {
+   client.stop();
+   helloRunning = true;
+   int code = aiGetRequest(gen, "/api/device/pro-status") ? aiReadReply(gen) : 0;
+   helloRunning = false;
+   aiClient.stop();
+   if (code == 200) {
+     int p = jsonInt(aiBody, "\"pro\"", 0);
+     proSet(p != 0);
+     proPollResult = p ? 1 : -1;
+   } else {
+     proPollResult = -2;
+   }
+ }
+ 
  // Periodic check-in: shows the device online and fetches remote settings.
  static void helloStep() {
    static uint32_t last = 0, wait = 3000, version = 0;
@@ -1742,6 +1958,7 @@
    last = millis();
    wait = (code == 200) ? HELLO_MS : 60000;
    if (code != 200) { LOGF("hello failed: %d\n", code); return; }
+   proApplyHelloBody();                 // always refresh Pro / claim_url
    uint32_t v = (uint32_t)jsonInt(aiBody, "\"config_version\"", 0);
    if (v == 0) v = 1;
    if (v == version && version != 0) return;     // apply only when changed
@@ -1802,6 +2019,21 @@
    uint32_t doneGen = 0;
    for (;;) {
      if (aiNetStep()) continue;
+ 
+     if (proPollWant) {
+       lockSh();
+       bool busy = sh.active || sh.ai.open;
+       uint32_t gen = sh.ai.gen;
+       unlockSh();
+       if (!busy && WiFi.status() == WL_CONNECTED) {
+         proPollWant = false;
+         proStatusFetch(gen);
+       } else {
+         vTaskDelay(pdMS_TO_TICKS(20));
+       }
+       continue;
+     }
+ 
      helloStep();
  
      lockSh();
@@ -1852,7 +2084,7 @@
  // =====================================================================
  static uint8_t  inBuf[IN_SIZE + 64];
  static size_t   inLen = 0;
- static int16_t  pcm[1152 * 2];          // decoder output, then stereo I2S block
+ static int16_t* const pcm = (int16_t*)workBuf;          // decoder output, then stereo I2S block
  static uint32_t i2sRate = 44100;
  static int32_t  curGain = 0;            // Q15
  static uint32_t clipRate = 0;           // locked by the first good frame
@@ -1861,8 +2093,8 @@
  
  static bool i2sInit() {
    i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-   cc.dma_desc_num = 8;
-   cc.dma_frame_num = 384;                 // 12 KB total, ~70 ms at 44.1 kHz
+   cc.dma_desc_num = 6;
+   cc.dma_frame_num = 384;                 // 9 KB total, ~52 ms at 44.1 kHz
    cc.auto_clear = true;                   // silence (not a loop) when we stop writing
    if (i2s_new_channel(&cc, &i2sTx, nullptr) != ESP_OK) return false;
  
@@ -2641,7 +2873,8 @@
  static char hadithTitle[64], hadithSource[160];
  static char hadithText[1504];
  static int hadithLines = 0;
- static char hadithLine[40][26];
+ static char textLines[48][26];          // shared by Hadith and Q&A
+static char (*const hadithLine)[26] = textLines;
  
  enum QaMode : uint8_t { QA_TOPICS = 0, QA_ITEM = 1 };
  static QaMode qaMode = QA_TOPICS;
@@ -2650,9 +2883,10 @@
  static char qaTopicId[16][24];
  static char qaTopicName[16][28];
  static int qaTopicCounts[16];
- static char qaQuestion[304], qaAnswer[1504], qaSource[160];
+ static char qaQuestion[304], qaSource[160];
+static char (&qaAnswer)[1504] = hadithText;
  static int qaLines = 0;
- static char qaLine[48][26];
+ static char (*const qaLine)[26] = textLines;
  
  enum SongMode : uint8_t { SONG_LIST = 0, SONG_PLAY = 1 };
  static SongMode songMode = SONG_LIST;
@@ -2719,9 +2953,7 @@
    hadithTitle[0] = hadithText[0] = hadithSource[0] = 0;
    hadithLines = 0;
    stopContentAudio();
-   char path[72];
-   snprintf(path, sizeof(path), "hadith/index.json?v=%lu", (unsigned long)contentVerHadith);
-   docRequest(path);
+   proDocRequest("hadith/index.json");
  }
  
  static void hadithLoadItem() {
@@ -2731,10 +2963,10 @@
    hadithPhase = LP_LOAD;
    hadithScroll = 0;
    stopContentAudio();
-   char path[72];
+   char path[40];
    uint16_t num = (hadithIdx >= 0 && hadithIdx < hadithCount) ? hadithNums[hadithIdx] : (uint16_t)(hadithIdx + 1);
-   snprintf(path, sizeof(path), "hadith/%03u.json?v=%lu", (unsigned)num, (unsigned long)contentVerHadith);
-   docRequest(path);
+   snprintf(path, sizeof(path), "hadith/%03u.json", (unsigned)num);
+   proDocRequest(path);
  }
  
  static void qaOpen() {
@@ -2742,9 +2974,7 @@
    qaPhase = LP_LOAD;
    qaTopicCount = qaTopicSel = qaItemCount = qaItemIdx = qaScroll = 0;
    stopContentAudio();
-   char path[72];
-   snprintf(path, sizeof(path), "qa/index.json?v=%lu", (unsigned long)contentVerQa);
-   docRequest(path);
+   proDocRequest("qa/index.json");
  }
  
  static void qaLoadItem() {
@@ -2754,10 +2984,9 @@
    qaPhase = LP_LOAD;
    qaScroll = 0;
    stopContentAudio();
-   char path[80];
-   snprintf(path, sizeof(path), "qa/%s/%03d.json?v=%lu",
-            qaTopicId[qaTopicSel], qaItemIdx + 1, (unsigned long)contentVerQa);
-   docRequest(path);
+   char path[48];
+   snprintf(path, sizeof(path), "qa/%s/%03d.json", qaTopicId[qaTopicSel], qaItemIdx + 1);
+   proDocRequest(path);
  }
  
  static int songPageOf(int idx) {
@@ -2918,8 +3147,7 @@
    bool done = sh.docDone;
    bool ok = sh.docOk;
    uint8_t err = sh.docErr;
-   static char buf[4096];
-   if (done) memcpy(buf, sh.docBuf, sizeof(buf));
+   char* buf = sh.docBuf;      // safe: refilled only after a new docRequest below
    sh.docDone = false;
    unlockSh();
    if (!done) return;
@@ -2941,6 +3169,7 @@
  
    if (screen == SCR_HADITH) {
      if (!ok) {
+       if (err == DOC_PRO) { openProGate(PF_HADITH); return; }
        hadithPhase = (err == DOC_WIFI) ? LP_ERR : (err == DOC_NOTFOUND ? LP_EMPTY : LP_ERR);
        status = (err == DOC_WIFI) ? "No Wi-Fi" : (err == DOC_NOTFOUND) ? "Not found" : "Error";
        dirty = true;
@@ -2975,6 +3204,7 @@
  
    if (screen == SCR_QA) {
      if (!ok) {
+       if (err == DOC_PRO) { openProGate(PF_QA); return; }
        qaPhase = (err == DOC_WIFI) ? LP_ERR : (err == DOC_NOTFOUND ? LP_EMPTY : LP_ERR);
        status = (err == DOC_WIFI) ? "No Wi-Fi" : (err == DOC_NOTFOUND) ? "Not found" : "Error";
        dirty = true;
@@ -3067,6 +3297,47 @@
    char mid[20];
    snprintf(mid, sizeof(mid), "%02d %s", hurufIdx + 1, HURUF_NAMES[hurufIdx]);
    drawFooter("1/2 Letter", mid, contentPlaying ? "OK Stop" : "OK Play");
+ }
+ 
+ // Pro lock: white QR on OLED (lit = white), quiet-zone border, short claim URL (v3).
+ static void drawProQr(const char* url) {
+   if (!url || !url[0]) { txtC(28, "No claim link"); return; }
+   uint8_t qbuf[qrcode_getBufferSize(3)];
+   QRCode qr;
+   if (qrcode_initText(&qr, qbuf, 3, ECC_LOW, url) != 0) {
+     txtC(28, "QR too long");
+     return;
+   }
+   const int border = 2, scale = 1;
+   int dim = (qr.size + border * 2) * scale;
+   int ox = (128 - dim) / 2;
+   int oy = 12;
+   u8g2.setDrawColor(1);
+   u8g2.drawBox(ox, oy, dim, dim);          // white background + border
+   u8g2.setDrawColor(0);
+   for (uint8_t y = 0; y < qr.size; y++) {
+     for (uint8_t x = 0; x < qr.size; x++) {
+       if (qrcode_getModule(&qr, x, y))
+         u8g2.drawPixel(ox + (x + border) * scale, oy + (y + border) * scale);
+     }
+   }
+   u8g2.setDrawColor(1);
+ }
+ 
+ void drawPro() {
+   u8g2.setFont(u8g2_font_6x10_tr);
+   txtC(0, "This is for Pro");
+   if (proChecking && !claimUrl[0]) {
+     txtC(28, "Checking...");
+   } else {
+     char url[80];
+     if (claimUrl[0]) snprintf(url, sizeof(url), "%s", claimUrl);
+     else snprintf(url, sizeof(url), "https://%s/app#/subscribe", BACKEND_HOST);
+     drawProQr(url);
+     u8g2.setFont(u8g2_font_5x7_tr);
+     txtC(46, proChecking ? "Checking..." : "Scan to subscribe");
+   }
+   drawFooter("<Back", "OK Check", nullptr);
  }
  
  void drawHadith() {
@@ -3420,6 +3691,7 @@
       case SCR_HADITH:   drawHadith(); break;
       case SCR_QA:       drawQA();     break;
       case SCR_SONGS:    drawSongs();  break;
+      case SCR_PRO:      drawPro();    break;
      }
    }
    u8g2.sendBuffer();
@@ -3510,15 +3782,87 @@
    dirty = true;
  }
  
- void openAI() {
+ static void openAIUngated() {
    if (session) stopPlayback("Stopped");       // player keeps its place
-   aiReturn = screen;
+   aiReturn = (screen == SCR_PRO) ? SCR_HOME : screen;
    aiReturnPrev = prevScreen;
    aiSetOpen(true);
    aiPhase = AI_IDLE;
    aiReady = false;
    aiLineCount = aiScroll = 0;
    goScreen(SCR_AI);
+ }
+ 
+ static void openProFeature(ProFeat f) {
+   ProFeat feat = f;
+   proPending = PF_NONE;
+   proChecking = false;
+   if (feat == PF_AI) openAIUngated();
+   else if (feat == PF_HADITH) { hadithOpen(); goScreen(SCR_HADITH); }
+   else if (feat == PF_QA) { qaOpen(); goScreen(SCR_QA); }
+ }
+ 
+ // Lock screen + request online pro-status poll.
+ static void openProGate(ProFeat f) {
+   proPending = f;
+   proNeedNow = false;
+   proLastPollMs = millis();
+   proChecking = (WiFi.status() == WL_CONNECTED);
+   if (proChecking) proPollWant = true;
+   goScreen(SCR_PRO);
+ }
+ 
+ // Prefer online check; if cache valid open immediately; else SCR_PRO.
+ static void tryOpenPro(ProFeat f) {
+   if (WiFi.status() == WL_CONNECTED) {
+     if (proCacheValid()) {
+       openProFeature(f);
+       return;
+     }
+     openProGate(f);
+     return;
+   }
+   if (proCacheValid()) openProFeature(f);
+   else openProGate(f);
+ }
+ 
+ static void proPollUi() {
+   if (proRequiredFlag) {
+     proRequiredFlag = false;
+     if (screen == SCR_AI) { playerStop(); aiSetOpen(false); }
+     if (proPending == PF_NONE) proPending = PF_AI;
+     openProGate(proPending);
+     dirty = true;
+   }
+   if (proPollResult != 0) {
+     int8_t r = proPollResult;
+     proPollResult = 0;
+     proChecking = false;
+     if (r == 1) {
+       if (proPending != PF_NONE) openProFeature(proPending);
+       else if (screen == SCR_PRO) goScreen(SCR_HOME);
+       dirty = true;
+     } else if (r == -2 && proCacheValid()) {
+       if (proPending != PF_NONE) openProFeature(proPending);
+     } else if (r == -1 || r == -2) {
+       if (screen != SCR_PRO) openProGate(proPending != PF_NONE ? proPending : PF_AI);
+       dirty = true;
+     }
+   }
+   // While lock screen is open: poll every 15s (KEY3 also sets proNeedNow).
+   if (screen == SCR_PRO && WiFi.status() == WL_CONNECTED) {
+     if (proNeedNow || (millis() - proLastPollMs >= PRO_POLL_MS)) {
+       proNeedNow = false;
+       proLastPollMs = millis();
+       proChecking = true;
+       proPollWant = true;
+       dirty = true;
+     }
+   }
+ }
+ 
+ void openAI() {
+   tryOpenPro(PF_AI);
  }
  
  void closeAI() {
@@ -3558,6 +3902,12 @@
    }
    if (adhanAlert && adhanRun == AR_HOLD) {
      adhanDismiss();
+     return;
+   }
+   if (screen == SCR_PRO) {
+     proPending = PF_NONE;
+     proChecking = false;
+     goScreen(SCR_HOME);
      return;
    }
    if (screen == SCR_QA && qaMode == QA_ITEM) {
@@ -3638,7 +3988,8 @@
    adhanResumeScreen = (screen == SCR_AI) ? aiReturn : screen;
    if (adhanResumeScreen == SCR_ADHAN || adhanResumeScreen == SCR_AI ||
        adhanResumeScreen == SCR_HURUF || adhanResumeScreen == SCR_HADITH ||
-       adhanResumeScreen == SCR_QA || adhanResumeScreen == SCR_SONGS)
+       adhanResumeScreen == SCR_QA || adhanResumeScreen == SCR_SONGS ||
+       adhanResumeScreen == SCR_PRO)
      adhanResumeScreen = SCR_PLAYER;
    adhanResumeWantPlay = session && !paused && surah >= 1 && surah <= 114;
  
@@ -3858,6 +4209,12 @@
      return;
    }
  
+   if (screen == SCR_PRO) {
+     if (k == KEY4) { goBack(); return; }
+     if (k == KEY3) { proNeedNow = true; proChecking = true; dirty = true; return; }
+     return;                                   // ignore KEY5 / nav on lock screen
+   }
+ 
    if (k == KEY4) { goBack(); return; }
    if (k == KEY5) {
      if (adhanAlert) {                         // clear Adhan so AI does not overlap
@@ -3915,11 +4272,9 @@
            hurufOpen();
            goScreen(SCR_HURUF);
          } else if (homeSel == 4) {
-           hadithOpen();
-           goScreen(SCR_HADITH);
+           tryOpenPro(PF_HADITH);
          } else if (homeSel == 5) {
-           qaOpen();
-           goScreen(SCR_QA);
+           tryOpenPro(PF_QA);
          } else if (homeSel == 6) {
            songsOpen();
            goScreen(SCR_SONGS);
@@ -3960,10 +4315,10 @@
          if (contentPlaying) stopContentAudio();
          else if (itemAudioUrl[0]) startContentMp3(itemAudioUrl);
          else {
-           char path[48];
+           char path[56];
            uint16_t num = hadithNums[hadithIdx];
-           snprintf(path, sizeof(path), "hadith/%03u.mp3?v=%lu",
-                    (unsigned)num, (unsigned long)contentVerHadith);
+           snprintf(path, sizeof(path), "/api/device/content/hadith/%03u.mp3",
+                    (unsigned)num);
            startContentMp3(path);
          }
        } else {
@@ -3997,9 +4352,9 @@
            if (contentPlaying) stopContentAudio();
            else if (itemAudioUrl[0]) startContentMp3(itemAudioUrl);
            else {
-             char path[64];
-             snprintf(path, sizeof(path), "qa/%s/%03d.mp3?v=%lu",
-                      qaTopicId[qaTopicSel], qaItemIdx + 1, (unsigned long)contentVerQa);
+             char path[72];
+             snprintf(path, sizeof(path), "/api/device/content/qa/%s/%03d.mp3",
+                      qaTopicId[qaTopicSel], qaItemIdx + 1);
              startContentMp3(path);
            }
          } else {
@@ -4136,6 +4491,7 @@
    if (!ssid.length() || digitalRead(BTN[3]) == LOW) runWifiSetup(ssid.length() > 0);
  
    dsLoadPrefs();
+   proLoadPrefs();
    contentParseUrl(ds.contentUrl);
    timeApplyZone();
    adhanLoadFired();
@@ -4206,6 +4562,7 @@
    applyCloudSettings();
    adhanTick();
    contentPollDocs();
+   proPollUi();
  
    if (bootPhase == BOOT_BISMILLAH && !session) finishBoot();
  
@@ -4235,6 +4592,7 @@
      else if (aiPhase == AI_LISTENED || aiPhase == AI_THINKING) period = 350;
    }
    if (screen == SCR_ADHAN || adhanAlert || adhanRun == AR_WAIT_AI) period = 500;
+   if (screen == SCR_PRO) period = 500;
    if (dirty || now - lastDraw >= period) {
      dirty = false;
      lastDraw = now;

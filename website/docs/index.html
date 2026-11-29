@@ -72,6 +72,8 @@
   </p>
   <nav>
     <button type="button" data-tab="devices" class="on">Devices</button>
+    <button type="button" data-tab="users">Users</button>
+    <button type="button" data-tab="payments">Payments</button>
     <button type="button" data-tab="adhan">Adhan</button>
     <button type="button" data-tab="huruf">Huruf</button>
     <button type="button" data-tab="hadith">Hadith</button>
@@ -85,13 +87,58 @@
     <form id="add" class="box">
       <input id="name" placeholder="Device name" required>
       <button>Add device</button>
-      <p id="newDevice"></p>
+      <div id="newDevice"></div>
     </form>
     <div class="box device-toolbar">
       <input id="deviceSearch" type="search" placeholder="Search name or product ID" autocomplete="off">
       <button type="button" id="refreshDevices">Refresh status</button>
     </div>
     <div id="list"></div>
+  </section>
+
+  <section id="tab-users" hidden>
+    <div class="box device-toolbar">
+      <input id="userSearch" type="search" placeholder="Search name or email" autocomplete="off">
+      <button type="button" id="refreshUsers">Search</button>
+    </div>
+    <div id="usersList"></div>
+    <div id="userDetail" class="box" hidden></div>
+  </section>
+
+  <section id="tab-payments" hidden>
+    <div class="box" id="payProviders"></div>
+    <form id="paySettings" class="box">
+      <b>Plan &amp; pricing</b>
+      <label class="row"><span>Business country</span><input id="pay_business_country" name="business_country"></label>
+      <label class="row"><span>Trial days</span><input id="pay_trial_days" name="trial_days" type="number" min="0" step="1"></label>
+      <label class="row"><span>ModemPay monthly (GMD)</span><input id="pay_modem_monthly_gmd" name="modem_monthly_gmd" type="number" min="0" step="any"></label>
+      <label class="row"><span>ModemPay yearly (GMD)</span><input id="pay_modem_yearly_gmd" name="modem_yearly_gmd" type="number" min="0" step="any"></label>
+      <label class="row"><span>PayPal monthly (USD)</span><input id="pay_paypal_monthly_usd" name="paypal_monthly_usd" type="number" min="0" step="any"></label>
+      <label class="row"><span>PayPal yearly (USD)</span><input id="pay_paypal_yearly_usd" name="paypal_yearly_usd" type="number" min="0" step="any"></label>
+      <label class="row"><span>AI daily limit</span><input id="pay_ai_daily_limit" name="ai_daily_limit" type="number" min="0" step="1"></label>
+      <label class="row"><span>PayPal plan ID (monthly)</span><input id="pay_paypal_plan_monthly_id" name="paypal_plan_monthly_id"></label>
+      <label class="row"><span>PayPal plan ID (yearly)</span><input id="pay_paypal_plan_yearly_id" name="paypal_plan_yearly_id"></label>
+      <label class="row"><span>Pro features (comma-separated)</span><input id="pay_pro_features" name="pro_features" placeholder="ai, hadith, qa"></label>
+      <button>Save pricing</button>
+    </form>
+    <div class="box">
+      <b>Totals</b>
+      <div id="payTotals"></div>
+      <p class="hint"><button type="button" id="payExportCsv" style="width:auto;margin:6px 0 0">Download payments CSV</button></p>
+    </div>
+    <div class="box">
+      <b>Subscriptions</b>
+      <div id="paySubs"></div>
+    </div>
+    <div class="box">
+      <b>Payments</b>
+      <div id="payList"></div>
+    </div>
+    <div class="box">
+      <b>Audit log</b>
+      <button type="button" id="refreshAudit" style="width:auto;margin:0 0 8px">Refresh audit</button>
+      <div id="payAudit"></div>
+    </div>
   </section>
 
   <section id="tab-adhan" hidden>
@@ -250,6 +297,8 @@ let songsPending = []; // {file, link, title, artist, status, error, client_id}
 let storageInfo = { default: "github", providers: [] };
 let devicesCache = [];
 let checkingPid = null;
+let usersCache = [];
+let selectedUserId = null;
 
 async function call(path, method = "GET", body) {
   const r = await fetch(API + "/api/admin" + path, {
@@ -328,13 +377,117 @@ function fmtSeen(device) {
   if (s < 86400) return "offline · seen " + Math.floor(s / 3600) + "h ago";
   return "offline · seen " + Math.floor(s / 86400) + "d ago";
 }
+function fmtIso(v) {
+  if (!v) return "—";
+  try { return new Date(v).toLocaleString(); } catch (_) { return String(v); }
+}
+function qrImg(data) {
+  return el("img", {
+    alt: "QR code",
+    width: "160",
+    height: "160",
+    src: "https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=" + encodeURIComponent(data || ""),
+    style: "display:block;margin:8px 0;background:#fff;border:1px solid #ccc"
+  });
+}
+function claimBlock(claimCode, claimUrl, qrText) {
+  const wrap = el("div", { class: "box", style: "margin:8px 0;background:#f7f7f7" });
+  wrap.appendChild(el("b", { text: "Claim code (shown once)" }));
+  if (claimCode) wrap.appendChild(el("p", { text: "Code: " + claimCode }));
+  if (claimUrl) wrap.appendChild(el("p", { text: "URL: " + claimUrl }));
+  const data = qrText || claimUrl || claimCode;
+  if (data) wrap.appendChild(qrImg(data));
+  return wrap;
+}
 function openDeviceModal(device) {
   $("deviceModalTitle").textContent = device.name || "Device";
   $("deviceModalSub").textContent =
     `${device.id} — ${fmtSeen(device)} (cfg v${device.config_version})`;
   const body = $("deviceModalBody");
-  body.replaceChildren(deviceSettingsForm(device));
+  const ownerBox = el("div", { class: "box" });
+  ownerBox.appendChild(el("p", { class: "hint", text: "Loading owner…" }));
+  body.replaceChildren(ownerBox, deviceSettingsForm(device));
   $("deviceModalBg").classList.add("open");
+  loadDeviceOwnerPanel(device.id, ownerBox);
+}
+async function loadDeviceOwnerPanel(pid, box) {
+  try {
+    const d = await call("/devices/" + encodeURIComponent(pid) + "/owner");
+    const info = d.device || {};
+    const pays = d.payments || [];
+    box.replaceChildren();
+    box.appendChild(el("h3", { text: "Owner & plan" }));
+    if (info.owner_user_id) {
+      box.appendChild(el("p", { text: "Name: " + (info.owner_name || "—") }));
+      box.appendChild(el("p", { text: "Email: " + (info.owner_email || "—") }));
+      box.appendChild(el("p", { text: "Country: " + (info.owner_country || "—") }));
+      box.appendChild(el("p", { text: "Address: " + (info.owner_address || "—") }));
+      box.appendChild(el("p", { class: "hint", text: "User #" + info.owner_user_id }));
+    } else {
+      box.appendChild(el("p", { class: "hint", text: "No owner linked yet." }));
+    }
+    box.appendChild(el("p", { text: "Claimed: " + fmtIso(info.claimed_at) }));
+    box.appendChild(el("p", { text: "Plan: " + (info.plan || "—") +
+      (info.cancel_at_period_end ? " (cancel at period end)" : "") }));
+    box.appendChild(el("p", { text: "Expires: " + fmtIso(info.plan_expires_at) }));
+    if (info.trial_ends_at) box.appendChild(el("p", { text: "Trial ends: " + fmtIso(info.trial_ends_at) }));
+    box.appendChild(el("p", { text: "Last seen: " + fmtIso(info.last_seen_at) }));
+    if (info.claim_code_hint) {
+      box.appendChild(el("p", { class: "hint", text: "Claim hint: " + info.claim_code_hint }));
+    }
+
+    box.appendChild(el("h3", { text: "Payments on this device" }));
+    if (!pays.length) {
+      box.appendChild(el("p", { class: "hint", text: "No payments." }));
+    } else {
+      box.appendChild(previewTable(pays.map(p => ({
+        id: p.id, provider: p.provider, amount: p.amount, currency: p.currency,
+        status: p.status, created: fmtIso(p.created_at)
+      })), ["id", "provider", "amount", "currency", "status", "created"]));
+    }
+
+    const claimWrap = el("div");
+    claimWrap.appendChild(el("h3", { text: "Claim QR" }));
+    const claimOut = el("div");
+    const regen = el("button", { type: "button", text: "Regenerate claim code" });
+    regen.onclick = () => run(async () => {
+      const r = await call("/devices/" + encodeURIComponent(pid) + "/claim-code", "POST", {});
+      claimOut.replaceChildren(claimBlock(r.claim_code, r.claim_url, r.qr_text || r.claim_url));
+      setMsg("Claim code regenerated.", true);
+    });
+    claimWrap.append(regen, claimOut);
+    box.appendChild(claimWrap);
+
+    box.appendChild(el("h3", { text: "Admin actions" }));
+    const actions = el("div", { class: "device-row" });
+    const actBox = el("div", { class: "actions" });
+    const unlink = el("button", { type: "button", text: "Unlink owner" });
+    unlink.onclick = () => confirm("Unlink owner from this device?") && run(async () => {
+      await call("/devices/" + encodeURIComponent(pid) + "/unlink", "POST", {});
+      setMsg("Owner unlinked.", true);
+      await loadDeviceOwnerPanel(pid, box);
+    });
+    const daysIn = el("input", { type: "number", min: "1", max: "3660", value: "30",
+      style: "width:88px;margin:0", title: "Grant Pro days" });
+    const grant = el("button", { type: "button", text: "Grant Pro" });
+    grant.onclick = () => run(async () => {
+      const days = Number(daysIn.value) || 30;
+      const r = await call("/devices/" + encodeURIComponent(pid) + "/grant-pro", "POST", { days });
+      setMsg("Pro granted until " + fmtIso(r.plan_expires_at) + ".", true);
+      await loadDeviceOwnerPanel(pid, box);
+    });
+    const revoke = el("button", { type: "button", text: "Revoke Pro" });
+    revoke.onclick = () => confirm("Revoke Pro on this device?") && run(async () => {
+      await call("/devices/" + encodeURIComponent(pid) + "/revoke-pro", "POST", {});
+      setMsg("Pro revoked.", true);
+      await loadDeviceOwnerPanel(pid, box);
+    });
+    actBox.append(unlink, daysIn, grant, revoke);
+    actions.appendChild(actBox);
+    box.appendChild(actions);
+  } catch (e) {
+    box.replaceChildren(el("p", { class: "err", text: e.message || "Failed to load owner" }));
+  }
 }
 function deviceSettingsForm(device) {
   const form = el("form");
@@ -1034,10 +1187,15 @@ $("storageSave").onclick = () => run(async () => {
 });
 
 function showTab(name) {
-  ["devices","adhan","huruf","hadith","qa","songs","storage","api"].forEach(t => {
+  ["devices","users","payments","adhan","huruf","hadith","qa","songs","storage","api"].forEach(t => {
     $("tab-" + t).hidden = t !== name;
   });
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
+  if (name === "users") loadUsers().catch(e => setMsg(e.message, false));
+  if (name === "payments") {
+    loadPayments().catch(e => setMsg(e.message, false));
+    loadAudit().catch(e => setMsg(e.message, false));
+  }
   if (name === "adhan") loadAdhan().catch(e => setMsg(e.message, false));
   if (name === "huruf") loadHuruf().catch(e => setMsg(e.message, false));
   if (name === "hadith") loadHadithLive().catch(e => setMsg(e.message, false));
@@ -1046,6 +1204,200 @@ function showTab(name) {
   if (name === "storage") loadStorage().catch(e => setMsg(e.message, false));
 }
 document.querySelectorAll("nav button").forEach(b => b.onclick = () => showTab(b.dataset.tab));
+
+async function loadUsers() {
+  const q = ($("userSearch").value || "").trim();
+  const path = "/users" + (q ? ("?q=" + encodeURIComponent(q)) : "");
+  const d = await call(path);
+  usersCache = d.users || [];
+  renderUsersList();
+  if (selectedUserId) {
+    const still = usersCache.some(u => u.id === selectedUserId);
+    if (still) await showUserDetail(selectedUserId);
+    else { selectedUserId = null; $("userDetail").hidden = true; $("userDetail").replaceChildren(); }
+  }
+}
+function renderUsersList() {
+  const box = $("usersList");
+  box.replaceChildren();
+  if (!usersCache.length) {
+    box.appendChild(el("p", { class: "hint", text: "No users found." }));
+    return;
+  }
+  usersCache.forEach(u => {
+    const row = el("div", { class: "box device-row" });
+    const info = el("div", { class: "info" });
+    info.appendChild(el("strong", { text: u.name || "(no name)" }));
+    info.appendChild(el("span", { text: (u.email || "") + " · #" + u.id +
+      (u.email_verified ? " · verified" : " · unverified") +
+      (u.country ? " · " + u.country : "") }));
+    const actions = el("div", { class: "actions" });
+    const view = el("button", { type: "button", text: "View" });
+    view.onclick = () => run(async () => { await showUserDetail(u.id); });
+    actions.appendChild(view);
+    row.append(info, actions);
+    box.appendChild(row);
+  });
+}
+async function showUserDetail(uid) {
+  selectedUserId = uid;
+  const d = await call("/users/" + uid);
+  const u = d.user || {};
+  const devices = d.devices || [];
+  const box = $("userDetail");
+  box.hidden = false;
+  box.replaceChildren();
+  box.appendChild(el("b", { text: "User profile" }));
+  box.appendChild(el("p", { text: "Name: " + (u.name || "—") }));
+  box.appendChild(el("p", { text: "Email: " + (u.email || "—") }));
+  box.appendChild(el("p", { text: "Country: " + (u.country || "—") }));
+  box.appendChild(el("p", { text: "Address: " + (u.address || "—") }));
+  box.appendChild(el("p", { class: "hint", text: "#" + u.id +
+    (u.email_verified ? " · verified" : " · unverified") +
+    " · created " + fmtIso(u.created_at) }));
+  box.appendChild(el("h3", { text: "Devices" }));
+  if (!devices.length) {
+    box.appendChild(el("p", { class: "hint", text: "No devices linked." }));
+    return;
+  }
+  box.appendChild(previewTable(devices.map(dv => ({
+    id: dv.id,
+    name: dv.name || "",
+    plan: dv.plan || "",
+    status: dv.plan_expires_at ? ("exp " + fmtIso(dv.plan_expires_at)) : (dv.last_seen_at ? ("seen " + fmtIso(dv.last_seen_at)) : "—"),
+  })), ["id", "name", "plan", "status"]));
+}
+$("refreshUsers").onclick = () => run(async () => { await loadUsers(); });
+$("userSearch").onkeydown = e => {
+  if (e.key === "Enter") { e.preventDefault(); run(async () => { await loadUsers(); }); }
+};
+
+function fillPaySettings(plans) {
+  const p = plans || {};
+  $("pay_business_country").value = p.business_country || "";
+  $("pay_trial_days").value = p.trial_days != null ? p.trial_days : "";
+  $("pay_modem_monthly_gmd").value = p.modem_monthly_gmd != null ? p.modem_monthly_gmd : "";
+  $("pay_modem_yearly_gmd").value = p.modem_yearly_gmd != null ? p.modem_yearly_gmd : "";
+  $("pay_paypal_monthly_usd").value = p.paypal_monthly_usd != null ? p.paypal_monthly_usd : "";
+  $("pay_paypal_yearly_usd").value = p.paypal_yearly_usd != null ? p.paypal_yearly_usd : "";
+  $("pay_ai_daily_limit").value = p.ai_daily_limit != null ? p.ai_daily_limit : "";
+  $("pay_paypal_plan_monthly_id").value = p.paypal_plan_monthly_id || "";
+  $("pay_paypal_plan_yearly_id").value = p.paypal_plan_yearly_id || "";
+  $("pay_pro_features").value = Array.isArray(p.pro_features) ? p.pro_features.join(", ") : "";
+}
+async function loadPayments() {
+  const d = await call("/payments");
+  const provBox = $("payProviders");
+  provBox.replaceChildren(el("b", { text: "Payment providers" }));
+  const providers = d.providers || {};
+  const mode = providers.mode || "—";
+  provBox.appendChild(el("p", { text: "Mode: " + mode + " (test/live)" }));
+  ["modempay", "paypal"].forEach(key => {
+    const st = providers[key] || {};
+    const line = el("p");
+    const label = key === "modempay" ? "ModemPay" : "PayPal";
+    if (st.configured) {
+      line.className = "ok";
+      line.textContent = label + ": configured · " + (st.mode || mode);
+    } else {
+      line.className = "err";
+      line.textContent = label + ": disabled / not configured" +
+        (st.message ? " — " + st.message : "");
+    }
+    provBox.appendChild(line);
+  });
+  if (providers.public_url) {
+    provBox.appendChild(el("p", { class: "hint", text: "Public URL: " + providers.public_url }));
+  }
+  fillPaySettings(d.plans || {});
+
+  const totals = d.totals || [];
+  const totBox = $("payTotals");
+  totBox.replaceChildren();
+  if (!totals.length) totBox.appendChild(el("p", { class: "hint", text: "No payment totals yet." }));
+  else totBox.appendChild(previewTable(totals.map(t => ({
+    currency: t.currency, status: t.status, sum: t.sum
+  })), ["currency", "status", "sum"]));
+
+  const subs = d.subscriptions || [];
+  const subBox = $("paySubs");
+  subBox.replaceChildren();
+  if (!subs.length) subBox.appendChild(el("p", { class: "hint", text: "No subscriptions." }));
+  else subBox.appendChild(previewTable(subs.map(s => ({
+    id: s.id, user: s.user_id, device: s.product_id, provider: s.provider,
+    period: s.period, status: s.status,
+    ends: fmtIso(s.current_period_end),
+    cancel: s.cancel_at_period_end ? "yes" : ""
+  })), ["id", "user", "device", "provider", "period", "status", "ends", "cancel"]));
+
+  const pays = d.payments || [];
+  const payBox = $("payList");
+  payBox.replaceChildren();
+  if (!pays.length) payBox.appendChild(el("p", { class: "hint", text: "No payments." }));
+  else payBox.appendChild(previewTable(pays.map(p => ({
+    id: p.id, order: p.order_id || "", user: p.user_id, device: p.product_id || "",
+    provider: p.provider, amount: p.amount, currency: p.currency, status: p.status,
+    created: fmtIso(p.created_at)
+  })), ["id", "order", "user", "device", "provider", "amount", "currency", "status", "created"]));
+}
+async function loadAudit() {
+  const d = await call("/audit");
+  const box = $("payAudit");
+  const events = d.events || [];
+  box.replaceChildren();
+  if (!events.length) {
+    box.appendChild(el("p", { class: "hint", text: "No audit events." }));
+    return;
+  }
+  box.appendChild(previewTable(events.map(e => ({
+    id: e.id, actor: e.actor, action: e.action, detail: e.detail || "",
+    created: fmtIso(e.created_at)
+  })), ["id", "actor", "action", "detail", "created"]));
+}
+$("paySettings").onsubmit = e => {
+  e.preventDefault();
+  const features = ($("pay_pro_features").value || "").split(",").map(s => s.trim()).filter(Boolean);
+  const body = {
+    business_country: $("pay_business_country").value.trim() || null,
+    trial_days: $("pay_trial_days").value === "" ? null : Number($("pay_trial_days").value),
+    modem_monthly_gmd: $("pay_modem_monthly_gmd").value === "" ? null : Number($("pay_modem_monthly_gmd").value),
+    modem_yearly_gmd: $("pay_modem_yearly_gmd").value === "" ? null : Number($("pay_modem_yearly_gmd").value),
+    paypal_monthly_usd: $("pay_paypal_monthly_usd").value === "" ? null : Number($("pay_paypal_monthly_usd").value),
+    paypal_yearly_usd: $("pay_paypal_yearly_usd").value === "" ? null : Number($("pay_paypal_yearly_usd").value),
+    ai_daily_limit: $("pay_ai_daily_limit").value === "" ? null : Number($("pay_ai_daily_limit").value),
+    paypal_plan_monthly_id: $("pay_paypal_plan_monthly_id").value.trim() || null,
+    paypal_plan_yearly_id: $("pay_paypal_plan_yearly_id").value.trim() || null,
+    pro_features: features,
+  };
+  run(async () => {
+    const r = await call("/payments/settings", "POST", body);
+    fillPaySettings(r.plans || body);
+    setMsg("Payment settings saved.", true);
+    await loadPayments();
+  });
+};
+$("payExportCsv").onclick = () => run(async () => {
+  const r = await fetch(API + "/api/admin/payments/export.csv", {
+    headers: { "X-Admin-Password": password }
+  });
+  if (!r.ok) {
+    const err = (await r.json().catch(() => ({}))).error || "Export failed";
+    throw new Error(err);
+  }
+  const blob = await r.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "ruju-payments.csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  setMsg("CSV downloaded.", true);
+});
+$("refreshAudit").onclick = () => run(async () => {
+  await loadAudit();
+  setMsg("Audit refreshed.", true);
+});
 
 $("login").onsubmit = e => {
   e.preventDefault();
@@ -1067,8 +1419,14 @@ $("add").onsubmit = e => {
   e.preventDefault();
   run(async () => {
     const d = await call("/devices", "POST", { name: $("name").value });
-    $("newDevice").textContent =
-      `Copy into Arduino now (token shown once):\n\n#define PRODUCT_ID   "${d.product_id}"\n#define DEVICE_TOKEN "${d.token}"`;
+    const out = $("newDevice");
+    out.replaceChildren();
+    out.appendChild(el("p", {
+      text: `Copy into Arduino now (token shown once):\n\n#define PRODUCT_ID   "${d.product_id}"\n#define DEVICE_TOKEN "${d.token}"`
+    }));
+    if (d.claim_code || d.claim_url) {
+      out.appendChild(claimBlock(d.claim_code, d.claim_url, d.claim_url || d.claim_code));
+    }
     $("name").value = "";
     await loadDevices();
   });

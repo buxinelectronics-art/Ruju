@@ -1,0 +1,319 @@
+"""Neon Postgres schema + helpers. Extends the existing `store` JSON blob safely."""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import threading
+import time
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+
+_lock = threading.Lock()
+_migrated = False
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS store (
+  id INT PRIMARY KEY,
+  data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_users (
+  id BIGSERIAL PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL DEFAULT '',
+  country TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  password_hash TEXT,
+  google_sub TEXT UNIQUE,
+  email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  verify_token TEXT,
+  reset_token TEXT,
+  reset_expires TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  deleted_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+  id TEXT PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+  csrf TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS devices_meta (
+  product_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  token_hash TEXT NOT NULL DEFAULT '',
+  claim_code_hash TEXT NOT NULL DEFAULT '',
+  claim_code_hint TEXT NOT NULL DEFAULT '',
+  owner_user_id BIGINT REFERENCES app_users(id) ON DELETE SET NULL,
+  claimed_at TIMESTAMPTZ,
+  plan TEXT NOT NULL DEFAULT 'free',
+  plan_expires_at TIMESTAMPTZ,
+  trial_used BOOLEAN NOT NULL DEFAULT FALSE,
+  trial_ends_at TIMESTAMPTZ,
+  cancel_at_period_end BOOLEAN NOT NULL DEFAULT FALSE,
+  last_seen_at TIMESTAMPTZ,
+  settings_json TEXT NOT NULL DEFAULT '{}',
+  config_version INT NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS device_claim_attempts (
+  id BIGSERIAL PRIMARY KEY,
+  product_id TEXT,
+  claim_code_hint TEXT,
+  ip TEXT,
+  ok BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS device_temp_claims (
+  product_id TEXT PRIMARY KEY,
+  code_hash TEXT NOT NULL,
+  code_plain TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plan_settings (
+  id INT PRIMARY KEY DEFAULT 1,
+  business_country TEXT NOT NULL DEFAULT 'GM',
+  trial_days INT NOT NULL DEFAULT 7,
+  modem_monthly_gmd NUMERIC(12,2) NOT NULL DEFAULT 150,
+  modem_yearly_gmd NUMERIC(12,2) NOT NULL DEFAULT 1500,
+  paypal_monthly_usd NUMERIC(12,2) NOT NULL DEFAULT 4.99,
+  paypal_yearly_usd NUMERIC(12,2) NOT NULL DEFAULT 49.99,
+  pro_features_json TEXT NOT NULL DEFAULT '["ai","hadith","qa"]',
+  ai_daily_limit INT NOT NULL DEFAULT 40,
+  paypal_plan_monthly_id TEXT NOT NULL DEFAULT '',
+  paypal_plan_yearly_id TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+  id TEXT PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES app_users(id),
+  product_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  period TEXT NOT NULL,
+  amount NUMERIC(12,2) NOT NULL,
+  currency TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  provider_ref TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES app_users(id),
+  product_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  provider_sub_id TEXT,
+  period TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  current_period_end TIMESTAMPTZ,
+  cancel_at_period_end BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+  id BIGSERIAL PRIMARY KEY,
+  order_id TEXT REFERENCES orders(id),
+  user_id BIGINT REFERENCES app_users(id),
+  product_id TEXT,
+  provider TEXT NOT NULL,
+  provider_payment_id TEXT,
+  amount NUMERIC(12,2) NOT NULL,
+  currency TEXT NOT NULL,
+  status TEXT NOT NULL,
+  raw_json TEXT NOT NULL DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS webhook_events (
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  processed BOOLEAN NOT NULL DEFAULT FALSE,
+  raw_json TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id BIGSERIAL PRIMARY KEY,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS pro_content (
+  kind TEXT NOT NULL,
+  item_key TEXT NOT NULL,
+  json_body TEXT NOT NULL,
+  mp3 BYTEA,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (kind, item_key)
+);
+
+CREATE TABLE IF NOT EXISTS pro_content_index (
+  kind TEXT PRIMARY KEY,
+  index_json TEXT NOT NULL,
+  version INT NOT NULL DEFAULT 1,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_devices_owner ON devices_meta(owner_user_id);
+CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
+CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id);
+"""
+
+
+def available() -> bool:
+    return bool(DATABASE_URL)
+
+
+@contextmanager
+def connect() -> Iterator[Any]:
+    import psycopg
+    with psycopg.connect(DATABASE_URL) as conn:
+        yield conn
+
+
+def execute(sql: str, args: tuple = (), fetch: str | None = None):
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL required")
+    with connect() as conn:
+        cur = conn.execute(sql, args)
+        if fetch == "one":
+            return cur.fetchone()
+        if fetch == "all":
+            return cur.fetchall()
+        return None
+
+
+def executemany_script(script: str):
+    with connect() as conn:
+        conn.execute(script)
+
+
+def migrate(existing_store: dict | None = None) -> None:
+    """Idempotent schema create + one-time import of devices from JSON store."""
+    global _migrated
+    with _lock:
+        if _migrated:
+            return
+        if not DATABASE_URL:
+            _migrated = True
+            return
+        with connect() as conn:
+            conn.execute(SCHEMA)
+            row = conn.execute("SELECT 1 FROM plan_settings WHERE id=1").fetchone()
+            if not row:
+                conn.execute("INSERT INTO plan_settings (id) VALUES (1)")
+            # Import devices from legacy JSON blob once.
+            if existing_store and isinstance(existing_store.get("devices"), dict):
+                for pid, dev in existing_store["devices"].items():
+                    exists = conn.execute(
+                        "SELECT 1 FROM devices_meta WHERE product_id=%s", (pid,)
+                    ).fetchone()
+                    if exists:
+                        continue
+                    settings = {k: v for k, v in (dev or {}).items() if k not in ("name", "hash")}
+                    claim = secrets.token_urlsafe(9)[:12]
+                    conn.execute(
+                        """INSERT INTO devices_meta
+                           (product_id, name, token_hash, claim_code_hash, claim_code_hint,
+                            settings_json, config_version)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                        (
+                            pid,
+                            str(dev.get("name") or "")[:60],
+                            str(dev.get("hash") or ""),
+                            _hash(claim),
+                            claim[:4] + "…",
+                            json.dumps(settings),
+                            int(dev.get("config_version") or 1),
+                        ),
+                    )
+                    # Store plaintext claim once in audit for admin recovery after migrate
+                    conn.execute(
+                        "INSERT INTO audit_log (actor, action, detail) VALUES (%s,%s,%s)",
+                        ("system", "migrate_claim", f"{pid}:{claim}"),
+                    )
+            seen = existing_store.get("last_seen") if existing_store else None
+            if isinstance(seen, dict):
+                for pid, ts in seen.items():
+                    try:
+                        conn.execute(
+                            "UPDATE devices_meta SET last_seen_at=to_timestamp(%s) WHERE product_id=%s",
+                            (float(ts), pid),
+                        )
+                    except Exception:
+                        pass
+        _migrated = True
+
+
+def _hash(value: str) -> str:
+    return hashlib_sha(value)
+
+
+def hashlib_sha(value: str) -> str:
+    import hashlib
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def new_claim_code() -> str:
+    # Short, QR-friendly, unambiguous charset
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    return "".join(secrets.choice(alphabet) for _ in range(10))
+
+
+def audit(actor: str, action: str, detail: str = "") -> None:
+    if not DATABASE_URL:
+        return
+    try:
+        execute(
+            "INSERT INTO audit_log (actor, action, detail) VALUES (%s,%s,%s)",
+            (actor[:80], action[:80], detail[:2000]),
+        )
+    except Exception:
+        pass
+
+
+def plan_row() -> dict[str, Any]:
+    row = execute("SELECT * FROM plan_settings WHERE id=1", fetch="one")
+    if not row:
+        return {
+            "business_country": "GM",
+            "trial_days": 7,
+            "modem_monthly_gmd": 150,
+            "modem_yearly_gmd": 1500,
+            "paypal_monthly_usd": 4.99,
+            "paypal_yearly_usd": 49.99,
+            "pro_features": ["ai", "hadith", "qa"],
+            "ai_daily_limit": 40,
+            "paypal_plan_monthly_id": "",
+            "paypal_plan_yearly_id": "",
+        }
+    keys = [
+        "id", "business_country", "trial_days", "modem_monthly_gmd", "modem_yearly_gmd",
+        "paypal_monthly_usd", "paypal_yearly_usd", "pro_features_json", "ai_daily_limit",
+        "paypal_plan_monthly_id", "paypal_plan_yearly_id", "updated_at",
+    ]
+    d = dict(zip(keys, row))
+    try:
+        d["pro_features"] = json.loads(d.pop("pro_features_json") or "[]")
+    except Exception:
+        d["pro_features"] = ["ai", "hadith", "qa"]
+    for k in ("modem_monthly_gmd", "modem_yearly_gmd", "paypal_monthly_usd", "paypal_yearly_usd"):
+        d[k] = float(d[k])
+    return d

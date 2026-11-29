@@ -1,7 +1,7 @@
 import base64, hashlib, hmac, json, os, re, secrets, threading, time
 import requests
 from cryptography.fernet import Fernet
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, redirect, request
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -24,7 +24,25 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024   # default; songs routes raise to 10 MB
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 app.json.ensure_ascii = False
-CORS(app, resources={r"/api/admin.*": {"origins": os.getenv("FRONTEND_ORIGIN", "*").rstrip("/")}})
+CORS(app, resources={
+    r"/api/admin.*": {"origins": os.getenv("FRONTEND_ORIGIN", "*").rstrip("/")},
+    r"/api/user.*": {"origins": os.getenv("FRONTEND_ORIGIN", "*").rstrip("/"), "supports_credentials": True},
+})
+
+# User PWA + billing admin extensions (Neon tables). Soft-fail if DB missing at import.
+app_db = None
+user_app = None  # type: ignore
+try:
+    import db as app_db  # noqa: F811
+    import user_app
+    import admin_ext
+    app.register_blueprint(user_app.bp)
+    app.register_blueprint(admin_ext.bp)
+except Exception as _ext_err:
+    import logging as _logging
+    _logging.getLogger("ruju").exception("user_app/admin_ext not loaded: %s", _ext_err)
+    app_db = None
+    user_app = None  # type: ignore
 
 SETTINGS = {
     "chat_model": "gpt-5.4-mini",
@@ -314,8 +332,8 @@ def device_public(pid, d, online=None):
         "config_version": d["config_version"],
     }
 
-def hello_payload(d):
-    return {
+def hello_payload(d, pid=None):
+    out = {
         "config_version": d["config_version"],
         "volume": d["volume"],
         "reciter": d["reciter"],
@@ -337,7 +355,47 @@ def hello_payload(d):
         "prayer_asr": 1 if d["prayer_asr"] else 0,
         "prayer_maghrib": 1 if d["prayer_maghrib"] else 0,
         "prayer_isha": 1 if d["prayer_isha"] else 0,
+        "pro": 0,
+        "pro_features": [],
+        "claim_url": "",
     }
+    if pid and app_db and app_db.available():
+        try:
+            from user_app import device_has_pro
+            import billing as billing_mod
+            pro = device_has_pro(pid)
+            plan = app_db.plan_row()
+            out["pro"] = 1 if pro else 0
+            out["pro_features"] = plan.get("pro_features") or ["ai", "hadith", "qa"]
+            # Temporary claim QR URL (short) if unowned
+            row = app_db.execute(
+                "SELECT owner_user_id FROM devices_meta WHERE product_id=%s", (pid,), fetch="one",
+            )
+            if row and not row[0]:
+                # Reuse a still-valid temp claim so the on-device QR stays stable.
+                existing = app_db.execute(
+                    """SELECT code_plain FROM device_temp_claims
+                       WHERE product_id=%s AND expires_at > NOW()""",
+                    (pid,), fetch="one",
+                )
+                if existing and existing[0]:
+                    code = existing[0]
+                else:
+                    code = app_db.new_claim_code()
+                    app_db.execute(
+                        """INSERT INTO device_temp_claims (product_id, code_hash, code_plain, expires_at)
+                           VALUES (%s,%s,%s,NOW()+INTERVAL '10 minutes')
+                           ON CONFLICT (product_id) DO UPDATE
+                           SET code_hash=EXCLUDED.code_hash, code_plain=EXCLUDED.code_plain,
+                               expires_at=EXCLUDED.expires_at""",
+                        (pid, app_db.hashlib_sha(code), code),
+                    )
+                base = (os.getenv("PUBLIC_URL") or "").rstrip("/")
+                if base:
+                    out["claim_url"] = f"{base}/c/{code}"
+        except Exception:
+            app.logger.exception("hello pro/claim enrich failed")
+    return out
 
 _boot = load()
 data = {
@@ -346,9 +404,24 @@ data = {
     "devices": _boot.get("devices", {}),
 }
 last_seen = dict(_boot.get("last_seen") or {})
+# One-time Neon schema + import devices from JSON store.
+try:
+    if app_db and app_db.available():
+        app_db.migrate(_boot)
+except Exception:
+    pass
 del _boot
 lock = threading.Lock()
 hits, audio_store = {}, {}
+
+if user_app is not None:
+    def _sync_device_name(pid, name):
+        with lock:
+            reload()
+            if pid in data["devices"]:
+                data["devices"][pid]["name"] = name
+                save()
+    user_app.set_device_name_sync(_sync_device_name)
 
 def too_many(key, limit, seconds):
     now = time.time()
@@ -410,7 +483,10 @@ def ai_failed(e):
 
 @app.get("/")
 def home():
-    return jsonify(ok=True)
+    # Prefer the installable user app; admin stays on GitHub Pages.
+    if request.accept_mimetypes.best_match(["text/html", "application/json"]) == "text/html":
+        return redirect("/app")
+    return jsonify(ok=True, app="/app")
 
 # ---------- admin dashboard ----------
 @app.before_request
@@ -480,15 +556,38 @@ def add_device():
     if not name:
         return error("Enter a device name", 400)
     pid, token = "QP-" + secrets.token_hex(4).upper(), secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
     with lock:
         reload()
         data["devices"][pid] = normalize_device({
             **DEVICE_DEFAULTS,
             "name": name,
-            "hash": hashlib.sha256(token.encode()).hexdigest(),
+            "hash": token_hash,
         })
         save()
-    return jsonify(product_id=pid, token=token)                      # token shown once
+    claim = ""
+    claim_url = ""
+    if app_db and app_db.available():
+        try:
+            claim = app_db.new_claim_code()
+            settings = {k: v for k, v in DEVICE_DEFAULTS.items()}
+            app_db.execute(
+                """INSERT INTO devices_meta
+                   (product_id, name, token_hash, claim_code_hash, claim_code_hint, settings_json)
+                   VALUES (%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (product_id) DO UPDATE SET
+                     name=EXCLUDED.name, token_hash=EXCLUDED.token_hash,
+                     claim_code_hash=EXCLUDED.claim_code_hash, claim_code_hint=EXCLUDED.claim_code_hint""",
+                (pid, name, token_hash, app_db.hashlib_sha(claim), claim[:4] + "…",
+                 json.dumps(settings)),
+            )
+            base = (os.getenv("PUBLIC_URL") or "").rstrip("/")
+            if base:
+                claim_url = f"{base}/c/{claim}"
+            app_db.audit("admin", "add_device", pid)
+        except Exception:
+            app.logger.exception("devices_meta insert failed")
+    return jsonify(product_id=pid, token=token, claim_code=claim, claim_url=claim_url)
 
 @app.post("/api/admin/devices/<pid>/settings")
 def device_settings(pid):
@@ -824,6 +923,15 @@ def job_status(jid):
 
 @app.get("/api/admin/hadith")
 def hadith_list():
+    if app_db and app_db.available():
+        try:
+            row = app_db.execute(
+                "SELECT index_json FROM pro_content_index WHERE kind='hadith'", fetch="one",
+            )
+            if row:
+                return jsonify(index=json.loads(row[0]))
+        except Exception:
+            app.logger.exception("hadith index load failed")
     if (e := need_github()):
         return e
     try:
@@ -941,35 +1049,119 @@ def _publish_hadith(jid, rows):
             app.logger.exception("hadith partial save failed")
         _job_set(jid, status="error", error=str(ex), progress="failed")
 
+def _publish_hadith_pro(jid, rows):
+    """TTS + store Hadith in Neon (authenticated device API). Public GitHub copy cleared."""
+    try:
+        if not app_db or not app_db.available():
+            raise RuntimeError("DATABASE_URL required for Pro Hadith publishing")
+        version = int(time.time())
+        items_meta = []
+        total = len(rows)
+        _job_set(jid, progress="publishing to secure store", total=total)
+        for i, row in enumerate(rows):
+            num = int(row["number"])
+            stem = f"{num:03d}"
+            json_obj = {"number": num, "title": row["title"], "text": row["text"], "source": row["source"]}
+            _job_set(jid, progress=f"TTS {i + 1}/{total}", done=i)
+            speak = row["title"] + ". " + row["text"]
+            if row.get("source"):
+                speak += ". Source: " + row["source"]
+            mp3 = None
+            for attempt in range(3):
+                try:
+                    mp3 = tts(speak[:4000])
+                    break
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    time.sleep(1 + attempt)
+            body = json.dumps(json_obj, ensure_ascii=True, separators=(",", ":"))
+            app_db.execute(
+                """INSERT INTO pro_content (kind, item_key, json_body, mp3, updated_at)
+                   VALUES ('hadith', %s, %s, %s, NOW())
+                   ON CONFLICT (kind, item_key) DO UPDATE
+                   SET json_body=EXCLUDED.json_body, mp3=EXCLUDED.mp3, updated_at=NOW()""",
+                (f"{stem}.json", body, mp3),
+            )
+            items_meta.append({"number": num, "title": row["title"], "file": stem, "hash": row.get("hash")})
+            _job_set(jid, progress=f"saved {i + 1}/{total}", done=i + 1)
+        index = {"version": version, "count": len(items_meta), "items": items_meta, "pro": True}
+        app_db.execute(
+            """INSERT INTO pro_content_index (kind, index_json, version, updated_at)
+               VALUES ('hadith', %s, %s, NOW())
+               ON CONFLICT (kind) DO UPDATE
+               SET index_json=EXCLUDED.index_json, version=EXCLUDED.version, updated_at=NOW()""",
+            (json.dumps(index), version),
+        )
+        # Remove public Pages copy (old Git history may retain files).
+        if GITHUB_TOKEN:
+            try:
+                stub = {"version": version, "count": 0, "items": [], "moved": "pro_api"}
+                gh.atomic_replace(
+                    "website/docs/hadith/",
+                    {"website/docs/hadith/index.json": json.dumps(stub, indent=2).encode()},
+                    f"Move hadith behind Pro API v{version}",
+                )
+            except Exception:
+                app.logger.exception("hadith public clear failed")
+        _job_set(jid, status="done", ok=True, progress="done", done=total, version=version)
+    except Exception as ex:
+        app.logger.exception("hadith pro publish failed")
+        _job_set(jid, status="error", error=str(ex), progress="failed")
+
 @app.post("/api/admin/hadith/publish")
 def hadith_publish():
-    if (e := need_github()):
-        return e
     d = body()
     rows = d.get("rows")
     if not isinstance(rows, list) or not rows:
         return error("rows required", 400)
     jid = _job_new("hadith")
-    threading.Thread(target=_publish_hadith, args=(jid, rows), daemon=True).start()
+    # Prefer secure Neon store; fall back to legacy GitHub only if DB unavailable.
+    if app_db and app_db.available():
+        threading.Thread(target=_publish_hadith_pro, args=(jid, rows), daemon=True).start()
+    else:
+        if (e := need_github()):
+            return e
+        threading.Thread(target=_publish_hadith, args=(jid, rows), daemon=True).start()
     return jsonify(job_id=jid)
 
 @app.delete("/api/admin/hadith")
 def hadith_delete():
-    if (e := need_github()):
-        return e
     empty = {"version": int(time.time()), "count": 0, "items": []}
-    try:
-        sha = gh.atomic_replace(
-            "website/docs/hadith/",
-            {"website/docs/hadith/index.json": json.dumps(empty, indent=2).encode()},
-            "Clear hadith list",
-        )
-    except Exception as ex:
-        return error(str(ex), 502)
-    return jsonify(ok=True, commit=sha)
+    if app_db and app_db.available():
+        try:
+            app_db.execute("DELETE FROM pro_content WHERE kind='hadith'")
+            app_db.execute(
+                """INSERT INTO pro_content_index (kind, index_json, version, updated_at)
+                   VALUES ('hadith', %s, %s, NOW())
+                   ON CONFLICT (kind) DO UPDATE SET index_json=EXCLUDED.index_json,
+                     version=EXCLUDED.version, updated_at=NOW()""",
+                (json.dumps(empty), empty["version"]),
+            )
+        except Exception as ex:
+            return error(str(ex), 502)
+    if GITHUB_TOKEN:
+        try:
+            gh.atomic_replace(
+                "website/docs/hadith/",
+                {"website/docs/hadith/index.json": json.dumps(empty, indent=2).encode()},
+                "Clear hadith list",
+            )
+        except Exception as ex:
+            return error(str(ex), 502)
+    return jsonify(ok=True)
 
 @app.get("/api/admin/qa")
 def qa_list():
+    if app_db and app_db.available():
+        try:
+            row = app_db.execute(
+                "SELECT index_json FROM pro_content_index WHERE kind='qa'", fetch="one",
+            )
+            if row:
+                return jsonify(index=json.loads(row[0]))
+        except Exception:
+            app.logger.exception("qa index load failed")
     if (e := need_github()):
         return e
     try:
@@ -1088,31 +1280,109 @@ def _publish_qa(jid, rows):
             app.logger.exception("qa partial save failed")
         _job_set(jid, status="error", error=str(ex), progress="failed", done=done)
 
+def _publish_qa_pro(jid, rows):
+    """TTS + store Q&A in Neon; clear public GitHub Pages copy."""
+    try:
+        if not app_db or not app_db.available():
+            raise RuntimeError("DATABASE_URL required for Pro Q&A publishing")
+        version = int(time.time())
+        by_topic = {}
+        topics_order = []
+        topic_names = {}
+        for row in rows:
+            tid = row["topic_id"]
+            if tid not in by_topic:
+                by_topic[tid] = []
+                topics_order.append(tid)
+                topic_names[tid] = row["topic"]
+            by_topic[tid].append(row)
+        total = len(rows)
+        done = 0
+        _job_set(jid, progress="publishing to secure store", total=total)
+        for tid in topics_order:
+            for n, row in enumerate(by_topic[tid], start=1):
+                done += 1
+                json_obj = {"question": row["question"], "answer": row["answer"], "source": row["source"]}
+                body = json.dumps(json_obj, ensure_ascii=True, separators=(",", ":"))
+                _job_set(jid, progress=f"TTS {done}/{total}", done=done - 1)
+                speak = row["question"].rstrip(".?") + "? ... " + row["answer"]
+                mp3 = tts(speak[:4000])
+                key = f"{tid}/{n:03d}.json"
+                app_db.execute(
+                    """INSERT INTO pro_content (kind, item_key, json_body, mp3, updated_at)
+                       VALUES ('qa', %s, %s, %s, NOW())
+                       ON CONFLICT (kind, item_key) DO UPDATE
+                       SET json_body=EXCLUDED.json_body, mp3=EXCLUDED.mp3, updated_at=NOW()""",
+                    (key, body, mp3),
+                )
+                _job_set(jid, progress=f"saved {done}/{total}", done=done)
+        index = {
+            "version": version,
+            "pro": True,
+            "topics": [{"id": tid, "name": topic_names[tid], "count": len(by_topic[tid])}
+                       for tid in topics_order],
+        }
+        app_db.execute(
+            """INSERT INTO pro_content_index (kind, index_json, version, updated_at)
+               VALUES ('qa', %s, %s, NOW())
+               ON CONFLICT (kind) DO UPDATE
+               SET index_json=EXCLUDED.index_json, version=EXCLUDED.version, updated_at=NOW()""",
+            (json.dumps(index), version),
+        )
+        if GITHUB_TOKEN:
+            try:
+                stub = {"version": version, "topics": [], "moved": "pro_api"}
+                gh.atomic_replace(
+                    "website/docs/qa/",
+                    {"website/docs/qa/index.json": json.dumps(stub, indent=2).encode()},
+                    f"Move Q&A behind Pro API v{version}",
+                )
+            except Exception:
+                app.logger.exception("qa public clear failed")
+        _job_set(jid, status="done", ok=True, progress="done", done=total, version=version)
+    except Exception as ex:
+        app.logger.exception("qa pro publish failed")
+        _job_set(jid, status="error", error=str(ex), progress="failed")
+
 @app.post("/api/admin/qa/publish")
 def qa_publish():
-    if (e := need_github()):
-        return e
     rows = body().get("rows")
     if not isinstance(rows, list) or not rows:
         return error("rows required", 400)
     jid = _job_new("qa")
-    threading.Thread(target=_publish_qa, args=(jid, rows), daemon=True).start()
+    if app_db and app_db.available():
+        threading.Thread(target=_publish_qa_pro, args=(jid, rows), daemon=True).start()
+    else:
+        if (e := need_github()):
+            return e
+        threading.Thread(target=_publish_qa, args=(jid, rows), daemon=True).start()
     return jsonify(job_id=jid)
 
 @app.delete("/api/admin/qa")
 def qa_delete():
-    if (e := need_github()):
-        return e
     empty = {"version": int(time.time()), "topics": []}
-    try:
-        sha = gh.atomic_replace(
-            "website/docs/qa/",
-            {"website/docs/qa/index.json": json.dumps(empty, indent=2).encode()},
-            "Clear Q&A list",
-        )
-    except Exception as ex:
-        return error(str(ex), 502)
-    return jsonify(ok=True, commit=sha)
+    if app_db and app_db.available():
+        try:
+            app_db.execute("DELETE FROM pro_content WHERE kind='qa'")
+            app_db.execute(
+                """INSERT INTO pro_content_index (kind, index_json, version, updated_at)
+                   VALUES ('qa', %s, %s, NOW())
+                   ON CONFLICT (kind) DO UPDATE SET index_json=EXCLUDED.index_json,
+                     version=EXCLUDED.version, updated_at=NOW()""",
+                (json.dumps(empty), empty["version"]),
+            )
+        except Exception as ex:
+            return error(str(ex), 502)
+    if GITHUB_TOKEN:
+        try:
+            gh.atomic_replace(
+                "website/docs/qa/",
+                {"website/docs/qa/index.json": json.dumps(empty, indent=2).encode()},
+                "Clear Q&A list",
+            )
+        except Exception as ex:
+            return error(str(ex), 502)
+    return jsonify(ok=True)
 
 # ---------- Songs (Arabic Songs) ----------
 song_batches = {}
@@ -1585,7 +1855,15 @@ def hello():
         if not pid:
             return error("Bad device login", 401)
         data["devices"][pid] = normalize_device(data["devices"][pid])
-        payload = hello_payload(data["devices"][pid])
+        payload = hello_payload(data["devices"][pid], pid)
+    # Mirror last_seen into devices_meta when available
+    if app_db and app_db.available():
+        try:
+            app_db.execute(
+                "UPDATE devices_meta SET last_seen_at=NOW() WHERE product_id=%s", (pid,),
+            )
+        except Exception:
+            pass
     return jsonify(payload)
 
 @app.post("/api/device/ask")
@@ -1593,6 +1871,18 @@ def ask():
     pid = device_id(persist_seen=True)
     if not pid:
         return error("Bad device login", 401)
+    if app_db and app_db.available():
+        try:
+            from user_app import device_has_pro
+            if not device_has_pro(pid):
+                return jsonify(error="pro_required", message="This is for Pro"), 402
+            plan = app_db.plan_row()
+            lim = int(plan.get("ai_daily_limit") or 40)
+            if too_many("ai_day:" + pid, lim, 86400):
+                return error("Daily AI limit reached", 429)
+        except Exception:
+            app.logger.exception("pro check failed")
+            return jsonify(error="pro_required", message="This is for Pro"), 402
     if too_many("min:" + pid, 10, 60) or too_many("day:" + pid, 200, 86400):
         return error("Limit reached", 429)
     audio = request.get_data()
@@ -1611,6 +1901,54 @@ def ask():
     except AIError:
         pass                                                         # still show the text
     return jsonify(question=question, answer=answer, audio_id=audio_id)
+
+@app.get("/api/device/content/<kind>/<path:item>")
+def device_pro_content(kind, item):
+    """Authenticated Hadith/Q&A JSON or MP3 (Pro only). kind=hadith|qa"""
+    pid = device_id(persist_seen=True)
+    if not pid:
+        return error("Bad device login", 401)
+    if kind not in ("hadith", "qa"):
+        return error("Not found", 404)
+    if app_db and app_db.available():
+        from user_app import device_has_pro
+        if not device_has_pro(pid):
+            return jsonify(error="pro_required", message="This is for Pro"), 402
+        if item == "index.json":
+            idx = app_db.execute(
+                "SELECT index_json FROM pro_content_index WHERE kind=%s", (kind,), fetch="one",
+            )
+            if idx:
+                return Response(idx[0], mimetype="application/json")
+            return error("Not found", 404)
+        want_mp3 = item.endswith(".mp3") or request.args.get("bin") == "1"
+        key = item
+        if want_mp3 and item.endswith(".mp3"):
+            key = item[:-4] + ".json"
+        elif not item.endswith(".json"):
+            key = item + ".json"
+        row = app_db.execute(
+            "SELECT json_body, mp3 FROM pro_content WHERE kind=%s AND item_key=%s",
+            (kind, key), fetch="one",
+        )
+        if row:
+            if want_mp3:
+                if row[1]:
+                    return Response(bytes(row[1]), mimetype="audio/mpeg")
+                return error("Not found", 404)
+            return Response(row[0], mimetype="application/json")
+    return error("Not found", 404)
+
+@app.get("/api/device/pro-status")
+def device_pro_status():
+    pid = device_id(persist_seen=False)
+    if not pid:
+        return error("Bad device login", 401)
+    pro = False
+    if app_db and app_db.available():
+        from user_app import device_has_pro
+        pro = device_has_pro(pid)
+    return jsonify(pro=1 if pro else 0)
 
 @app.get("/api/device/audio/<audio_id>")
 def get_audio(audio_id):

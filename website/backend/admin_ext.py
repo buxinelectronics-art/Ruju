@@ -1,0 +1,262 @@
+"""Extra admin APIs: users, payments, device claim QR, plan settings."""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import secrets
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+
+from flask import Blueprint, Response, g, jsonify, request
+
+import billing
+import db
+from user_app import extend_pro
+
+bp = Blueprint("admin_ext", __name__)
+
+
+def _admin_ok():
+    # Reuse header check done in app.before_request for /api/admin*
+    return True
+
+
+@bp.get("/api/admin/users")
+def users_list():
+    q = str(request.args.get("q") or "").strip()
+    if q:
+        rows = db.execute(
+            """SELECT id,email,name,country,address,email_verified,created_at
+               FROM app_users WHERE deleted_at IS NULL AND
+               (email ILIKE %s OR name ILIKE %s) ORDER BY id DESC LIMIT 100""",
+            (f"%{q}%", f"%{q}%"), fetch="all",
+        ) or []
+    else:
+        rows = db.execute(
+            """SELECT id,email,name,country,address,email_verified,created_at
+               FROM app_users WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 100""",
+            fetch="all",
+        ) or []
+    return jsonify(users=[{
+        "id": r[0], "email": r[1], "name": r[2], "country": r[3], "address": r[4],
+        "email_verified": bool(r[5]), "created_at": r[6].isoformat() if r[6] else None,
+    } for r in rows])
+
+
+@bp.get("/api/admin/users/<int:uid>")
+def user_detail(uid):
+    row = db.execute(
+        "SELECT id,email,name,country,address,email_verified,created_at FROM app_users WHERE id=%s",
+        (uid,), fetch="one",
+    )
+    if not row:
+        return jsonify(error="Not found"), 404
+    devices = db.execute(
+        """SELECT product_id,name,plan,plan_expires_at,last_seen_at,claimed_at
+           FROM devices_meta WHERE owner_user_id=%s""",
+        (uid,), fetch="all",
+    ) or []
+    return jsonify(
+        user={
+            "id": row[0], "email": row[1], "name": row[2], "country": row[3],
+            "address": row[4], "email_verified": bool(row[5]),
+            "created_at": row[6].isoformat() if row[6] else None,
+        },
+        devices=[{
+            "id": d[0], "name": d[1], "plan": d[2],
+            "plan_expires_at": d[3].isoformat() if d[3] else None,
+            "last_seen_at": d[4].isoformat() if d[4] else None,
+            "claimed_at": d[5].isoformat() if d[5] else None,
+        } for d in devices],
+    )
+
+
+@bp.get("/api/admin/payments")
+def payments_admin():
+    plan = db.plan_row()
+    pays = db.execute(
+        """SELECT id,order_id,user_id,product_id,provider,amount,currency,status,created_at
+           FROM payments ORDER BY id DESC LIMIT 200""",
+        fetch="all",
+    ) or []
+    subs = db.execute(
+        """SELECT id,user_id,product_id,provider,provider_sub_id,period,status,
+                  current_period_end,cancel_at_period_end FROM subscriptions
+           ORDER BY id DESC LIMIT 200""",
+        fetch="all",
+    ) or []
+    totals = db.execute(
+        """SELECT currency, status, SUM(amount) FROM payments GROUP BY currency, status""",
+        fetch="all",
+    ) or []
+    return jsonify(
+        providers=billing.provider_status(),
+        plans=plan,
+        payments=[{
+            "id": p[0], "order_id": p[1], "user_id": p[2], "product_id": p[3],
+            "provider": p[4], "amount": float(p[5]), "currency": p[6], "status": p[7],
+            "created_at": p[8].isoformat() if p[8] else None,
+        } for p in pays],
+        subscriptions=[{
+            "id": s[0], "user_id": s[1], "product_id": s[2], "provider": s[3],
+            "provider_sub_id": s[4], "period": s[5], "status": s[6],
+            "current_period_end": s[7].isoformat() if s[7] else None,
+            "cancel_at_period_end": bool(s[8]),
+        } for s in subs],
+        totals=[{"currency": t[0], "status": t[1], "sum": float(t[2] or 0)} for t in totals],
+    )
+
+
+@bp.post("/api/admin/payments/settings")
+def payments_settings():
+    d = request.get_json(silent=True) or {}
+    db.execute(
+        """UPDATE plan_settings SET
+           business_country=COALESCE(%s, business_country),
+           trial_days=COALESCE(%s, trial_days),
+           modem_monthly_gmd=COALESCE(%s, modem_monthly_gmd),
+           modem_yearly_gmd=COALESCE(%s, modem_yearly_gmd),
+           paypal_monthly_usd=COALESCE(%s, paypal_monthly_usd),
+           paypal_yearly_usd=COALESCE(%s, paypal_yearly_usd),
+           ai_daily_limit=COALESCE(%s, ai_daily_limit),
+           paypal_plan_monthly_id=COALESCE(%s, paypal_plan_monthly_id),
+           paypal_plan_yearly_id=COALESCE(%s, paypal_plan_yearly_id),
+           pro_features_json=COALESCE(%s, pro_features_json),
+           updated_at=NOW() WHERE id=1""",
+        (
+            d.get("business_country"),
+            d.get("trial_days"),
+            d.get("modem_monthly_gmd"),
+            d.get("modem_yearly_gmd"),
+            d.get("paypal_monthly_usd"),
+            d.get("paypal_yearly_usd"),
+            d.get("ai_daily_limit"),
+            d.get("paypal_plan_monthly_id"),
+            d.get("paypal_plan_yearly_id"),
+            json.dumps(d["pro_features"]) if isinstance(d.get("pro_features"), list) else None,
+        ),
+    )
+    db.audit("admin", "plan_settings", json.dumps({k: d.get(k) for k in d})[:500])
+    return jsonify(ok=True, plans=db.plan_row())
+
+
+@bp.get("/api/admin/payments/export.csv")
+def payments_csv():
+    rows = db.execute(
+        """SELECT id,order_id,user_id,product_id,provider,amount,currency,status,created_at
+           FROM payments ORDER BY id""",
+        fetch="all",
+    ) or []
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "order_id", "user_id", "product_id", "provider", "amount", "currency", "status", "created_at"])
+    for r in rows:
+        w.writerow(list(r))
+    return Response(buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=ruju-payments.csv"})
+
+
+@bp.get("/api/admin/devices/<pid>/owner")
+def device_owner(pid):
+    row = db.execute(
+        """SELECT d.product_id,d.name,d.owner_user_id,d.claimed_at,d.plan,d.plan_expires_at,
+                  d.trial_used,d.trial_ends_at,d.cancel_at_period_end,d.last_seen_at,d.claim_code_hint,
+                  u.email,u.name,u.country,u.address
+           FROM devices_meta d LEFT JOIN app_users u ON u.id=d.owner_user_id
+           WHERE d.product_id=%s""",
+        (pid,), fetch="one",
+    )
+    if not row:
+        return jsonify(error="Unknown device"), 404
+    pays = db.execute(
+        "SELECT id,provider,amount,currency,status,created_at FROM payments WHERE product_id=%s ORDER BY id DESC LIMIT 50",
+        (pid,), fetch="all",
+    ) or []
+    return jsonify(device={
+        "id": row[0], "name": row[1], "owner_user_id": row[2],
+        "claimed_at": row[3].isoformat() if row[3] else None,
+        "plan": row[4], "plan_expires_at": row[5].isoformat() if row[5] else None,
+        "trial_used": bool(row[6]), "trial_ends_at": row[7].isoformat() if row[7] else None,
+        "cancel_at_period_end": bool(row[8]),
+        "last_seen_at": row[9].isoformat() if row[9] else None,
+        "claim_code_hint": row[10],
+        "owner_email": row[11], "owner_name": row[12], "owner_country": row[13], "owner_address": row[14],
+    }, payments=[{
+        "id": p[0], "provider": p[1], "amount": float(p[2]), "currency": p[3], "status": p[4],
+        "created_at": p[5].isoformat() if p[5] else None,
+    } for p in pays])
+
+
+@bp.post("/api/admin/devices/<pid>/claim-code")
+def regen_claim(pid):
+    code = db.new_claim_code()
+    n = db.execute(
+        "UPDATE devices_meta SET claim_code_hash=%s, claim_code_hint=%s WHERE product_id=%s",
+        (db.hashlib_sha(code), code[:4] + "…", pid),
+    )
+    exists = db.execute("SELECT 1 FROM devices_meta WHERE product_id=%s", (pid,), fetch="one")
+    if not exists:
+        return jsonify(error="Unknown device"), 404
+    pub = (billing.provider_status().get("public_url") or "").rstrip("/")
+    url = f"{pub}/c/{code}" if pub else f"/c/{code}"
+    db.audit("admin", "regen_claim", pid)
+    return jsonify(ok=True, claim_code=code, claim_url=url, qr_text=url)
+
+
+@bp.post("/api/admin/devices/<pid>/unlink")
+def admin_unlink(pid):
+    db.execute("UPDATE devices_meta SET owner_user_id=NULL WHERE product_id=%s", (pid,))
+    db.audit("admin", "unlink", pid)
+    return jsonify(ok=True)
+
+
+@bp.post("/api/admin/devices/<pid>/grant-pro")
+def grant_pro(pid):
+    days = int((request.get_json(silent=True) or {}).get("days") or 30)
+    days = max(1, min(days, 3660))
+    exp = extend_pro(pid, days, None)
+    db.audit("admin", "grant_pro", f"{pid}:{days}")
+    return jsonify(ok=True, plan_expires_at=exp.isoformat())
+
+
+@bp.post("/api/admin/devices/<pid>/revoke-pro")
+def revoke_pro(pid):
+    db.execute(
+        "UPDATE devices_meta SET plan='free', plan_expires_at=NOW(), trial_ends_at=NULL WHERE product_id=%s",
+        (pid,),
+    )
+    db.audit("admin", "revoke_pro", pid)
+    return jsonify(ok=True)
+
+
+@bp.get("/api/admin/audit")
+def audit_list():
+    rows = db.execute(
+        "SELECT id,actor,action,detail,created_at FROM audit_log ORDER BY id DESC LIMIT 200",
+        fetch="all",
+    ) or []
+    return jsonify(events=[{
+        "id": r[0], "actor": r[1], "action": r[2], "detail": r[3],
+        "created_at": r[4].isoformat() if r[4] else None,
+    } for r in rows])
+
+
+@bp.post("/api/admin/payments/retry/<order_id>")
+def payments_retry(order_id):
+    """Re-check a pending order against provider (admin). Does not trust client success pages."""
+    order = db.execute(
+        "SELECT id,provider,provider_ref,status,product_id,user_id,period,amount,currency FROM orders WHERE id=%s",
+        (order_id,), fetch="one",
+    )
+    if not order:
+        return jsonify(error="Order not found"), 404
+    if order[3] == "paid":
+        return jsonify(ok=True, status="paid", message="Already paid")
+    return jsonify(
+        ok=True,
+        status=order[3],
+        message="Use provider dashboard or wait for webhook. Activation only via verified webhook.",
+        provider=order[1],
+        provider_ref=order[2],
+    )
