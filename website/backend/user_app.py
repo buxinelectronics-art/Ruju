@@ -53,22 +53,15 @@ def _json_error(msg, code=400):
 
 
 def _cookie_secure():
-    return True  # always Secure so cross-site (GitHub Pages → Render) works with SameSite=None
-
-
-def _cookie_samesite() -> str:
-    # Cross-origin browser app needs SameSite=None; same-host legacy can use Lax.
-    app_u = APP_URL()
-    api_u = PUBLIC_URL()
-    if app_u and api_u and app_u.rstrip("/") != api_u.rstrip("/") and not app_u.startswith(api_u):
-        return "None"
-    return "Lax"
+    return True
 
 
 def _set_session_cookie(resp, sid: str):
+    # SameSite=None so GitHub Pages → Render can keep a cookie when the browser allows it.
+    # Primary cross-origin auth is still the session_token header (browsers block many 3P cookies).
     resp.set_cookie(
         "ruju_sid", sid,
-        httponly=True, samesite=_cookie_samesite(), secure=_cookie_secure(),
+        httponly=True, samesite="None", secure=_cookie_secure(),
         max_age=SESSION_DAYS * 86400, path="/",
     )
 
@@ -76,12 +69,23 @@ def _set_session_cookie(resp, sid: str):
 def _clear_session_cookie(resp):
     resp.set_cookie(
         "ruju_sid", "", expires=0, path="/",
-        httponly=True, samesite=_cookie_samesite(), secure=_cookie_secure(),
+        httponly=True, samesite="None", secure=_cookie_secure(),
     )
 
 
+def _session_id_from_request() -> str:
+    # Prefer explicit token (works from GitHub Pages). Cookie is a fallback.
+    auth = (request.headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    sid = (request.headers.get("X-Ruju-Session") or "").strip()
+    if sid:
+        return sid
+    return (request.cookies.get("ruju_sid") or "").strip()
+
+
 def _user_by_session():
-    sid = request.cookies.get("ruju_sid") or ""
+    sid = _session_id_from_request()
     if not sid or not db.available():
         return None, None
     row = db.execute(
@@ -261,7 +265,13 @@ def me():
     user, sess = _user_by_session()
     if not user:
         return jsonify(user=None)
-    return jsonify(user=user, csrf=sess["csrf"], plans=db.plan_row(), providers=billing.provider_status())
+    return jsonify(
+        user=user,
+        csrf=sess["csrf"],
+        session_token=sess["id"],
+        plans=db.plan_row(),
+        providers=billing.provider_status(),
+    )
 
 
 @bp.post("/api/user/register")
@@ -288,9 +298,11 @@ def register():
     link = f"{APP_URL()}/#/verify?token={vtok}"
     _send_mail(email, "Verify your Ruju email", f"Open this link to verify:\n{link}\n")
     sid, csrf = _create_session(row[0])
-    resp = make_response(jsonify(ok=True, csrf=csrf, user={"id": row[0], "email": email, "name": name,
-                                                           "country": country, "address": address,
-                                                           "email_verified": False}))
+    resp = make_response(jsonify(ok=True, csrf=csrf, session_token=sid, user={
+        "id": row[0], "email": email, "name": name,
+        "country": country, "address": address,
+        "email_verified": False,
+    }))
     _set_session_cookie(resp, sid)
     db.audit("user", "register", email)
     return resp
@@ -308,7 +320,7 @@ def login():
     if not row or not row[1] or not check_password_hash(row[1], password):
         return _json_error("Wrong email or password", 401)
     sid, csrf = _create_session(row[0])
-    resp = make_response(jsonify(ok=True, csrf=csrf, user={
+    resp = make_response(jsonify(ok=True, csrf=csrf, session_token=sid, user={
         "id": row[0], "email": email, "name": row[2], "country": row[3],
         "address": row[4], "email_verified": bool(row[5]),
     }))
@@ -416,7 +428,7 @@ def google_login():
         user = {"id": uid, "email": email, "name": name, "country": "", "address": "",
                 "email_verified": True, "need_profile": True}
     sid, csrf = _create_session(uid)
-    resp = make_response(jsonify(ok=True, csrf=csrf, user=user))
+    resp = make_response(jsonify(ok=True, csrf=csrf, session_token=sid, user=user))
     _set_session_cookie(resp, sid)
     return resp
 

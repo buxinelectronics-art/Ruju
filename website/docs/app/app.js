@@ -23,6 +23,7 @@
   const state = {
     user: null,
     csrf: "",
+    sessionToken: localStorage.getItem("ruju_session") || "",
     devices: [],
     plans: null,
     providers: null,
@@ -30,6 +31,21 @@
     subscribePid: "",
     selectedPlan: { period: "monthly", provider: "modempay" },
   };
+
+  function saveSession(token, csrf) {
+    if (token) {
+      state.sessionToken = token;
+      localStorage.setItem("ruju_session", token);
+    }
+    if (csrf) state.csrf = csrf;
+  }
+
+  function clearSession() {
+    state.sessionToken = "";
+    state.csrf = "";
+    state.user = null;
+    localStorage.removeItem("ruju_session");
+  }
 
   let toastTimer = 0;
   const API = (window.RUJU_API || "https://ruju-zxb0.onrender.com").replace(/\/$/, "");
@@ -75,6 +91,10 @@
       credentials: "include",
       headers: { Accept: "application/json", ...(opts.headers || {}) },
     };
+    if (state.sessionToken) {
+      init.headers["Authorization"] = "Bearer " + state.sessionToken;
+      init.headers["X-Ruju-Session"] = state.sessionToken;
+    }
     if (state.csrf && method !== "GET" && method !== "HEAD") {
       init.headers["X-CSRF-Token"] = state.csrf;
     }
@@ -196,18 +216,16 @@
     try {
       const data = await api("/api/user/me");
       if (!data || !data.user) {
-        state.user = null;
-        state.csrf = "";
+        clearSession();
         return false;
       }
       state.user = data.user;
-      state.csrf = data.csrf || "";
+      saveSession(data.session_token || state.sessionToken, data.csrf || "");
       if (data.plans) state.plans = data.plans;
       if (data.providers) state.providers = data.providers;
       return true;
     } catch (_) {
-      state.user = null;
-      state.csrf = "";
+      clearSession();
       return false;
     }
   }
@@ -267,7 +285,7 @@
       try {
         const body = formData(e.target);
         const data = await api("/api/user/login", { method: "POST", body, wake: true });
-        state.csrf = data.csrf || "";
+        saveSession(data.session_token, data.csrf);
         state.user = data.user;
         await bootAuthed();
         maybeGoClaim();
@@ -309,7 +327,7 @@
       setBusy(btn, true, "Creating…");
       try {
         const data = await api("/api/user/register", { method: "POST", body: formData(e.target), wake: true });
-        state.csrf = data.csrf || "";
+        saveSession(data.session_token, data.csrf);
         state.user = data.user;
         toast("Account created. Check your email to verify.", "ok");
         maybeGoClaim();
@@ -712,8 +730,7 @@
       try {
         await api("/api/user/logout", { method: "POST" });
       } catch (_) { /* noop */ }
-      state.user = null;
-      state.csrf = "";
+      clearSession();
       state.devices = [];
       setNavVisible(false);
       setRoute("login");
@@ -722,8 +739,7 @@
       if (!confirm("Permanently delete your account? Cancel renewals on all devices first.")) return;
       try {
         await api("/api/user/me", { method: "DELETE" });
-        state.user = null;
-        state.csrf = "";
+        clearSession();
         setNavVisible(false);
         setRoute("login");
         toast("Account deleted.", "ok");
@@ -779,7 +795,7 @@
         body: { credential: res.credential },
         wake: true,
       });
-      state.csrf = data.csrf || "";
+      saveSession(data.session_token, data.csrf);
       state.user = data.user || null;
       await bootAuthed();
       if ((data.user && data.user.need_profile) || !(state.user && state.user.country && state.user.address)) {

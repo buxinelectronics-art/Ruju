@@ -1,4 +1,4 @@
-const CACHE = "ruju-app-gh-v1";
+const CACHE = "ruju-app-gh-v2";
 const PRECACHE = ["./", "./index.html", "./app.css", "./app.js", "./manifest.json", "./icon.svg"];
 
 self.addEventListener("install", (event) => {

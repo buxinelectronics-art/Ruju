@@ -24,14 +24,18 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024   # default; songs routes raise to 10 MB
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 app.json.ensure_ascii = False
-# GitHub Pages origin (path /Ruju/app is not part of Origin). Credentials need an exact origin.
-_FRONTEND = (os.getenv("FRONTEND_ORIGIN") or "https://buxinelectronics-art.github.io").rstrip("/")
+# GitHub Pages Origin is host-only (no /Ruju path). Accept FRONTEND_ORIGIN or CORS_ORIGINS.
+_FRONTEND = (
+    os.getenv("FRONTEND_ORIGIN")
+    or os.getenv("CORS_ORIGINS")
+    or "https://buxinelectronics-art.github.io"
+).split(",")[0].strip().rstrip("/")
 CORS(app, resources={
     r"/api/admin.*": {"origins": _FRONTEND},
     r"/api/user.*": {
         "origins": _FRONTEND,
         "supports_credentials": True,
-        "allow_headers": ["Content-Type", "X-CSRF-Token", "Accept"],
+        "allow_headers": ["Content-Type", "X-CSRF-Token", "X-Ruju-Session", "Authorization", "Accept"],
         "expose_headers": ["Content-Type"],
     },
 })
