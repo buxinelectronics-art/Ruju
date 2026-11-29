@@ -73,7 +73,11 @@
   <nav>
     <button type="button" data-tab="devices" class="on">Devices</button>
     <button type="button" data-tab="users">Users</button>
+    <button type="button" data-tab="billing">Billing</button>
+    <button type="button" data-tab="subscriptions">Subscriptions</button>
     <button type="button" data-tab="payments">Payments</button>
+    <button type="button" data-tab="analysis">Analysis</button>
+    <button type="button" data-tab="audit">Audit</button>
     <button type="button" data-tab="adhan">Adhan</button>
     <button type="button" data-tab="huruf">Huruf</button>
     <button type="button" data-tab="hadith">Hadith</button>
@@ -102,10 +106,9 @@
       <button type="button" id="refreshUsers">Search</button>
     </div>
     <div id="usersList"></div>
-    <div id="userDetail" class="box" hidden></div>
   </section>
 
-  <section id="tab-payments" hidden>
+  <section id="tab-billing" hidden>
     <div class="box" id="payProviders"></div>
     <form id="paySettings" class="box">
       <b>Plan &amp; pricing</b>
@@ -121,22 +124,49 @@
       <label class="row"><span>Pro features (comma-separated)</span><input id="pay_pro_features" name="pro_features" placeholder="ai, hadith, qa"></label>
       <button>Save pricing</button>
     </form>
-    <div class="box">
-      <b>Totals</b>
-      <div id="payTotals"></div>
-      <p class="hint"><button type="button" id="payExportCsv" style="width:auto;margin:6px 0 0">Download payments CSV</button></p>
+  </section>
+
+  <section id="tab-subscriptions" hidden>
+    <div class="box device-toolbar">
+      <button type="button" id="refreshSubs" style="width:auto;margin:0">Refresh</button>
     </div>
     <div class="box">
       <b>Subscriptions</b>
       <div id="paySubs"></div>
     </div>
+  </section>
+
+  <section id="tab-payments" hidden>
+    <div class="box device-toolbar">
+      <button type="button" id="refreshPays" style="width:auto;margin:0">Refresh</button>
+      <button type="button" id="payExportCsv" style="width:auto;margin:0">Download CSV</button>
+    </div>
     <div class="box">
-      <b>Payments</b>
+      <b>Payment history</b>
       <div id="payList"></div>
+    </div>
+  </section>
+
+  <section id="tab-analysis" hidden>
+    <div class="box device-toolbar">
+      <button type="button" id="refreshAnalysis" style="width:auto;margin:0">Refresh</button>
+    </div>
+    <div class="box">
+      <b>Payment analysis</b>
+      <div id="payAnalysisSummary"></div>
+    </div>
+    <div class="box">
+      <b>Totals by currency &amp; status</b>
+      <div id="payTotals"></div>
+    </div>
+  </section>
+
+  <section id="tab-audit" hidden>
+    <div class="box device-toolbar">
+      <button type="button" id="refreshAudit" style="width:auto;margin:0">Refresh audit</button>
     </div>
     <div class="box">
       <b>Audit log</b>
-      <button type="button" id="refreshAudit" style="width:auto;margin:0 0 8px">Refresh audit</button>
       <div id="payAudit"></div>
     </div>
   </section>
@@ -281,6 +311,19 @@
   </div>
 </div>
 
+<div id="userModalBg" class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="userModalTitle">
+  <div class="modal" id="userModal">
+    <div class="modal-head">
+      <div class="titles">
+        <strong id="userModalTitle">User</strong>
+        <p id="userModalSub" class="hint"></p>
+      </div>
+      <button type="button" id="userModalClose">Close</button>
+    </div>
+    <div id="userModalBody"></div>
+  </div>
+</div>
+
 <script>
 const API = "https://ruju-zxb0.onrender.com";
 const PW_KEY = "ruju_admin_pw";
@@ -299,6 +342,7 @@ let devicesCache = [];
 let checkingPid = null;
 let usersCache = [];
 let selectedUserId = null;
+let paymentsCache = null;
 
 async function call(path, method = "GET", body) {
   const r = await fetch(API + "/api/admin" + path, {
@@ -625,8 +669,17 @@ async function checkDeviceOnline(pid, btn) {
 }
 $("deviceModalClose").onclick = () => closeDeviceModal();
 $("deviceModalBg").onclick = e => { if (e.target === $("deviceModalBg")) closeDeviceModal(); };
+function closeUserModal() {
+  $("userModalBg").classList.remove("open");
+  $("userModalBody").replaceChildren();
+  selectedUserId = null;
+}
+$("userModalClose").onclick = () => closeUserModal();
+$("userModalBg").onclick = e => { if (e.target === $("userModalBg")) closeUserModal(); };
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape" && $("deviceModalBg").classList.contains("open")) closeDeviceModal();
+  if (e.key !== "Escape") return;
+  if ($("userModalBg").classList.contains("open")) closeUserModal();
+  else if ($("deviceModalBg").classList.contains("open")) closeDeviceModal();
 });
 $("deviceSearch").oninput = () => renderDevices();
 $("refreshDevices").onclick = () => run(async () => {
@@ -1187,15 +1240,16 @@ $("storageSave").onclick = () => run(async () => {
 });
 
 function showTab(name) {
-  ["devices","users","payments","adhan","huruf","hadith","qa","songs","storage","api"].forEach(t => {
+  ["devices","users","billing","subscriptions","payments","analysis","audit","adhan","huruf","hadith","qa","songs","storage","api"].forEach(t => {
     $("tab-" + t).hidden = t !== name;
   });
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
   if (name === "users") loadUsers().catch(e => setMsg(e.message, false));
-  if (name === "payments") {
-    loadPayments().catch(e => setMsg(e.message, false));
-    loadAudit().catch(e => setMsg(e.message, false));
-  }
+  if (name === "billing") loadBilling().catch(e => setMsg(e.message, false));
+  if (name === "subscriptions") loadSubscriptionsTab().catch(e => setMsg(e.message, false));
+  if (name === "payments") loadPaymentsTab().catch(e => setMsg(e.message, false));
+  if (name === "analysis") loadAnalysisTab().catch(e => setMsg(e.message, false));
+  if (name === "audit") loadAudit().catch(e => setMsg(e.message, false));
   if (name === "adhan") loadAdhan().catch(e => setMsg(e.message, false));
   if (name === "huruf") loadHuruf().catch(e => setMsg(e.message, false));
   if (name === "hadith") loadHadithLive().catch(e => setMsg(e.message, false));
@@ -1211,11 +1265,6 @@ async function loadUsers() {
   const d = await call(path);
   usersCache = d.users || [];
   renderUsersList();
-  if (selectedUserId) {
-    const still = usersCache.some(u => u.id === selectedUserId);
-    if (still) await showUserDetail(selectedUserId);
-    else { selectedUserId = null; $("userDetail").hidden = true; $("userDetail").replaceChildren(); }
-  }
 }
 function renderUsersList() {
   const box = $("usersList");
@@ -1233,39 +1282,50 @@ function renderUsersList() {
       (u.country ? " · " + u.country : "") }));
     const actions = el("div", { class: "actions" });
     const view = el("button", { type: "button", text: "View" });
-    view.onclick = () => run(async () => { await showUserDetail(u.id); });
+    view.onclick = () => run(async () => { await openUserModal(u.id); });
     actions.appendChild(view);
     row.append(info, actions);
     box.appendChild(row);
   });
 }
-async function showUserDetail(uid) {
+async function openUserModal(uid) {
   selectedUserId = uid;
   const d = await call("/users/" + uid);
   const u = d.user || {};
   const devices = d.devices || [];
-  const box = $("userDetail");
-  box.hidden = false;
+  $("userModalTitle").textContent = u.name || u.email || "User";
+  $("userModalSub").textContent = "#" + u.id + (u.email_verified ? " · verified" : " · unverified");
+  const box = $("userModalBody");
   box.replaceChildren();
-  box.appendChild(el("b", { text: "User profile" }));
   box.appendChild(el("p", { text: "Name: " + (u.name || "—") }));
   box.appendChild(el("p", { text: "Email: " + (u.email || "—") }));
   box.appendChild(el("p", { text: "Country: " + (u.country || "—") }));
   box.appendChild(el("p", { text: "Address: " + (u.address || "—") }));
-  box.appendChild(el("p", { class: "hint", text: "#" + u.id +
-    (u.email_verified ? " · verified" : " · unverified") +
-    " · created " + fmtIso(u.created_at) }));
+  box.appendChild(el("p", { class: "hint", text: "Created " + fmtIso(u.created_at) }));
   box.appendChild(el("h3", { text: "Devices" }));
   if (!devices.length) {
     box.appendChild(el("p", { class: "hint", text: "No devices linked." }));
-    return;
+  } else {
+    box.appendChild(previewTable(devices.map(dv => ({
+      id: dv.id,
+      name: dv.name || "",
+      plan: dv.plan || "",
+      status: dv.plan_expires_at ? ("exp " + fmtIso(dv.plan_expires_at)) : (dv.last_seen_at ? ("seen " + fmtIso(dv.last_seen_at)) : "—"),
+    })), ["id", "name", "plan", "status"]));
   }
-  box.appendChild(previewTable(devices.map(dv => ({
-    id: dv.id,
-    name: dv.name || "",
-    plan: dv.plan || "",
-    status: dv.plan_expires_at ? ("exp " + fmtIso(dv.plan_expires_at)) : (dv.last_seen_at ? ("seen " + fmtIso(dv.last_seen_at)) : "—"),
-  })), ["id", "name", "plan", "status"]));
+  const actions = el("div", { class: "actions", style: "margin-top:12px" });
+  const del = el("button", { type: "button", text: "Delete user" });
+  del.onclick = () => confirm(
+    "Delete this user? Their devices will be unlinked. This cannot be undone from the app."
+  ) && run(async () => {
+    await call("/users/" + uid, "DELETE");
+    closeUserModal();
+    setMsg("User deleted.", true);
+    await loadUsers();
+  });
+  actions.appendChild(del);
+  box.appendChild(actions);
+  $("userModalBg").classList.add("open");
 }
 $("refreshUsers").onclick = () => run(async () => { await loadUsers(); });
 $("userSearch").onkeydown = e => {
@@ -1285,8 +1345,12 @@ function fillPaySettings(plans) {
   $("pay_paypal_plan_yearly_id").value = p.paypal_plan_yearly_id || "";
   $("pay_pro_features").value = Array.isArray(p.pro_features) ? p.pro_features.join(", ") : "";
 }
-async function loadPayments() {
-  const d = await call("/payments");
+async function fetchPaymentsData(force) {
+  if (!force && paymentsCache) return paymentsCache;
+  paymentsCache = await call("/payments");
+  return paymentsCache;
+}
+function renderProviders(d) {
   const provBox = $("payProviders");
   provBox.replaceChildren(el("b", { text: "Payment providers" }));
   const providers = d.providers || {};
@@ -1309,16 +1373,8 @@ async function loadPayments() {
   if (providers.public_url) {
     provBox.appendChild(el("p", { class: "hint", text: "Public URL: " + providers.public_url }));
   }
-  fillPaySettings(d.plans || {});
-
-  const totals = d.totals || [];
-  const totBox = $("payTotals");
-  totBox.replaceChildren();
-  if (!totals.length) totBox.appendChild(el("p", { class: "hint", text: "No payment totals yet." }));
-  else totBox.appendChild(previewTable(totals.map(t => ({
-    currency: t.currency, status: t.status, sum: t.sum
-  })), ["currency", "status", "sum"]));
-
+}
+function renderSubs(d) {
   const subs = d.subscriptions || [];
   const subBox = $("paySubs");
   subBox.replaceChildren();
@@ -1329,7 +1385,8 @@ async function loadPayments() {
     ends: fmtIso(s.current_period_end),
     cancel: s.cancel_at_period_end ? "yes" : ""
   })), ["id", "user", "device", "provider", "period", "status", "ends", "cancel"]));
-
+}
+function renderPayList(d) {
   const pays = d.payments || [];
   const payBox = $("payList");
   payBox.replaceChildren();
@@ -1339,6 +1396,53 @@ async function loadPayments() {
     provider: p.provider, amount: p.amount, currency: p.currency, status: p.status,
     created: fmtIso(p.created_at)
   })), ["id", "order", "user", "device", "provider", "amount", "currency", "status", "created"]));
+}
+function renderAnalysis(d) {
+  const pays = d.payments || [];
+  const totals = d.totals || [];
+  const subs = d.subscriptions || [];
+  const summary = $("payAnalysisSummary");
+  summary.replaceChildren();
+  const succeeded = pays.filter(p => p.status === "succeeded");
+  const refunded = pays.filter(p => p.status === "refunded");
+  const byProvider = {};
+  succeeded.forEach(p => {
+    const k = p.provider + " " + p.currency;
+    byProvider[k] = (byProvider[k] || 0) + Number(p.amount || 0);
+  });
+  summary.appendChild(el("p", { text: "Total payment rows: " + pays.length }));
+  summary.appendChild(el("p", { text: "Succeeded: " + succeeded.length + " · Refunded: " + refunded.length }));
+  summary.appendChild(el("p", { text: "Active-ish subscriptions: " +
+    subs.filter(s => s.status === "active").length + " / " + subs.length }));
+  if (Object.keys(byProvider).length) {
+    summary.appendChild(el("h3", { text: "Succeeded volume" }));
+    summary.appendChild(previewTable(Object.keys(byProvider).map(k => ({
+      bucket: k, amount: Math.round(byProvider[k] * 100) / 100
+    })), ["bucket", "amount"]));
+  }
+  const totBox = $("payTotals");
+  totBox.replaceChildren();
+  if (!totals.length) totBox.appendChild(el("p", { class: "hint", text: "No payment totals yet." }));
+  else totBox.appendChild(previewTable(totals.map(t => ({
+    currency: t.currency, status: t.status, sum: t.sum
+  })), ["currency", "status", "sum"]));
+}
+async function loadBilling() {
+  const d = await fetchPaymentsData(true);
+  renderProviders(d);
+  fillPaySettings(d.plans || {});
+}
+async function loadSubscriptionsTab() {
+  const d = await fetchPaymentsData(true);
+  renderSubs(d);
+}
+async function loadPaymentsTab() {
+  const d = await fetchPaymentsData(true);
+  renderPayList(d);
+}
+async function loadAnalysisTab() {
+  const d = await fetchPaymentsData(true);
+  renderAnalysis(d);
 }
 async function loadAudit() {
   const d = await call("/audit");
@@ -1371,9 +1475,10 @@ $("paySettings").onsubmit = e => {
   };
   run(async () => {
     const r = await call("/payments/settings", "POST", body);
+    paymentsCache = null;
     fillPaySettings(r.plans || body);
     setMsg("Payment settings saved.", true);
-    await loadPayments();
+    await loadBilling();
   });
 };
 $("payExportCsv").onclick = () => run(async () => {
@@ -1394,6 +1499,9 @@ $("payExportCsv").onclick = () => run(async () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   setMsg("CSV downloaded.", true);
 });
+$("refreshSubs").onclick = () => run(async () => { paymentsCache = null; await loadSubscriptionsTab(); });
+$("refreshPays").onclick = () => run(async () => { paymentsCache = null; await loadPaymentsTab(); });
+$("refreshAnalysis").onclick = () => run(async () => { paymentsCache = null; await loadAnalysisTab(); });
 $("refreshAudit").onclick = () => run(async () => {
   await loadAudit();
   setMsg("Audit refreshed.", true);

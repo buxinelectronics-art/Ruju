@@ -47,7 +47,7 @@ def users_list():
 @bp.get("/api/admin/users/<int:uid>")
 def user_detail(uid):
     row = db.execute(
-        "SELECT id,email,name,country,address,email_verified,created_at FROM app_users WHERE id=%s",
+        "SELECT id,email,name,country,address,email_verified,created_at FROM app_users WHERE id=%s AND deleted_at IS NULL",
         (uid,), fetch="one",
     )
     if not row:
@@ -70,6 +70,32 @@ def user_detail(uid):
             "claimed_at": d[5].isoformat() if d[5] else None,
         } for d in devices],
     )
+
+
+@bp.delete("/api/admin/users/<int:uid>")
+def user_delete(uid):
+    """Admin soft-delete: unlink devices, end sessions, mark user deleted."""
+    row = db.execute(
+        "SELECT email FROM app_users WHERE id=%s AND deleted_at IS NULL",
+        (uid,), fetch="one",
+    )
+    if not row:
+        return jsonify(error="Not found"), 404
+    db.execute(
+        "UPDATE devices_meta SET owner_user_id=NULL WHERE owner_user_id=%s",
+        (uid,),
+    )
+    db.execute(
+        "UPDATE subscriptions SET status='cancelled', cancel_at_period_end=TRUE, updated_at=NOW() WHERE user_id=%s AND status='active'",
+        (uid,),
+    )
+    db.execute("DELETE FROM user_sessions WHERE user_id=%s", (uid,))
+    db.execute(
+        "UPDATE app_users SET deleted_at=NOW(), email=email||'.deleted.'||id::text WHERE id=%s",
+        (uid,),
+    )
+    db.audit("admin", "delete_user", f"{uid}:{row[0]}")
+    return jsonify(ok=True)
 
 
 @bp.get("/api/admin/payments")
