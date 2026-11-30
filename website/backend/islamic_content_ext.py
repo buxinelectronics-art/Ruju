@@ -369,61 +369,8 @@ def admin_check_audio_url():
     return jsonify(ok=True, url=url)
 
 
-@bp.get("/api/media/proxy")
-@bp.options("/api/media/proxy")
-def media_proxy():
-    """Stream a verified HTTPS MP3 for browser preview (CORS-friendly, follows redirects)."""
-    if request.method == "OPTIONS":
-        resp = Response(status=204)
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Range, Content-Type"
-        return resp
-    url = str(request.args.get("url") or "").strip()
-    if not url:
-        return _err("url required", 400)
-    from storage.link_fetch import assert_safe_url
-    from storage.base import StorageError
-    try:
-        current = assert_safe_url(url)
-    except StorageError as ex:
-        return _err(str(ex), 400)
-    try:
-        import requests as req
-        r = req.get(
-            current,
-            timeout=40,
-            stream=True,
-            allow_redirects=True,
-            headers={
-                "User-Agent": "RujuMediaProxy/1.0",
-                "Accept": "*/*",
-                "Referer": "",
-            },
-        )
-    except Exception as ex:
-        return _err(f"Could not fetch audio: {ex}", 502)
-    if r.status_code not in (200, 206):
-        r.close()
-        return _err(f"Upstream HTTP {r.status_code}", 502)
-    ctype = (r.headers.get("Content-Type") or "audio/mpeg").split(";")[0].strip()
-    if "text/html" in ctype or "application/json" in ctype:
-        r.close()
-        return _err("Upstream is not audio", 400)
-
-    def generate():
-        try:
-            for chunk in r.iter_content(64 * 1024):
-                if chunk:
-                    yield chunk
-        finally:
-            r.close()
-
-    resp = Response(generate(), status=200, mimetype=ctype or "audio/mpeg")
-    resp.headers["Access-Control-Allow-Origin"] = "*"
-    resp.headers["Cache-Control"] = "public, max-age=3600"
-    resp.headers["Accept-Ranges"] = "none"
-    return resp
+# Media proxy lives in app.py (/api/media/proxy) — Flask Blueprint has no bp.options
+# on older Flask, and a crash here used to block ALL admin extensions.
 
 
 @bp.get("/api/admin/dua")

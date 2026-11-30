@@ -78,26 +78,37 @@ def _media_friendly_headers(resp):
     resp.headers.setdefault("Referrer-Policy", "no-referrer-when-downgrade")
     return resp
 
-# User PWA + billing admin extensions (Neon tables). Soft-fail if DB missing at import.
+# User PWA + billing admin extensions (Neon tables). Soft-fail per module.
+import logging as _logging
+_log = _logging.getLogger("ruju")
 app_db = None
 user_app = None  # type: ignore
-try:
-    import db as app_db  # noqa: F811
-    import user_app
-    import admin_ext
-    import azkar_ext
-    import hadith_daily_ext
-    import islamic_content_ext
-    app.register_blueprint(user_app.bp)
-    app.register_blueprint(admin_ext.bp)
-    app.register_blueprint(azkar_ext.bp)
-    app.register_blueprint(hadith_daily_ext.bp)
-    app.register_blueprint(islamic_content_ext.bp)
-except Exception as _ext_err:
-    import logging as _logging
-    _logging.getLogger("ruju").exception("user_app/admin_ext not loaded: %s", _ext_err)
-    app_db = None
-    user_app = None  # type: ignore
+_EXT_STATUS: dict[str, str] = {}
+
+
+def _register_ext(name: str):
+    """Import+register one blueprint; never block the others."""
+    global app_db, user_app
+    try:
+        if name == "db":
+            import db as _db
+            app_db = _db
+            _EXT_STATUS["db"] = "ok"
+            return
+        mod = __import__(name)
+        if hasattr(mod, "bp"):
+            app.register_blueprint(mod.bp)
+        if name == "user_app":
+            user_app = mod
+        _EXT_STATUS[name] = "ok"
+    except Exception as ex:
+        _EXT_STATUS[name] = f"fail:{ex}"
+        _log.exception("extension %s not loaded: %s", name, ex)
+
+
+_register_ext("db")
+for _ext in ("user_app", "admin_ext", "azkar_ext", "hadith_daily_ext", "islamic_content_ext"):
+    _register_ext(_ext)
 
 SETTINGS = {
     "chat_model": "gpt-5.4-mini",
@@ -594,6 +605,60 @@ def home():
     if request.accept_mimetypes.best_match(["text/html", "application/json"]) == "text/html":
         return redirect(app_url + "/")
     return jsonify(ok=True, app=app_url + "/")
+
+
+@app.get("/api/health")
+def api_health():
+    """Public health + which extensions loaded (no secrets)."""
+    return jsonify(ok=True, ext=dict(_EXT_STATUS), fw_hint="8.5")
+
+
+@app.get("/api/media/proxy")
+def media_proxy():
+    """Stream a verified HTTPS MP3 for Admin/App <audio> preview (follows redirects)."""
+    url = str(request.args.get("url") or "").strip()
+    if not url:
+        return error("url required", 400)
+    try:
+        from storage.link_fetch import assert_safe_url
+        from storage.base import StorageError
+    except Exception as ex:
+        return error(f"Proxy unavailable: {ex}", 503)
+    try:
+        current = assert_safe_url(url)
+    except Exception as ex:
+        return error(str(ex), 400)
+    try:
+        r = requests.get(
+            current,
+            timeout=40,
+            stream=True,
+            allow_redirects=True,
+            headers={"User-Agent": "RujuMediaProxy/1.0", "Accept": "*/*"},
+        )
+    except Exception as ex:
+        return error(f"Could not fetch audio: {ex}", 502)
+    if r.status_code not in (200, 206):
+        r.close()
+        return error(f"Upstream HTTP {r.status_code}", 502)
+    ctype = (r.headers.get("Content-Type") or "audio/mpeg").split(";")[0].strip()
+    if "text/html" in ctype or "application/json" in ctype:
+        r.close()
+        return error("Upstream is not audio", 400)
+
+    def generate():
+        try:
+            for chunk in r.iter_content(64 * 1024):
+                if chunk:
+                    yield chunk
+        finally:
+            r.close()
+
+    resp = Response(generate(), status=200, mimetype=ctype or "audio/mpeg")
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Cache-Control"] = "public, max-age=3600"
+    resp.headers["Accept-Ranges"] = "none"
+    return resp
 
 # ---------- admin dashboard ----------
 @app.before_request

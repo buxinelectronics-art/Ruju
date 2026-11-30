@@ -1392,7 +1392,16 @@ bindAudioMode("songsAudioMode", "songsFileBox", "songsUrlBox");
 async function checkAudioUrl(url, msgEl, previewEl) {
   msgEl.textContent = "Checking…";
   msgEl.className = "hint";
-  await call("/content/check-url", "POST", { url });
+  // Prefer azkar check-url (always on azkar_ext); fall back to content check-url.
+  try {
+    await call("/azkar/check-url", "POST", { url });
+  } catch (e) {
+    if (String(e.message || "").includes("404")) {
+      await call("/content/check-url", "POST", { url });
+    } else {
+      throw e;
+    }
+  }
   msgEl.textContent = "OK — playable MP3";
   msgEl.className = "hint ok";
   if (previewEl) {
