@@ -12,13 +12,16 @@
     "login", "register", "forgot", "reset", "verify", "complete-profile",
   ]);
   const MAIN_TITLES = {
-    devices: "My Devices",
+    devices: "Home",
     add: "Add Device",
+    worship: "Worship",
+    adhan: "Adhan",
     subscribe: "Subscribe",
     payments: "Payments",
-    profile: "Profile",
+    profile: "Account",
     help: "Help",
   };
+  const PRAYER_NAMES = ["fajr", "dhuhr", "asr", "maghrib", "isha"];
 
   const state = {
     user: null,
@@ -566,6 +569,7 @@
         </p>
         <div class="btn-row">
           <button type="button" class="btn btn-sm btn-secondary" data-act="rename">Rename</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-act="adhan">Adhan</button>
           <button type="button" class="btn btn-sm btn-primary" data-act="subscribe">${plan === "pro" ? "Renew" : "Subscribe"}</button>
           ${renewBtn}
           <button type="button" class="btn btn-sm btn-danger" data-act="remove">Remove</button>
@@ -615,6 +619,10 @@
       } catch (err) {
         toast(err.message, "error");
       }
+      return;
+    }
+    if (act === "adhan") {
+      setRoute("adhan", new URLSearchParams({ pid }));
       return;
     }
     if (act === "subscribe") {
@@ -1004,6 +1012,8 @@
       case "verify": await renderVerify(params.get("token")); break;
       case "complete-profile": renderCompleteProfile(); break;
       case "add": renderAdd(); break;
+      case "worship": await renderWorship(); break;
+      case "adhan": await renderAdhanSettings(params); break;
       case "subscribe": await renderSubscribe(params); break;
       case "payments": await renderPayments(); break;
       case "profile": renderProfile(); break;
@@ -1011,6 +1021,137 @@
       case "devices":
       default: await renderDevices(); break;
     }
+  }
+
+  async function renderWorship() {
+    screenTitle.textContent = MAIN_TITLES.worship;
+    try {
+      if (!state.devices.length) await loadDevices();
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    if (!state.devices.length) {
+      app.innerHTML = `<div class="screen"><p class="lead">Connect a device to manage Adhan and reminders.</p>
+        <button type="button" class="btn btn-primary" id="w-add">Add device</button></div>`;
+      $("#w-add").onclick = () => setRoute("add");
+      return;
+    }
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Worship settings are saved per device and sent when it checks in.</p>
+        ${state.devices.map((d) => `
+          <article class="card">
+            <h2>${esc(d.name || d.id)}</h2>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary" data-adhan="${esc(d.id)}">Adhan</button>
+            </div>
+          </article>`).join("")}
+        <p class="lead" style="font-size:0.8rem;margin-top:16px">Salawat, Azkar and more come next. Adhan works on the device now — open Adhan and press OK to play.</p>
+      </div>`;
+    app.querySelectorAll("[data-adhan]").forEach((btn) => {
+      btn.onclick = () => setRoute("adhan", new URLSearchParams({ pid: btn.dataset.adhan }));
+    });
+  }
+
+  async function renderAdhanSettings(params) {
+    screenTitle.textContent = MAIN_TITLES.adhan;
+    const pid = (params && params.get("pid")) || (state.devices[0] && state.devices[0].id) || "";
+    if (!pid) {
+      app.innerHTML = `<div class="screen empty">Pick a device first.</div>`;
+      return;
+    }
+    app.innerHTML = `<div class="screen empty">Loading Adhan settings…</div>`;
+    let companion;
+    try {
+      const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion");
+      companion = data.companion || {};
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    const prayers = companion.prayers || {};
+    const rows = PRAYER_NAMES.map((name) => {
+      const p = prayers[name] || { on: 1, adj: 0, manual: null, voice: name === "fajr" ? "fajr" : "adhan" };
+      const manual = p.manual || "";
+      return `
+        <div class="card" data-prayer="${name}">
+          <h2 style="text-transform:capitalize">${name}</h2>
+          <label class="field row"><input type="checkbox" name="on" ${p.on ? "checked" : ""}> Enabled</label>
+          <div class="field"><label>Voice</label>
+            <select name="voice">
+              <option value="adhan" ${p.voice === "adhan" ? "selected" : ""}>Adhan</option>
+              <option value="fajr" ${p.voice === "fajr" ? "selected" : ""}>Fajr</option>
+            </select>
+          </div>
+          <div class="field"><label>Time</label>
+            <select name="mode">
+              <option value="auto" ${manual ? "" : "selected"}>Automatic</option>
+              <option value="manual" ${manual ? "selected" : ""}>Manual</option>
+            </select>
+          </div>
+          <div class="field"><label>+/− minutes (auto)</label>
+            <input type="number" name="adj" min="-30" max="30" value="${esc(String(p.adj || 0))}">
+          </div>
+          <div class="field"><label>Manual time (HH:MM)</label>
+            <input type="time" name="manual" value="${esc(manual || "")}">
+          </div>
+          <button type="button" class="btn btn-sm btn-secondary" data-reset>Reset to automatic</button>
+        </div>`;
+    }).join("");
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Device ${esc(pid)}. Save sends settings on next check-in.</p>
+        <div class="field"><label>Adhan volume</label>
+          <input type="range" id="adhan-vol" min="5" max="100" value="${esc(String(companion.adhan_vol || 80))}">
+          <span id="adhan-vol-lbl">${esc(String(companion.adhan_vol || 80))}%</span>
+        </div>
+        ${rows}
+        <button type="button" class="btn btn-primary" id="adhan-save">Save</button>
+        <p class="lead" id="adhan-status" style="font-size:0.85rem;margin-top:8px"></p>
+        <a class="link link-block" href="#/worship">Back to Worship</a>
+      </div>`;
+    const vol = $("#adhan-vol");
+    const volLbl = $("#adhan-vol-lbl");
+    if (vol) vol.oninput = () => { volLbl.textContent = vol.value + "%"; };
+    app.querySelectorAll("[data-reset]").forEach((btn) => {
+      btn.onclick = () => {
+        const card = btn.closest("[data-prayer]");
+        card.querySelector('[name="mode"]').value = "auto";
+        card.querySelector('[name="manual"]').value = "";
+        card.querySelector('[name="adj"]').value = "0";
+      };
+    });
+    $("#adhan-save").onclick = async () => {
+      const btn = $("#adhan-save");
+      setBusy(btn, true, "Saving…");
+      const next = { prayers: {}, adhan_vol: Number(vol.value) || 80 };
+      app.querySelectorAll("[data-prayer]").forEach((card) => {
+        const name = card.dataset.prayer;
+        const mode = card.querySelector('[name="mode"]').value;
+        const manual = card.querySelector('[name="manual"]').value;
+        next.prayers[name] = {
+          on: card.querySelector('[name="on"]').checked ? 1 : 0,
+          adj: Number(card.querySelector('[name="adj"]').value) || 0,
+          manual: mode === "manual" && manual ? manual : null,
+          voice: card.querySelector('[name="voice"]').value || "adhan",
+        };
+      });
+      try {
+        const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion", {
+          method: "PATCH",
+          body: { companion: next },
+        });
+        setBusy(btn, false);
+        $("#adhan-status").textContent = data.sent_to_device
+          ? "Saved. Sent to device on next check-in (companion v" + ((data.companion && data.companion.companion_version) || "") + ")."
+          : "Saved.";
+        toast("Adhan settings saved.", "ok");
+      } catch (err) {
+        setBusy(btn, false);
+        toast(err.message, "error");
+      }
+    };
   }
 
   function renderHelp() {

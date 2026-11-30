@@ -374,15 +374,32 @@ def hello_payload(d, pid=None):
         "claim_code": "",
         "claim_url": "",
         "subscribe_url": "",
+        "companion_version": 0,
     }
     if pid and app_db and app_db.available():
         try:
             from user_app import device_has_pro
+            import companion as companion_mod
             pro = device_has_pro(pid)
             plan = app_db.plan_row()
             out["pro"] = 1 if pro else 0
             out["pro_features"] = plan.get("pro_features") or ["ai", "hadith", "qa"]
             out["plan"] = "pro" if pro else "free"
+            out["companion_version"] = companion_mod.version_of(pid)
+            try:
+                comp = companion_mod.load_raw(pid)
+                prayers = comp.get("prayers") or {}
+                for name, key in (
+                    ("fajr", "prayer_fajr"), ("dhuhr", "prayer_dhuhr"), ("asr", "prayer_asr"),
+                    ("maghrib", "prayer_maghrib"), ("isha", "prayer_isha"),
+                ):
+                    block = prayers.get(name) or {}
+                    if "on" in block:
+                        out[key] = 1 if block.get("on") else 0
+                    if block.get("adj") is not None:
+                        out[f"adj_{name}"] = int(block.get("adj") or 0)
+            except Exception:
+                pass
             # Short Pro subscribe QR (≤53 bytes, GitHub Pages).
             out["subscribe_url"] = f"{app_db.site_url()}/?g=pro"
             row = app_db.execute(
@@ -1976,6 +1993,22 @@ def device_pro_content(kind, item):
                 return error("Not found", 404)
             return Response(row[0], mimetype="application/json")
     return error("Not found", 404)
+
+@app.get("/api/device/companion")
+def device_companion():
+    """Compact Islamic Companion settings (~2 KB). Device downloads only when version changes."""
+    pid = device_id(persist_seen=True)
+    if not pid:
+        return error("Bad device login", 401)
+    try:
+        import companion as companion_mod
+        payload = companion_mod.build_payload(pid, include_days=True)
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+        return Response(raw, mimetype="application/json")
+    except Exception:
+        app.logger.exception("companion payload failed")
+        return error("Companion unavailable", 503)
+
 
 @app.get("/api/device/pro-status")
 def device_pro_status():

@@ -65,7 +65,16 @@ CREATE TABLE IF NOT EXISTS devices_meta (
   last_seen_at TIMESTAMPTZ,
   settings_json TEXT NOT NULL DEFAULT '{}',
   config_version INT NOT NULL DEFAULT 1,
+  companion_json TEXT NOT NULL DEFAULT '{}',
+  companion_version INT NOT NULL DEFAULT 1,
+  companion_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS companion_defaults (
+  id INT PRIMARY KEY DEFAULT 1,
+  defaults_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS device_claim_attempts (
@@ -233,11 +242,28 @@ def migrate(existing_store: dict | None = None) -> None:
                 "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS prayer_method TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE device_claim_attempts ADD COLUMN IF NOT EXISTS user_id BIGINT",
+                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_json TEXT NOT NULL DEFAULT '{}'",
+                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_version INT NOT NULL DEFAULT 1",
+                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
             ):
                 try:
                     conn.execute(stmt)
                 except Exception:
                     pass
+            try:
+                row = conn.execute("SELECT 1 FROM companion_defaults WHERE id=1").fetchone()
+                if not row:
+                    conn.execute("INSERT INTO companion_defaults (id, defaults_json) VALUES (1, %s)", (
+                        json.dumps({
+                            "salawat_on": True,
+                            "salawat_every_min": 10,
+                            "salawat_quiet_start": 22,
+                            "salawat_quiet_end": 6,
+                            "daily_hadith_count": 1,
+                        }),
+                    ))
+            except Exception:
+                pass
             # Import devices from legacy JSON blob once.
             if existing_store and isinstance(existing_store.get("devices"), dict):
                 for pid, dev in existing_store["devices"].items():

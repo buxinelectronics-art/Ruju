@@ -41,7 +41,7 @@
  *   Boot     -> play Bismillah (1:1) once, then Home (Back/Stop skips)
  *   Quran    -> continuous surah playback (ayah-by-ayah), Stop keeps place
  *   Ustaz    -> play only the selected ayah; when it ends, STOP
- *   Adhan    -> today's prayer times (playback comes in Phase 2)
+ *   Adhan    -> prayer times; OK on list plays/stops anytime
  *   Home     -> total silence; KEY5 opens AI from every screen
  *   AI page  -> player stops (your place is kept), speaker silent, mic on
  *
@@ -80,11 +80,11 @@
  #define BACKEND_HOST "ruju-zxb0.onrender.com"   // no https://, no slash
  #define PRODUCT_ID   "QP-F25ABFFA"
  #define DEVICE_TOKEN "owDMt4bJ-o9EkX7l37tgMX8nd_7kMt_s8UCP8GDNm80"
- #define FW_VERSION   "7.5"
+ #define FW_VERSION   "7.6"
  // Default content site (dashboard can override per device). No trailing slash.
  #define CONTENT_BASE_URL "https://buxinelectronics-art.github.io/Ruju"
  #define CONTENT_SURAH 255          // Clip.surah for GitHub Pages / content MP3s
- #define ADHAN_WINDOW_MIN 2         // fire only within this many minutes of the time
+ #define ADHAN_WINDOW_MIN 5         // fire only within this many minutes of the time
  #define ADHAN_AI_WAIT_MS 120000UL  // max wait while AI is busy
 
 #define I2S_BCLK 7
@@ -328,6 +328,11 @@ static uint8_t ringBuf[RING_SIZE];
  static int prayerMin[PT_COUNT];     // minutes from local midnight
  static int prayerYday = -1;         // recomputed when the local day changes
  static int adhanScroll = 0;         // Adhan list scroll (0..1 for 6 rows / 4 visible)
+ static int adhanSel = 0;            // 0..5 prayer list selection
+ static uint32_t heapMinEver = UINT32_MAX;
+ static uint32_t companionVer = 0;   // Preferences "comp" / "ver" (applied file)
+ static uint32_t companionWantVer = 0; // from hello; fetch when differs
+ static volatile bool companionNeedFetch = false;
  static char contentHost[64] = "buxinelectronics-art.github.io";
  static char contentBase[64] = "/Ruju";   // path prefix, no trailing slash
  static uint32_t contentVerHadith = 1;
@@ -383,6 +388,7 @@ static uint8_t ringBuf[RING_SIZE];
  static PlayMode adhanResumeMode = MODE_SURAH;
  static Screen adhanResumeScreen = SCR_HOME;
  static bool adhanResumeWantPlay = false;
+ static bool adhanManualSess = false; // list-screen play (no alert / no fired mask)
 
 static i2s_chan_handle_t i2sTx = nullptr;
 static i2s_chan_handle_t i2sRx = nullptr;
@@ -1316,12 +1322,16 @@ static bool aiSend(uint32_t gen, const void* data, size_t len) {
 }
 
  static bool tlsHeapOk() {
-   if (ESP.getFreeHeap() >= TLS_HEAP_MIN) return true;
+   uint32_t h = ESP.getFreeHeap();
+   if (h < heapMinEver) heapMinEver = h;
+   if (h >= TLS_HEAP_MIN) return true;
    client.stop();
    aiClient.stop();
    vTaskDelay(pdMS_TO_TICKS(20));
-   if (ESP.getFreeHeap() >= TLS_HEAP_MIN) return true;
-   LOGF("TLS heap low: %u\n", (unsigned)ESP.getFreeHeap());
+   h = ESP.getFreeHeap();
+   if (h < heapMinEver) heapMinEver = h;
+   if (h >= TLS_HEAP_MIN) return true;
+   LOGF("TLS heap low: %u\n", (unsigned)h);
    return false;
  }
  
@@ -2036,6 +2046,12 @@ static int jsonInt(const char* json, const char* key, int fallback) {
      else if (!deviceLinked) claimHelloResult = -1;
    }
  
+   int cver = jsonInt(aiBody, "\"companion_version\"", -1);
+   if (cver >= 0) {
+     companionWantVer = (uint32_t)cver;
+     if (companionWantVer != companionVer) companionNeedFetch = true;
+   }
+
    if (prefsDirty) linkSavePrefs();
    if (pro >= 0) proSet(pro != 0);
    else if (prefsDirty) proSavePrefs();
@@ -2054,6 +2070,52 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    } else {
      proPollResult = -2;
    }
+ }
+
+ // Compact companion settings (~2 KB). Apply prayer toggles/adj only; ignore large fields.
+ static void companionFetch(uint32_t gen) {
+   client.stop();
+   helloRunning = true;
+   int code = aiGetRequest(gen, "/api/device/companion") ? aiReadReply(gen) : 0;
+   helloRunning = false;
+   aiClient.stop();
+   if (code != 200) return;
+   // Prefer nested \"fajr\":{\"on\": — scan for "\"on\":" after each prayer name inside prayers
+   static const char* names[5] = { "\"fajr\"", "\"dhuhr\"", "\"asr\"", "\"maghrib\"", "\"isha\"" };
+   const char* prayers = strstr(aiBody, "\"prayers\"");
+   if (prayers) {
+     for (int i = 0; i < 5; i++) {
+       const char* p = strstr(prayers, names[i]);
+       if (!p) continue;
+       const char* on = strstr(p, "\"on\"");
+       if (on && on - p < 48) {
+         int v = jsonInt(on, "\"on\"", ds.prayerOn[i] ? 1 : 0);
+         ds.prayerOn[i] = (v != 0);
+       }
+       const char* adj = strstr(p, "\"adj\"");
+       if (adj && adj - p < 64) {
+         int a = jsonInt(adj, "\"adj\"", ds.adj[i < 5 ? (i == 0 ? 0 : i + 1) : 0]);
+         // ds.adj: Fajr,Sunrise,Dhuhr,Asr,Maghrib,Isha
+         int idx = (i == 0) ? 0 : (i + 1);
+         if (idx < 6) ds.adj[idx] = (int8_t)a;
+       }
+     }
+     dsSavePrefs();
+     prayerYday = -1;
+   }
+   int vol = jsonInt(aiBody, "\"adhan_vol\"", -1);
+   if (vol >= 5 && vol <= 100) {
+     // keep for later Adhan-specific volume; do not override Quran volume yet
+   }
+   companionVer = companionWantVer ? companionWantVer
+                                  : (uint32_t)jsonInt(aiBody, "\"companion_version\"", (int)companionVer);
+   Preferences cp;
+   cp.begin("comp", false);
+   cp.putUInt("ver", companionVer);
+   cp.end();
+   companionNeedFetch = false;
+   LOGF("companion v%u applied, heap=%u min=%u\n",
+        (unsigned)companionVer, (unsigned)ESP.getFreeHeap(), (unsigned)heapMinEver);
  }
 
 // Periodic check-in: shows the device online and fetches remote settings.
@@ -2154,6 +2216,19 @@ static void netTask(void*) {
          proStatusFetch(gen);
        } else {
          vTaskDelay(pdMS_TO_TICKS(20));
+       }
+       continue;
+     }
+
+     if (companionNeedFetch) {
+       lockSh();
+       bool busy = sh.active || sh.ai.open;
+       uint32_t gen = sh.ai.gen;
+       unlockSh();
+       if (!busy && WiFi.status() == WL_CONNECTED && deviceLinked) {
+         companionFetch(gen);
+       } else {
+         vTaskDelay(pdMS_TO_TICKS(50));
        }
        continue;
      }
@@ -2968,7 +3043,6 @@ void drawHome() {
      drawFooter("<Back", nullptr, "5 AI");
      return;
    }
-   int next = prayerNextIndex();
    if (adhanScroll < 0) adhanScroll = 0;
    if (adhanScroll > 2) adhanScroll = 2;
    for (int i = 0; i < 4; i++) {
@@ -2978,18 +3052,13 @@ void drawHome() {
      char line[28], clock[8];
      fmtPrayerClock(prayerMin[id], clock, sizeof(clock));
      bool enabled = (id == PT_SUNRISE) ? false : prayerEnabled(id);
-     if (id == next) u8g2.drawRFrame(0, y, 128, 10, 3);
+     if (id == adhanSel) u8g2.drawRFrame(0, y, 128, 10, 3);
      snprintf(line, sizeof(line), "%s %s%s", prayerName(id), clock, enabled ? "" : " off");
      u8g2.setFont(u8g2_font_6x10_tr);
      u8g2.drawStr(2, y + 1, line);
    }
-   char mid[20] = "";
-   if (next >= 0) {
-     char clock[8];
-     fmtPrayerClock(prayerMin[next], clock, sizeof(clock));
-     snprintf(mid, sizeof(mid), "Next %s", clock);
-   }
-   drawFooter("<Back", mid, "1/2 Scroll");
+   bool canStop = (adhanRun == AR_PLAYING || adhanRun == AR_BEEP);
+   drawFooter("<Back", "1/2", canStop ? "OK Stop" : "OK Play");
  }
  
  // ---- content library UI (Huruf / Hadith / Q&A) ----
@@ -3288,10 +3357,18 @@ static char (&qaAnswer)[1504] = hadithText;
      memcpy(mediaCache, buf, sizeof(mediaCache));
      mediaCacheOk = true;
      char u0[252], u1[252];
-     if (mediaExtractUrl(buf, "adhan", "adhan", u0, sizeof(u0)))
-       snprintf(adhanSavedUrl[0], sizeof(adhanSavedUrl[0]), "%s", u0);
-     if (mediaExtractUrl(buf, "adhan", "fajr", u1, sizeof(u1)))
-       snprintf(adhanSavedUrl[1], sizeof(adhanSavedUrl[1]), "%s", u1);
+     if (mediaExtractUrl(buf, "adhan", "adhan", u0, sizeof(u0))) {
+       if (!u0[0] || strstr(u0, "assabile.com") || strstr(u0, "islamcan.com"))
+         snprintf(adhanSavedUrl[0], sizeof(adhanSavedUrl[0]), "adhan/adhan.mp3");
+       else
+         snprintf(adhanSavedUrl[0], sizeof(adhanSavedUrl[0]), "%s", u0);
+     }
+     if (mediaExtractUrl(buf, "adhan", "fajr", u1, sizeof(u1))) {
+       if (!u1[0] || strstr(u1, "assabile.com") || strstr(u1, "islamcan.com"))
+         snprintf(adhanSavedUrl[1], sizeof(adhanSavedUrl[1]), "adhan/fajr.mp3");
+       else
+         snprintf(adhanSavedUrl[1], sizeof(adhanSavedUrl[1]), "%s", u1);
+     }
      mediaSaveAdhanPrefs();
      dirty = true;
      return;
@@ -4231,49 +4308,71 @@ void finishBoot() {
    LOGF("cloud cfg v%u applied\n", (unsigned)ds.configVersion);
  }
  
- static void adhanBeginPlay(int prayerId) {
+ static void adhanManualStop() {
+   if (session) stopPlayback("Ready");
+   contentPlaying = false;
+   adhanRun = AR_IDLE;
+   adhanManualSess = false;
+   adhanWhich = -1;
+   status = "Ready";
+   dirty = true;
+ }
+
+ static void adhanBeginPlay(int prayerId, bool markFired) {
    adhanWhich = prayerId;
-   adhanMarkFired(prayerId);
-   adhanAlert = true;
- 
-   adhanCanResume = (surah >= 1 && surah <= 114);
-   adhanResumeSurah = surah;
-   adhanResumeAyah = ayah;
-   adhanResumeReciter = reciterIdx;
-   adhanResumeMode = playMode;
-   adhanResumeScreen = (screen == SCR_AI) ? aiReturn : screen;
-   if (adhanResumeScreen == SCR_ADHAN || adhanResumeScreen == SCR_AI ||
-       adhanResumeScreen == SCR_HURUF || adhanResumeScreen == SCR_HADITH ||
-       adhanResumeScreen == SCR_QA || adhanResumeScreen == SCR_SONGS ||
-       adhanResumeScreen == SCR_PRO || adhanResumeScreen == SCR_CLAIM ||
-       adhanResumeScreen == SCR_CLAIM_WAIT || adhanResumeScreen == SCR_LINKED ||
-       adhanResumeScreen == SCR_DEVINFO || adhanResumeScreen == SCR_DEVQR)
-     adhanResumeScreen = SCR_PLAYER;
-   adhanResumeWantPlay = session && !paused && surah >= 1 && surah <= 114;
- 
+   adhanManualSess = !markFired;
+   if (markFired) {
+     adhanMarkFired(prayerId);
+     adhanAlert = true;
+     adhanCanResume = (surah >= 1 && surah <= 114);
+     adhanResumeSurah = surah;
+     adhanResumeAyah = ayah;
+     adhanResumeReciter = reciterIdx;
+     adhanResumeMode = playMode;
+     adhanResumeScreen = (screen == SCR_AI) ? aiReturn : screen;
+     if (adhanResumeScreen == SCR_ADHAN || adhanResumeScreen == SCR_AI ||
+         adhanResumeScreen == SCR_HURUF || adhanResumeScreen == SCR_HADITH ||
+         adhanResumeScreen == SCR_QA || adhanResumeScreen == SCR_SONGS ||
+         adhanResumeScreen == SCR_PRO || adhanResumeScreen == SCR_CLAIM ||
+         adhanResumeScreen == SCR_CLAIM_WAIT || adhanResumeScreen == SCR_LINKED ||
+         adhanResumeScreen == SCR_DEVINFO || adhanResumeScreen == SCR_DEVQR)
+       adhanResumeScreen = SCR_PLAYER;
+     adhanResumeWantPlay = session && !paused && surah >= 1 && surah <= 114;
+   } else {
+     adhanAlert = false;
+   }
+
    if (screen == SCR_AI) aiSetOpen(false);
-   if (session) stopPlayback("Adhan");
+   if (session) stopPlayback(markFired ? "Adhan" : "Stopped");
    contentPlaying = false;
    if (screen == SCR_SONGS) songMode = SONG_LIST;
 
    const bool fajr = (prayerId == PT_FAJR);
    const char* saved = adhanSavedUrl[fajr ? 1 : 0];
    char file[256];
-   if (saved[0]) snprintf(file, sizeof(file), "%s", saved);
-   else snprintf(file, sizeof(file), "%s", fajr ? "adhan/fajr.mp3" : "adhan/adhan.mp3");
+   if (saved[0] && !strstr(saved, "assabile.com") && !strstr(saved, "islamcan.com"))
+     snprintf(file, sizeof(file), "%s", saved);
+   else
+     snprintf(file, sizeof(file), "%s", fajr ? "adhan/fajr.mp3" : "adhan/adhan.mp3");
    lockSh();
    snprintf(sh.contentPath, sizeof(sh.contentPath), "%s", file);
    unlockSh();
- 
+
    Clip c = { CONTENT_SURAH, (uint16_t)(fajr ? 2 : 1), 0 };
    playGen = playerStart(c, false);
    session = true;
    paused = false;
    stepPending = false;
-   status = "Adhan...";
+   status = markFired ? "Adhan..." : "Playing...";
    adhanRun = AR_PLAYING;
-   goScreen(SCR_ADHAN);
+   if (markFired) goScreen(SCR_ADHAN);
    dirty = true;
+ }
+
+ static void adhanManualPlay(int prayerId) {
+   if (prayerId == PT_SUNRISE) return;
+   if (adhanRun == AR_PLAYING && adhanManualSess) adhanManualStop();
+   adhanBeginPlay(prayerId, false);
  }
  
  static void adhanStartBeepFallback(int prayerId) {
@@ -4330,8 +4429,13 @@ void finishBoot() {
    if (adhanRun == AR_PLAYING) {
      if (!session) {
        Status s = playerStatus();
-       if (s.gen == playGen && s.state == PS_ERROR) adhanStartBeepFallback(adhanWhich);
-       else adhanEnterHold();
+       if (adhanManualSess) {
+         if (s.gen == playGen && s.state == PS_ERROR) status = "Error";
+         adhanManualStop();
+       } else if (s.gen == playGen && s.state == PS_ERROR)
+         adhanStartBeepFallback(adhanWhich);
+       else
+         adhanEnterHold();
      }
      return;
    }
@@ -4339,7 +4443,7 @@ void finishBoot() {
    if (adhanRun == AR_WAIT_AI) {
      if (!adhanAiBusy() || millis() - adhanWaitStart >= ADHAN_AI_WAIT_MS) {
        if (WiFi.status() != WL_CONNECTED) adhanStartBeepFallback(adhanWhich);
-       else adhanBeginPlay(adhanWhich);
+       else adhanBeginPlay(adhanWhich, true);
      }
      return;
    }
@@ -4371,7 +4475,7 @@ void finishBoot() {
      } else if (WiFi.status() != WL_CONNECTED) {
        adhanStartBeepFallback(id);
      } else {
-       adhanBeginPlay(id);
+       adhanBeginPlay(id, true);
      }
      break;
    }
@@ -4411,7 +4515,7 @@ void pollPlayer() {
       ayah = s.clip.ayah;
       dirty = true;
     }
-     if (adhanRun == AR_PLAYING) msg = "Adhan...";
+     if (adhanRun == AR_PLAYING) msg = adhanManualSess ? "Playing..." : "Adhan...";
      else if (paused) msg = "Paused";
     else if (s.state == PS_PLAYING) msg = "Playing";
     else if (s.state == PS_BUFFERING) msg = (s.elapsedMs > 0) ? "Buffering..." : "Loading...";
@@ -4548,6 +4652,12 @@ void handleKey(const KeyEvent& ev) {
            goScreen(SCR_AYAHS);             // Ustaz = single ayah
          } else if (homeSel == 2) {
            adhanScroll = 0;
+           adhanSel = 0;
+           int nx = prayerNextIndex();
+           if (nx >= 0) {
+             adhanSel = nx;
+             adhanScroll = (nx > 1) ? nx - 1 : 0;
+           }
            mediaRequest();
            goScreen(SCR_ADHAN);
          } else if (homeSel == 3) {
@@ -4568,8 +4678,25 @@ void handleKey(const KeyEvent& ev) {
       break;
 
      case SCR_ADHAN:
-       if (k == KEY1) { adhanScroll--; dirty = true; }
-       if (k == KEY2) { adhanScroll++; dirty = true; }
+       if (k == KEY1) {
+         adhanSel = (adhanSel + PT_COUNT - 1) % PT_COUNT;
+         if (adhanSel < adhanScroll) adhanScroll = adhanSel;
+         dirty = true;
+       }
+       if (k == KEY2) {
+         adhanSel = (adhanSel + 1) % PT_COUNT;
+         if (adhanSel >= adhanScroll + 4) adhanScroll = adhanSel - 3;
+         dirty = true;
+       }
+       if (k == KEY3) {
+         if (adhanSel == PT_SUNRISE) return;
+         if (adhanRun == AR_PLAYING && adhanManualSess && adhanWhich == adhanSel) {
+           adhanManualStop();
+           return;
+         }
+         adhanManualPlay(adhanSel);
+         return;
+       }
        break;
  
      case SCR_HURUF:
@@ -4781,6 +4908,12 @@ void setup() {
    timeApplyZone();
    adhanLoadFired();
    mediaLoadAdhanPrefs();
+   {
+     Preferences cp;
+     cp.begin("comp", true);
+     companionVer = cp.getUInt("ver", 0);
+     cp.end();
+   }
 
   mtx = xSemaphoreCreateMutex();
   keyQueue = xQueueCreate(24, sizeof(KeyEvent));
@@ -4814,6 +4947,11 @@ void setup() {
   status = audioOk ? "WiFi..." : "No audio mem";
   bootStart = millis();
   dirty = true;
+
+  uint32_t heapFree = ESP.getFreeHeap();
+  if (heapFree < heapMinEver) heapMinEver = heapFree;
+  LOGF("heap setup: free=%u min=%u sketch=%s\n",
+       (unsigned)heapFree, (unsigned)heapMinEver, FW_VERSION);
 }
 
 void loop() {
@@ -4858,6 +4996,25 @@ void loop() {
    applyCloudSettings();
    adhanTick();
    contentPollDocs();
+
+   static bool mediaBootRefreshDone = false;
+   if (!mediaBootRefreshDone && bootPhase == BOOT_DONE && deviceLinked &&
+       WiFi.status() == WL_CONNECTED) {
+     lockSh();
+     bool idle = !sh.docWant && !sh.active && !sh.ai.open;
+     unlockSh();
+     if (idle) {
+       mediaBootRefreshDone = true;
+       mediaRequest();
+     }
+   }
+
+   static uint32_t lastHeapSample = 0;
+   if (millis() - lastHeapSample > 10000) {
+     lastHeapSample = millis();
+     uint32_t h = ESP.getFreeHeap();
+     if (h < heapMinEver) heapMinEver = h;
+   }
    claimPollUi();
    proPollUi();
 

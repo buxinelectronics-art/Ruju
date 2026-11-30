@@ -130,6 +130,19 @@ On first boot with `DATABASE_URL`, schema is created and existing devices from t
 - Onboarding: Wi‑Fi → claim QR (poll 5 s) → Connected → Home; unlink returns to claim
 - Pro: AI / Hadith / Q&A only (“Go Pro”); **Ustaz is free**; cached Pro ≤ 3 days
 - Settings → Device Info (ID, claim, link, plan, Show QR)
+- **Adhan (FW 7.6+):** open Adhan → scroll → **OK** play/stop anytime; auto window 5 min; audio from `docs/adhan/*.mp3` on Pages
+- **Companion settings:** device GETs `/api/device/companion` only when `companion_version` changes (~2 KB). App: Worship → Adhan.
+
+## Islamic Companion (in progress)
+
+| Part | Status |
+|------|--------|
+| 0 Memory / compact settings | Done (heap watermark, companion API) |
+| 1 Adhan play + app settings | Done (press-to-play, Pages MP3, prayer toggles) |
+| 2 Salawat | Next |
+| 3–9 Azkar, Hadith daily, personalisation, … | Pending |
+
+Upload in Admin → Adhan: `adhan.mp3` and `fajr.mp3` (Fajr currently copies Adhan until you upload a Fajr voice). No new Render secrets required for Parts 0–1.
 
 ## Test checklist (keep `PAYMENT_MODE=test`)
 

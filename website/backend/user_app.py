@@ -732,6 +732,68 @@ def unlink_device(pid):
     return jsonify(ok=True)
 
 
+@bp.get("/api/user/devices/<pid>/companion")
+@require_user
+def get_companion(pid):
+    owned = db.execute(
+        "SELECT 1 FROM devices_meta WHERE product_id=%s AND owner_user_id=%s",
+        (pid, g.user["id"]), fetch="one",
+    )
+    if not owned:
+        return _json_error("Device not found", 404)
+    import companion as companion_mod
+    return jsonify(companion=companion_mod.build_payload(pid, include_days=True))
+
+
+@bp.patch("/api/user/devices/<pid>/companion")
+@require_user
+@require_csrf
+def patch_companion(pid):
+    owned = db.execute(
+        "SELECT 1 FROM devices_meta WHERE product_id=%s AND owner_user_id=%s",
+        (pid, g.user["id"]), fetch="one",
+    )
+    if not owned:
+        return _json_error("Device not found", 404)
+    d = request.get_json(silent=True) or {}
+    patch = d.get("companion") if isinstance(d.get("companion"), dict) else d
+    import companion as companion_mod
+    try:
+        payload = companion_mod.save_companion(pid, patch, actor=f"user:{g.user['id']}")
+    except ValueError as e:
+        return _json_error(str(e))
+    # Mirror prayer on/off into legacy hello fields for older firmware.
+    try:
+        prayers = (payload.get("prayers") or {})
+        sj_row = db.execute(
+            "SELECT settings_json, config_version FROM devices_meta WHERE product_id=%s",
+            (pid,), fetch="one",
+        )
+        sj = json.loads(sj_row[0] or "{}") if sj_row else {}
+        for name, key in (
+            ("fajr", "prayer_fajr"), ("dhuhr", "prayer_dhuhr"), ("asr", "prayer_asr"),
+            ("maghrib", "prayer_maghrib"), ("isha", "prayer_isha"),
+        ):
+            block = prayers.get(name) or {}
+            if "on" in block:
+                sj[key] = 1 if block.get("on") else 0
+            if block.get("adj") is not None:
+                sj[f"adj_{name}"] = int(block.get("adj") or 0)
+            if block.get("manual"):
+                sj[f"manual_{name}"] = block.get("manual")
+        ver = int((sj_row[1] if sj_row else 1) or 1) + 1
+        db.execute(
+            "UPDATE devices_meta SET settings_json=%s, config_version=%s WHERE product_id=%s",
+            (json.dumps(sj), ver, pid),
+        )
+        # Also update in-memory device store prayer flags when possible.
+        if _sync_device_name:
+            pass
+    except Exception:
+        current_app.logger.exception("companion mirror to settings failed")
+    return jsonify(ok=True, companion=payload, sent_to_device=True)
+
+
 @bp.post("/api/user/devices/<pid>/subscribe")
 @require_user
 @require_csrf
