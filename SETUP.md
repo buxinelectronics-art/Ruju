@@ -142,7 +142,8 @@ On first boot with `DATABASE_URL`, schema is created and existing devices from t
 | 2 Salawat | Done (admin voices, app settings, FW 7.7 timer + LittleFS ≤150 KB) |
 | 3 Daily Azkar | Done (admin CRUD/Excel, app reader, FW 7.8 menu + reminders) |
 | 4 Daily Hadith (Pro) | Done (0–5/day + times, cycle, favs/history, FW 7.9) |
-| 5–9 Personalisation, more features, design polish | Pending |
+| 5 Device personalisation | Done (start screen, menu order, brightness, copy, FW 8.0 + Tasbih stub) |
+| 6–9 More features, sound rules, design polish | Pending |
 
 Upload in Admin → Adhan: `adhan.mp3` and `fajr.mp3` (Fajr currently copies Adhan until you upload a Fajr voice).  
 Upload in Admin → Salawat: short human MP3 ≤150 KB, set default. Empty until you upload.  

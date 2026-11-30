@@ -836,6 +836,41 @@ def patch_companion(pid):
     return jsonify(ok=True, companion=payload, sent_to_device=True)
 
 
+@bp.post("/api/user/devices/<pid>/companion/copy")
+@require_user
+@require_csrf
+def copy_companion(pid):
+    owned = db.execute(
+        "SELECT 1 FROM devices_meta WHERE product_id=%s AND owner_user_id=%s",
+        (pid, g.user["id"]), fetch="one",
+    )
+    if not owned:
+        return _json_error("Device not found", 404)
+    d = request.get_json(silent=True) or {}
+    ui_only = d.get("ui_only", True)
+    if isinstance(ui_only, str):
+        ui_only = ui_only.lower() not in ("0", "false", "no")
+    import companion as companion_mod
+    try:
+        result = companion_mod.copy_companion_to_other_devices(
+            pid, g.user["id"], ui_only=bool(ui_only),
+        )
+    except LookupError:
+        return _json_error("Device not found", 404)
+    except RuntimeError as e:
+        return _json_error(str(e), 503)
+    except ValueError as e:
+        return _json_error(str(e))
+    payload = companion_mod.build_payload(pid, include_days=True)
+    return jsonify(
+        ok=True,
+        companion=payload,
+        copied_to=result.get("copied_to") or [],
+        count=result.get("count") or 0,
+        sent_to_device=True,
+    )
+
+
 @bp.post("/api/user/devices/<pid>/subscribe")
 @require_user
 @require_csrf

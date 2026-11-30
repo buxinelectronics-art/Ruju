@@ -25,8 +25,36 @@
     payments: "Payments",
     profile: "Account",
     help: "Help",
+    "device-settings": "Device settings",
   };
   const PRAYER_NAMES = ["fajr", "dhuhr", "asr", "maghrib", "isha"];
+  const UI_START_OPTIONS = [
+    { id: "home", label: "Home menu" },
+    { id: "quran", label: "Quran" },
+    { id: "ustaz", label: "Ustaz (ayah)" },
+    { id: "adhan", label: "Adhan" },
+    { id: "huruf", label: "Huruf" },
+    { id: "songs", label: "Songs" },
+    { id: "azkar", label: "Azkar" },
+    { id: "hadith", label: "Hadith (Pro)" },
+    { id: "tasbih", label: "Tasbih" },
+    { id: "qa", label: "Q&A (Pro)" },
+  ];
+  const UI_MENU_META = [
+    { id: "quran", label: "Quran" },
+    { id: "ustaz", label: "Ustaz" },
+    { id: "adhan", label: "Adhan" },
+    { id: "huruf", label: "Huruf" },
+    { id: "hadith", label: "Hadith (Pro)" },
+    { id: "qa", label: "Q&A (Pro)" },
+    { id: "songs", label: "Songs" },
+    { id: "azkar", label: "Azkar" },
+    { id: "tasbih", label: "Tasbih" },
+    { id: "settings", label: "Settings" },
+  ];
+  const UI_MENU_DEFAULT = [
+    "quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar", "settings",
+  ];
 
   const state = {
     user: null,
@@ -574,6 +602,7 @@
         </p>
         <div class="btn-row">
           <button type="button" class="btn btn-sm btn-secondary" data-act="rename">Rename</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-act="device-settings">Device settings</button>
           <button type="button" class="btn btn-sm btn-secondary" data-act="adhan">Adhan</button>
           <button type="button" class="btn btn-sm btn-primary" data-act="subscribe">${plan === "pro" ? "Renew" : "Subscribe"}</button>
           ${renewBtn}
@@ -624,6 +653,10 @@
       } catch (err) {
         toast(err.message, "error");
       }
+      return;
+    }
+    if (act === "device-settings") {
+      setRoute("device-settings", new URLSearchParams({ pid }));
       return;
     }
     if (act === "adhan") {
@@ -1024,6 +1057,7 @@
       case "azkar-read": await renderAzkarReader(params); break;
       case "hadith": await renderHadithSettings(params); break;
       case "hadith-read": await renderHadithReader(params); break;
+      case "device-settings": await renderDeviceSettings(params); break;
       case "subscribe": await renderSubscribe(params); break;
       case "payments": await renderPayments(); break;
       case "profile": renderProfile(); break;
@@ -1058,6 +1092,7 @@
               <button type="button" class="btn btn-secondary" data-salawat="${esc(d.id)}">Salawat</button>
               <button type="button" class="btn btn-secondary" data-azkar="${esc(d.id)}">Azkar</button>
               <button type="button" class="btn btn-secondary" data-hadith="${esc(d.id)}">Hadith</button>
+              <button type="button" class="btn btn-secondary" data-device="${esc(d.id)}">Device settings</button>
             </div>
           </article>`).join("")}
         <p class="lead" style="font-size:0.8rem;margin-top:16px">Salawat reminders are free. The device plays automatically when a voice is uploaded in Admin.</p>
@@ -1074,6 +1109,169 @@
     app.querySelectorAll("[data-hadith]").forEach((btn) => {
       btn.onclick = () => setRoute("hadith", new URLSearchParams({ pid: btn.dataset.hadith }));
     });
+    app.querySelectorAll("[data-device]").forEach((btn) => {
+      btn.onclick = () => setRoute("device-settings", new URLSearchParams({ pid: btn.dataset.device }));
+    });
+  }
+
+  async function renderDeviceSettings(params) {
+    screenTitle.textContent = MAIN_TITLES["device-settings"];
+    const pid = (params && params.get("pid")) || (state.devices[0] && state.devices[0].id) || "";
+    if (!pid) {
+      app.innerHTML = `<div class="screen empty">Pick a device first.</div>`;
+      return;
+    }
+    app.innerHTML = `<div class="screen empty">Loading device settings…</div>`;
+    let companion;
+    try {
+      const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion");
+      companion = data.companion || {};
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    const ui = companion.ui || {};
+    let menu = Array.isArray(ui.menu) && ui.menu.length ? ui.menu.slice() : UI_MENU_DEFAULT.slice();
+    const hidden = new Set(Array.isArray(ui.hidden) ? ui.hidden.map((x) => String(x).toLowerCase()) : []);
+    const start = String(ui.start || "home").toLowerCase();
+    const brightness = ui.brightness != null ? Number(ui.brightness) : 100;
+    const volume = ui.volume != null ? Number(ui.volume) : -1;
+    const time24 = ui.time24 != null ? Number(ui.time24) : 1;
+    const lang = String(ui.lang || "en");
+
+    function menuRowsHtml() {
+      return menu.map((id, idx) => {
+        const meta = UI_MENU_META.find((m) => m.id === id) || { id, label: id };
+        const vis = !hidden.has(id);
+        return `
+          <div class="card" data-menu-id="${esc(id)}" style="margin-bottom:8px">
+            <label class="field row">
+              <input type="checkbox" class="menu-vis" data-id="${esc(id)}" ${vis ? "checked" : ""}>
+              ${esc(meta.label)}
+            </label>
+            <div class="btn-row">
+              <button type="button" class="btn btn-sm btn-secondary menu-up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""}>Up</button>
+              <button type="button" class="btn btn-sm btn-secondary menu-down" data-idx="${idx}"
+                ${idx >= menu.length - 1 ? "disabled" : ""}>Down</button>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    function paint() {
+      const wrap = $("#dev-menu-list");
+      if (wrap) wrap.innerHTML = menuRowsHtml();
+      wrap.querySelectorAll(".menu-vis").forEach((cb) => {
+        cb.onchange = () => {
+          if (cb.checked) hidden.delete(cb.dataset.id);
+          else hidden.add(cb.dataset.id);
+        };
+      });
+      wrap.querySelectorAll(".menu-up").forEach((btn) => {
+        btn.onclick = () => {
+          const i = Number(btn.dataset.idx);
+          if (i > 0) {
+            const t = menu[i - 1];
+            menu[i - 1] = menu[i];
+            menu[i] = t;
+            paint();
+          }
+        };
+      });
+      wrap.querySelectorAll(".menu-down").forEach((btn) => {
+        btn.onclick = () => {
+          const i = Number(btn.dataset.idx);
+          if (i < menu.length - 1) {
+            const t = menu[i + 1];
+            menu[i + 1] = menu[i];
+            menu[i] = t;
+            paint();
+          }
+        };
+      });
+    }
+
+    const startOpts = UI_START_OPTIONS.map((o) =>
+      `<option value="${esc(o.id)}" ${start === o.id ? "selected" : ""}>${esc(o.label)}</option>`).join("");
+
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Personalise this device. Settings sync on the next check-in.</p>
+        <div class="field"><label>Start screen</label>
+          <select id="ui-start">${startOpts}</select></div>
+        <h3 style="margin:16px 0 8px;font-size:1rem">Home menu</h3>
+        <div id="dev-menu-list">${menuRowsHtml()}</div>
+        <div class="field"><label>Screen brightness</label>
+          <input type="range" id="ui-bright" min="10" max="100" value="${esc(String(brightness))}">
+          <span id="ui-bright-lbl">${esc(String(brightness))}%</span></div>
+        <div class="field"><label>Default volume</label>
+          <input type="range" id="ui-vol" min="-1" max="100" value="${esc(String(volume))}">
+          <span id="ui-vol-lbl">${volume < 0 ? "Use device" : esc(String(volume)) + "%"}</span>
+          <p class="lead" style="font-size:0.75rem;margin-top:4px">−1 leaves volume unchanged on the player.</p></div>
+        <label class="field row"><input type="checkbox" id="ui-time24" ${time24 ? "checked" : ""}> 24-hour clock</label>
+        <div class="field"><label>Language</label>
+          <input id="ui-lang" value="${esc(lang)}" maxlength="8" disabled>
+          <p class="lead" style="font-size:0.75rem;margin-top:4px">English only for now; stored for future use.</p></div>
+        <button type="button" class="btn btn-primary" id="ui-save">Save</button>
+        <button type="button" class="btn btn-secondary" id="ui-copy" style="margin-top:8px">Copy to my other devices</button>
+        <p id="ui-status" class="lead" style="font-size:0.8rem;margin-top:12px"></p>
+        <a class="link link-block" href="#/devices">Back to Home</a>
+      </div>`;
+
+    paint();
+    $("#ui-bright").oninput = (e) => { $("#ui-bright-lbl").textContent = e.target.value + "%"; };
+    $("#ui-vol").oninput = (e) => {
+      const v = Number(e.target.value);
+      $("#ui-vol-lbl").textContent = v < 0 ? "Use device" : v + "%";
+    };
+
+    $("#ui-save").onclick = async () => {
+      const patch = {
+        ui: {
+          start: $("#ui-start").value,
+          menu: menu.slice(),
+          hidden: [...hidden],
+          brightness: Number($("#ui-bright").value),
+          volume: Number($("#ui-vol").value),
+          time24: $("#ui-time24").checked ? 1 : 0,
+          lang: ( $("#ui-lang").value || "en").trim().slice(0, 8) || "en",
+        },
+      };
+      $("#ui-status").textContent = "Saving…";
+      try {
+        const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion", {
+          method: "PATCH",
+          body: { companion: patch },
+        });
+        const ver = (data.companion && data.companion.companion_version) || "";
+        $("#ui-status").textContent = data.sent_to_device
+          ? "Saved. Sent to device on next check-in" + (ver ? " (companion v" + ver + ")." : ".")
+          : "Saved.";
+        toast("Device settings saved.", "ok");
+      } catch (err) {
+        $("#ui-status").textContent = "";
+        toast(err.message, "error");
+      }
+    };
+
+    $("#ui-copy").onclick = async () => {
+      if (!confirm("Copy these device settings to all your other devices?")) return;
+      $("#ui-status").textContent = "Copying…";
+      try {
+        const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion/copy", {
+          method: "POST",
+          body: { ui_only: true },
+        });
+        const n = data.count || (data.copied_to && data.copied_to.length) || 0;
+        $("#ui-status").textContent = n
+          ? "Copied to " + n + " other device(s). Each will sync on check-in."
+          : "No other devices to copy to.";
+        toast(n ? "Copied to other devices." : "Nothing to copy.", "ok");
+      } catch (err) {
+        $("#ui-status").textContent = "";
+        toast(err.message, "error");
+      }
+    };
   }
 
   async function renderAdhanSettings(params) {

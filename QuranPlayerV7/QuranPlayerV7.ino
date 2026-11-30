@@ -81,7 +81,7 @@
  #define BACKEND_HOST "ruju-zxb0.onrender.com"   // no https://, no slash
  #define PRODUCT_ID   "QP-F25ABFFA"
  #define DEVICE_TOKEN "owDMt4bJ-o9EkX7l37tgMX8nd_7kMt_s8UCP8GDNm80"
- #define FW_VERSION   "7.9"
+ #define FW_VERSION   "8.0"
  #define SALAWAT_FS_PATH "/salawat.mp3"
  #define SALAWAT_MAX_BYTES (150U * 1024U)
  // Default content site (dashboard can override per device). No trailing slash.
@@ -292,11 +292,16 @@ struct Download {
   uint32_t skip = 0;         // ID3 bytes still to throw away
 };
 
+ enum MenuKey : uint8_t {
+   MK_QURAN = 0, MK_USTAZ, MK_ADHAN, MK_HURUF, MK_HADITH, MK_QA, MK_SONGS, MK_AZKAR,
+   MK_SETTINGS, MK_TASBIH, MK_COUNT
+ };
+
  enum Screen : uint8_t {
    SCR_HOME = 0, SCR_PLAYER = 1, SCR_AYAHS = 2, SCR_SETTINGS = 3, SCR_AI = 4,
    SCR_ADHAN = 5, SCR_HURUF = 6, SCR_HADITH = 7, SCR_QA = 8, SCR_SONGS = 9,
    SCR_PRO = 10, SCR_CLAIM = 11, SCR_CLAIM_WAIT = 12, SCR_LINKED = 13,
-   SCR_DEVINFO = 14, SCR_DEVQR = 15, SCR_AZKAR = 16
+   SCR_DEVINFO = 14, SCR_DEVQR = 15, SCR_AZKAR = 16, SCR_TASBIH = 17
  };
 enum PlayMode : uint8_t { MODE_SURAH = 0, MODE_AYAH = 1 };
 enum BootPhase : uint8_t { BOOT_WIFI, BOOT_BISMILLAH, BOOT_DONE };
@@ -336,6 +341,7 @@ static uint8_t ringBuf[RING_SIZE];
  static uint32_t companionVer = 0;   // Preferences "comp" / "ver" (applied file)
  static uint32_t companionWantVer = 0; // from hello; fetch when differs
  static volatile bool companionNeedFetch = false;
+ extern float volLevel;
  // Salawat reminder (companion Part 2)
  static bool salawatOn = true;
  static uint16_t salawatEveryMin = 10;
@@ -1889,9 +1895,276 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    return PT_FAJR;   // next day's Fajr
  }
  
+ static uint8_t uiMenuKeys[12];
+ static uint8_t uiMenuKeyCount = 9;
+ static uint16_t uiHiddenMask = 0;
+ static uint8_t uiVisibleKeys[12];
+ static uint8_t uiVisibleCount = 9;
+ static char uiStart[16] = "home";
+ static uint8_t uiBrightness = 100;
+ static int16_t uiCfgVolume = -1;
+ static uint8_t uiTime24 = 1;
+ static char uiLang[8] = "en";
+ static bool uiStartPending = true;
+ static bool uiStartApplied = false;
+
+ static const uint8_t UI_MENU_DEFAULT[] = {
+   MK_QURAN, MK_USTAZ, MK_ADHAN, MK_HURUF, MK_HADITH, MK_QA, MK_SONGS, MK_AZKAR, MK_SETTINGS
+ };
+
+ static const char* const MENU_LABELS[MK_COUNT] = {
+   "Quran", "Ustaz", "Adhan", "Huruf", "Hadith", "Q&A", "Songs", "Azkar", "Settings", "Tasbih"
+ };
+
+ static int uiKeyFromName(const char* s, size_t len) {
+   auto eq = [&](const char* k) { return len == strlen(k) && strncmp(s, k, len) == 0; };
+   if (eq("quran")) return MK_QURAN;
+   if (eq("ustaz")) return MK_USTAZ;
+   if (eq("adhan")) return MK_ADHAN;
+   if (eq("huruf")) return MK_HURUF;
+   if (eq("hadith")) return MK_HADITH;
+   if (eq("qa")) return MK_QA;
+   if (eq("songs")) return MK_SONGS;
+   if (eq("azkar")) return MK_AZKAR;
+   if (eq("settings")) return MK_SETTINGS;
+   if (eq("tasbih")) return MK_TASBIH;
+   return -1;
+ }
+
+ static void uiInitDefaultMenu() {
+   uiMenuKeyCount = (uint8_t)(sizeof(UI_MENU_DEFAULT) / sizeof(UI_MENU_DEFAULT[0]));
+   memcpy(uiMenuKeys, UI_MENU_DEFAULT, uiMenuKeyCount);
+ }
+
+ static void uiRebuildVisible() {
+   uiVisibleCount = 0;
+   for (uint8_t i = 0; i < uiMenuKeyCount && uiVisibleCount < sizeof(uiVisibleKeys); i++) {
+     uint8_t k = uiMenuKeys[i];
+     if (k >= MK_COUNT) continue;
+     if (uiHiddenMask & (1u << k)) continue;
+     uiVisibleKeys[uiVisibleCount++] = k;
+   }
+   if (uiVisibleCount == 0) {
+     uiVisibleKeys[0] = MK_QURAN;
+     uiVisibleCount = 1;
+   }
+ }
+
+ static void uiApplyBrightness() {
+   uint8_t c = (uint8_t)((uiBrightness * 255) / 100);
+   if (c < 16) c = 16;
+   u8g2.setContrast(c);
+ }
+
+ static void uiApplyCfgVolume() {
+   if (uiCfgVolume >= 5 && uiCfgVolume <= 100) {
+     volLevel = uiCfgVolume / 100.0f;
+     if (audioOk) playerVolume(volLevel);
+   }
+ }
+
+ static void uiSavePrefs() {
+   Preferences p;
+   if (!p.begin("ui", false)) return;
+   p.putString("start", uiStart);
+   String menu;
+   for (uint8_t i = 0; i < uiMenuKeyCount; i++) {
+     if (i) menu += ",";
+     switch (uiMenuKeys[i]) {
+       case MK_QURAN: menu += "quran"; break;
+       case MK_USTAZ: menu += "ustaz"; break;
+       case MK_ADHAN: menu += "adhan"; break;
+       case MK_HURUF: menu += "huruf"; break;
+       case MK_HADITH: menu += "hadith"; break;
+       case MK_QA: menu += "qa"; break;
+       case MK_SONGS: menu += "songs"; break;
+       case MK_AZKAR: menu += "azkar"; break;
+       case MK_SETTINGS: menu += "settings"; break;
+       case MK_TASBIH: menu += "tasbih"; break;
+       default: break;
+     }
+   }
+   p.putString("menu", menu);
+   String hid;
+   for (uint8_t k = 0; k < MK_COUNT; k++) {
+     if (uiHiddenMask & (1u << k)) {
+       if (hid.length()) hid += ",";
+       switch (k) {
+         case MK_QURAN: hid += "quran"; break;
+         case MK_USTAZ: hid += "ustaz"; break;
+         case MK_ADHAN: hid += "adhan"; break;
+         case MK_HURUF: hid += "huruf"; break;
+         case MK_HADITH: hid += "hadith"; break;
+         case MK_QA: hid += "qa"; break;
+         case MK_SONGS: hid += "songs"; break;
+         case MK_AZKAR: hid += "azkar"; break;
+         case MK_SETTINGS: hid += "settings"; break;
+         case MK_TASBIH: hid += "tasbih"; break;
+         default: break;
+       }
+     }
+   }
+   p.putString("hidden", hid);
+   p.putUChar("bright", uiBrightness);
+   p.putShort("vol", uiCfgVolume);
+   p.putUChar("time24", uiTime24);
+   p.putString("lang", uiLang);
+   p.end();
+ }
+
+ static void uiLoadPrefs() {
+   uiInitDefaultMenu();
+   uiHiddenMask = 0;
+   snprintf(uiStart, sizeof(uiStart), "home");
+   uiBrightness = 100;
+   uiCfgVolume = -1;
+   uiTime24 = 1;
+   snprintf(uiLang, sizeof(uiLang), "en");
+   Preferences p;
+   if (!p.begin("ui", true)) {
+     uiRebuildVisible();
+     uiApplyBrightness();
+     return;
+   }
+   String st = p.getString("start", "home");
+   if (st.length() && st.length() < sizeof(uiStart))
+     snprintf(uiStart, sizeof(uiStart), "%s", st.c_str());
+   String menu = p.getString("menu", "");
+   if (menu.length()) {
+     uiMenuKeyCount = 0;
+     int startAt = 0;
+     while (startAt < (int)menu.length() && uiMenuKeyCount < sizeof(uiMenuKeys)) {
+       int comma = menu.indexOf(',', startAt);
+       String tok = comma >= 0 ? menu.substring(startAt, comma) : menu.substring(startAt);
+       tok.trim();
+       int id = uiKeyFromName(tok.c_str(), tok.length());
+       if (id >= 0) uiMenuKeys[uiMenuKeyCount++] = (uint8_t)id;
+       if (comma < 0) break;
+       startAt = comma + 1;
+     }
+   }
+   if (!uiMenuKeyCount) uiInitDefaultMenu();
+   String hid = p.getString("hidden", "");
+   if (hid.length()) {
+     int startAt = 0;
+     while (startAt < (int)hid.length()) {
+       int comma = hid.indexOf(',', startAt);
+       String tok = comma >= 0 ? hid.substring(startAt, comma) : hid.substring(startAt);
+       tok.trim();
+       int id = uiKeyFromName(tok.c_str(), tok.length());
+       if (id >= 0) uiHiddenMask |= (uint16_t)(1u << id);
+       if (comma < 0) break;
+       startAt = comma + 1;
+     }
+   }
+   uiBrightness = p.getUChar("bright", 100);
+   if (uiBrightness < 10) uiBrightness = 10;
+   if (uiBrightness > 100) uiBrightness = 100;
+   uiCfgVolume = p.getShort("vol", -1);
+   uiTime24 = p.getUChar("time24", 1) ? 1 : 0;
+   String lang = p.getString("lang", "en");
+   if (lang.length() && lang.length() < sizeof(uiLang))
+     snprintf(uiLang, sizeof(uiLang), "%s", lang.c_str());
+   p.end();
+   uiRebuildVisible();
+   uiApplyBrightness();
+ }
+
+ static void uiParseStringArray(const char* block, const char* arrKey, uint8_t* out, uint8_t* outN, uint8_t maxN) {
+   char search[16];
+   snprintf(search, sizeof(search), "\"%s\"", arrKey);
+   const char* arr = strstr(block, search);
+   if (!arr) return;
+   const char* lb = strchr(arr, '[');
+   if (!lb) return;
+   const char* p = lb;
+   uint8_t n = 0;
+   while (n < maxN) {
+     const char* q1 = strchr(p, '"');
+     if (!q1) break;
+     const char* q2 = strchr(q1 + 1, '"');
+     if (!q2) break;
+     const char* rb = strchr(lb, ']');
+     if (rb && q1 > rb) break;
+     int id = uiKeyFromName(q1 + 1, (size_t)(q2 - q1 - 1));
+     if (id >= 0) out[n++] = (uint8_t)id;
+     p = q2 + 1;
+     if (*p == ']') break;
+   }
+   *outN = n;
+ }
+
+ static void uiApplyCompanionBlock(const char* body) {
+   const char* ui = strstr(body, "\"ui\"");
+   if (!ui && strstr(body, "\"start_screen\"")) {
+     char leg[16];
+     if (jsonFind(body, "start_screen", leg, sizeof(leg)) && leg[0])
+       snprintf(uiStart, sizeof(uiStart), "%s", leg);
+   }
+   if (!ui && !strstr(body, "\"start_screen\"")) return;
+   bool changed = false;
+   if (ui) {
+     char st[16];
+     if (jsonFind(ui, "start", st, sizeof(st)) && st[0]) {
+       snprintf(uiStart, sizeof(uiStart), "%s", st);
+       changed = true;
+     }
+     uint8_t mk[12], mkN = 0;
+     uiParseStringArray(ui, "menu", mk, &mkN, sizeof(mk));
+     if (mkN) {
+       uiMenuKeyCount = mkN;
+       memcpy(uiMenuKeys, mk, mkN);
+       changed = true;
+     }
+     uiHiddenMask = 0;
+     const char* hid = strstr(ui, "\"hidden\"");
+     if (hid) {
+       const char* lb = strchr(hid, '[');
+       if (lb) {
+         const char* p = lb;
+         while (true) {
+           const char* q1 = strchr(p, '"');
+           const char* rb = strchr(lb, ']');
+           if (!q1 || (rb && q1 > rb)) break;
+           const char* q2 = strchr(q1 + 1, '"');
+           if (!q2) break;
+           int id = uiKeyFromName(q1 + 1, (size_t)(q2 - q1 - 1));
+           if (id >= 0) uiHiddenMask |= (uint16_t)(1u << id);
+           p = q2 + 1;
+           if (*p == ']') break;
+         }
+         changed = true;
+       }
+     }
+     int br = jsonInt(ui, "\"brightness\"", (int)uiBrightness);
+     if (br >= 10 && br <= 100) { uiBrightness = (uint8_t)br; changed = true; }
+     int cv = jsonInt(ui, "\"volume\"", (int)uiCfgVolume);
+     if (cv == -1 || (cv >= 0 && cv <= 100)) { uiCfgVolume = (int16_t)cv; changed = true; }
+     uiTime24 = jsonInt(ui, "\"time24\"", uiTime24 ? 1 : 0) ? 1 : 0;
+     char lg[12];
+     if (jsonFind(ui, "lang", lg, sizeof(lg)) && lg[0]) snprintf(uiLang, sizeof(uiLang), "%s", lg);
+   }
+   uiRebuildVisible();
+   uiApplyBrightness();
+   uiApplyCfgVolume();
+   if (changed) {
+     uiSavePrefs();
+     uiStartPending = true;
+   }
+ }
+
+ static void homeOpenMenuKey(uint8_t key);
+ static void uiGoStartScreen();
+
  static void fmtPrayerClock(int mins, char* out, size_t n) {
    if (mins < 0) { snprintf(out, n, "--:--"); return; }
-   snprintf(out, n, "%02d:%02d", (mins / 60) % 24, mins % 60);
+   int h = (mins / 60) % 24, m = mins % 60;
+   if (uiTime24) snprintf(out, n, "%02d:%02d", h, m);
+   else {
+     int hp = h % 12;
+     if (hp == 0) hp = 12;
+     snprintf(out, n, "%d:%02d%c", hp, m, h >= 12 ? 'p' : 'a');
+   }
  }
  
  static const char* prayerName(int id) {
@@ -2275,6 +2548,8 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    cp.begin("comp", false);
    cp.putUInt("ver", companionVer);
    cp.end();
+   uiApplyCompanionBlock(aiBody);
+   uiGoStartScreen();
    companionNeedFetch = false;
    LOGF("companion v%u applied, heap=%u min=%u\n",
         (unsigned)companionVer, (unsigned)ESP.getFreeHeap(), (unsigned)heapMinEver);
@@ -2938,11 +3213,8 @@ Screen prevScreen = SCR_HOME;
  int homeSel = 0;   // 0 Quran .. 7 Settings
  int homeTop = 0;   // first visible home row
 int setSel = 0;    // 0 Reciter, 1 Volume, 2 Device Info
- static const int HOME_COUNT = 9;
  static const int HOME_VISIBLE = 4;
- static const char* const HOME_LABELS[9] = {
-   "Quran", "Ustaz", "Adhan", "Azkar", "Huruf", "Hadith", "Q&A", "Songs", "Settings"
- };
+ static int tasbihCount = 0;
 
 PlayMode playMode = MODE_SURAH;
 
@@ -3113,7 +3385,12 @@ void drawStatusBar() {
      time_t now = time(nullptr);
      struct tm lt;
      localtime_r(&now, &lt);
-     snprintf(tb, sizeof(tb), "%02d:%02d", lt.tm_hour, lt.tm_min);
+     if (uiTime24) snprintf(tb, sizeof(tb), "%02d:%02d", lt.tm_hour, lt.tm_min);
+     else {
+       int hp = lt.tm_hour % 12;
+       if (hp == 0) hp = 12;
+       snprintf(tb, sizeof(tb), "%d:%02d%c", hp, lt.tm_min, lt.tm_hour >= 12 ? 'p' : 'a');
+     }
    } else {
      snprintf(tb, sizeof(tb), "--:--");
    }
@@ -3164,20 +3441,33 @@ void drawBootSplash() {
 }
 
  // ---------------- HOME (scrolling menu) ----------------
-void drawHome() {
+ void drawHome() {
   drawStatusBar();
   u8g2.setFont(u8g2_font_6x10_tr);
+   if (homeSel >= (int)uiVisibleCount) homeSel = uiVisibleCount > 0 ? uiVisibleCount - 1 : 0;
    if (homeSel < homeTop) homeTop = homeSel;
    if (homeSel >= homeTop + HOME_VISIBLE) homeTop = homeSel - HOME_VISIBLE + 1;
    for (int i = 0; i < HOME_VISIBLE; i++) {
      int idx = homeTop + i;
-     if (idx >= HOME_COUNT) break;
+     if (idx >= (int)uiVisibleCount) break;
      int y = 12 + i * 10;
+     uint8_t mk = uiVisibleKeys[idx];
+     if (mk >= MK_COUNT) continue;
      if (idx == homeSel) u8g2.drawRFrame(0, y, 128, 10, 3);
-     u8g2.drawStr(6, y + 1, HOME_LABELS[idx]);
+     u8g2.drawStr(6, y + 1, MENU_LABELS[mk]);
      if (idx == homeSel) drawArrow(y);
    }
    drawFooter("1/2 Move", "5 AI", "OK Select");
+ }
+
+ static void drawTasbih() {
+   drawStatusBar();
+   u8g2.setFont(u8g2_font_6x10_tr);
+   txtC(16, "Tasbih");
+   char cnt[16];
+   snprintf(cnt, sizeof(cnt), "%d", tasbihCount);
+   txtC(34, cnt);
+   drawFooter("<Back", "1/2 +/-", "OK Reset");
  }
  
  // ---------------- ADHAN ----------------
@@ -4436,8 +4726,9 @@ void drawUI() {
       case SCR_HADITH:   drawHadith(); break;
       case SCR_QA:       drawQA();     break;
       case SCR_SONGS:    drawSongs();  break;
-      case SCR_AZKAR:    drawAzkar();  break;
-      case SCR_PRO:      drawPro();    break;
+       case SCR_AZKAR:    drawAzkar();  break;
+       case SCR_TASBIH:   drawTasbih(); break;
+       case SCR_PRO:      drawPro();    break;
       case SCR_CLAIM:    drawClaim();  break;
       case SCR_CLAIM_WAIT: drawClaimWait(); break;
       case SCR_LINKED:   drawLinked(); break;
@@ -4522,7 +4813,7 @@ void stepTrack(int d) {
 void goScreen(Screen s) {
   if (screen == SCR_AI && s != SCR_AI) { playerStop(); aiSetOpen(false); }
    if (screen != s && (screen == SCR_HURUF || screen == SCR_HADITH || screen == SCR_QA ||
-                       screen == SCR_SONGS || screen == SCR_AZKAR)) {
+                       screen == SCR_SONGS || screen == SCR_AZKAR || screen == SCR_TASBIH)) {
      docCancel();
      stopContentAudio();
    }
@@ -4752,6 +5043,117 @@ void goBack() {
   }
 }
 
+static void homeOpenMenuKey(uint8_t key) {
+  switch (key) {
+    case MK_QURAN:
+      playMode = MODE_SURAH;
+      ayah = 1;
+      goScreen(SCR_PLAYER);
+      break;
+    case MK_USTAZ:
+      goScreen(SCR_AYAHS);
+      break;
+    case MK_ADHAN:
+      adhanScroll = 0;
+      adhanSel = 0;
+      {
+        int nx = prayerNextIndex();
+        if (nx >= 0) {
+          adhanSel = nx;
+          adhanScroll = (nx > 1) ? nx - 1 : 0;
+        }
+      }
+      mediaRequest();
+      goScreen(SCR_ADHAN);
+      break;
+    case MK_AZKAR:
+      azkarOpen("morning");
+      goScreen(SCR_AZKAR);
+      break;
+    case MK_HURUF:
+      hurufOpen();
+      goScreen(SCR_HURUF);
+      break;
+    case MK_HADITH:
+      tryOpenPro(PF_HADITH);
+      break;
+    case MK_QA:
+      tryOpenPro(PF_QA);
+      break;
+    case MK_SONGS:
+      songsOpen();
+      goScreen(SCR_SONGS);
+      break;
+    case MK_SETTINGS:
+      goScreen(SCR_SETTINGS);
+      break;
+    case MK_TASBIH:
+      goScreen(SCR_TASBIH);
+      break;
+    default:
+      break;
+  }
+}
+
+static bool uiStartNeedsPro(const char* s) {
+  return !strcmp(s, "hadith") || !strcmp(s, "qa");
+}
+
+static void uiGoStartScreen() {
+  if (!uiStartPending || uiStartApplied) return;
+  if (bootPhase != BOOT_DONE) return;
+  if (!deviceLinked) return;
+  if (!uiStart[0] || !strcmp(uiStart, "home")) {
+    uiStartApplied = true;
+    uiStartPending = false;
+    return;
+  }
+  if (uiStartNeedsPro(uiStart) && !proCacheValid()) return;
+  if (uiStartNeedsPro(uiStart) && !proCached) {
+    goScreen(SCR_HOME);
+    uiStartApplied = true;
+    uiStartPending = false;
+    return;
+  }
+  if (!strcmp(uiStart, "quran")) {
+    playMode = MODE_SURAH;
+    ayah = 1;
+    goScreen(SCR_PLAYER);
+  } else if (!strcmp(uiStart, "ustaz")) {
+    goScreen(SCR_AYAHS);
+  } else if (!strcmp(uiStart, "adhan")) {
+    adhanScroll = 0;
+    adhanSel = 0;
+    int nx = prayerNextIndex();
+    if (nx >= 0) {
+      adhanSel = nx;
+      adhanScroll = (nx > 1) ? nx - 1 : 0;
+    }
+    mediaRequest();
+    goScreen(SCR_ADHAN);
+  } else if (!strcmp(uiStart, "huruf")) {
+    hurufOpen();
+    goScreen(SCR_HURUF);
+  } else if (!strcmp(uiStart, "songs")) {
+    songsOpen();
+    goScreen(SCR_SONGS);
+  } else if (!strcmp(uiStart, "azkar")) {
+    azkarOpen("morning");
+    goScreen(SCR_AZKAR);
+  } else if (!strcmp(uiStart, "hadith")) {
+    tryOpenPro(PF_HADITH);
+  } else if (!strcmp(uiStart, "qa")) {
+    tryOpenPro(PF_QA);
+  } else if (!strcmp(uiStart, "tasbih")) {
+    goScreen(SCR_TASBIH);
+  } else {
+    goScreen(SCR_HOME);
+  }
+  uiStartApplied = true;
+  uiStartPending = false;
+  dirty = true;
+}
+
 void finishBoot() {
   if (session) stopPlayback("Ready");
   bootPhase = BOOT_DONE;
@@ -4762,7 +5164,10 @@ void finishBoot() {
   ayah = 1;
   playMode = MODE_SURAH;
   status = "Ready";
+  uiStartPending = true;
+  uiStartApplied = false;
   dirty = true;
+  uiGoStartScreen();
 }
  
  static void applyCloudSettings() {
@@ -4820,7 +5225,7 @@ void finishBoot() {
          adhanResumeScreen == SCR_PRO || adhanResumeScreen == SCR_CLAIM ||
          adhanResumeScreen == SCR_CLAIM_WAIT || adhanResumeScreen == SCR_LINKED ||
          adhanResumeScreen == SCR_DEVINFO || adhanResumeScreen == SCR_DEVQR ||
-         adhanResumeScreen == SCR_AZKAR)
+         adhanResumeScreen == SCR_AZKAR || adhanResumeScreen == SCR_TASBIH)
        adhanResumeScreen = SCR_PLAYER;
      adhanResumeWantPlay = session && !paused && surah >= 1 && surah <= 114;
    } else {
@@ -5298,44 +5703,21 @@ void handleKey(const KeyEvent& ev) {
       break;
     }
 
-    case SCR_HOME:
-       if (k == KEY1) homeSel = (homeSel + HOME_COUNT - 1) % HOME_COUNT;
-       if (k == KEY2) homeSel = (homeSel + 1) % HOME_COUNT;
-      if (k == KEY3) {
-        if (homeSel == 0) {
-          playMode = MODE_SURAH;
-          ayah = 1;                       // entering a surah starts at the beginning
-          goScreen(SCR_PLAYER);
-        } else if (homeSel == 1) {
-           goScreen(SCR_AYAHS);             // Ustaz = single ayah
-         } else if (homeSel == 2) {
-           adhanScroll = 0;
-           adhanSel = 0;
-           int nx = prayerNextIndex();
-           if (nx >= 0) {
-             adhanSel = nx;
-             adhanScroll = (nx > 1) ? nx - 1 : 0;
-           }
-           mediaRequest();
-           goScreen(SCR_ADHAN);
-         } else if (homeSel == 3) {
-           azkarOpen("morning");
-           goScreen(SCR_AZKAR);
-         } else if (homeSel == 4) {
-           hurufOpen();
-           goScreen(SCR_HURUF);
-         } else if (homeSel == 5) {
-           tryOpenPro(PF_HADITH);
-         } else if (homeSel == 6) {
-           tryOpenPro(PF_QA);
-         } else if (homeSel == 7) {
-           songsOpen();
-           goScreen(SCR_SONGS);
-        } else {
-          goScreen(SCR_SETTINGS);
-        }
-      }
+    case SCR_HOME: {
+      int nvis = (int)uiVisibleCount;
+      if (nvis < 1) nvis = 1;
+      if (k == KEY1) homeSel = (homeSel + nvis - 1) % nvis;
+      if (k == KEY2) homeSel = (homeSel + 1) % nvis;
+      if (k == KEY3 && homeSel >= 0 && homeSel < nvis)
+        homeOpenMenuKey(uiVisibleKeys[homeSel]);
       dirty = true;
+      break;
+    }
+
+    case SCR_TASBIH:
+      if (k == KEY1) { tasbihCount++; dirty = true; }
+      if (k == KEY2 && tasbihCount > 0) { tasbihCount--; dirty = true; }
+      if (k == KEY3) { tasbihCount = 0; dirty = true; }
       break;
 
      case SCR_ADHAN:
@@ -5584,6 +5966,7 @@ void setup() {
  
    if (!LittleFS.begin(true)) LOGF("LittleFS mount failed\n");
    dsLoadPrefs();
+   uiLoadPrefs();
    proLoadPrefs();
    contentParseUrl(ds.contentUrl);
    timeApplyZone();
@@ -5703,6 +6086,7 @@ void loop() {
    }
    claimPollUi();
    proPollUi();
+   uiGoStartScreen();
 
   if (bootPhase == BOOT_BISMILLAH && !session) finishBoot();
 

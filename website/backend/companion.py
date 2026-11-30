@@ -39,8 +39,24 @@ DEFAULT_COMPANION: dict[str, Any] = {
     },
     "hadith_daily": {"count": 1, "times": []},
     "silent_until": 0,
-    "start_screen": "home",
+    "ui": {
+        "start": "home",
+        "menu": ["quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar", "settings"],
+        "hidden": [],
+        "brightness": 100,
+        "volume": -1,
+        "time24": 1,
+        "lang": "en",
+    },
 }
+
+UI_START_KEYS = frozenset({
+    "home", "quran", "ustaz", "adhan", "huruf", "songs", "azkar", "hadith", "tasbih", "qa",
+})
+UI_MENU_KEYS = frozenset({
+    "quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar", "settings", "tasbih",
+})
+UI_MENU_DEFAULT = list(DEFAULT_COMPANION["ui"]["menu"])
 
 
 def _merge(base: dict, over: dict) -> dict:
@@ -83,6 +99,53 @@ def _normalize_admin_defaults(raw: dict) -> dict:
             {"count": cnt},
         )
     return out
+
+
+def _normalize_ui_block(raw: dict | None, *, legacy_start: str | None = None) -> dict:
+    base = dict(DEFAULT_COMPANION["ui"])
+    if isinstance(raw, dict):
+        base = _merge(base, raw)
+    start = str(base.get("start") or legacy_start or "home").strip().lower()[:16]
+    if start not in UI_START_KEYS:
+        start = "home"
+    menu_in = base.get("menu") if isinstance(base.get("menu"), list) else UI_MENU_DEFAULT
+    seen: set[str] = set()
+    menu: list[str] = []
+    for item in menu_in:
+        key = str(item or "").strip().lower()
+        if key not in UI_MENU_KEYS or key in seen:
+            continue
+        seen.add(key)
+        menu.append(key)
+    if not menu:
+        menu = list(UI_MENU_DEFAULT)
+    hidden_in = base.get("hidden") if isinstance(base.get("hidden"), list) else []
+    hidden: list[str] = []
+    hidden_seen: set[str] = set()
+    for item in hidden_in:
+        key = str(item or "").strip().lower()
+        if key not in UI_MENU_KEYS or key in hidden_seen or key not in seen:
+            continue
+        hidden_seen.add(key)
+        hidden.append(key)
+    brightness = int(base.get("brightness") if base.get("brightness") is not None else 100)
+    brightness = max(10, min(100, brightness))
+    vol = int(base.get("volume") if base.get("volume") is not None else -1)
+    if vol != -1:
+        vol = max(0, min(100, vol))
+    time24 = 1 if int(base.get("time24") if base.get("time24") is not None else 1) else 0
+    lang = str(base.get("lang") or "en").strip().lower()[:8]
+    if not lang:
+        lang = "en"
+    return {
+        "start": start,
+        "menu": menu,
+        "hidden": hidden,
+        "brightness": brightness,
+        "volume": vol,
+        "time24": time24,
+        "lang": lang,
+    }
 
 
 def _normalize_hadith_daily(hd: dict | None) -> dict:
@@ -163,7 +226,10 @@ def build_payload(pid: str, *, include_days: bool = True) -> dict[str, Any]:
         "azkar": c.get("azkar") or DEFAULT_COMPANION["azkar"],
         "hadith_daily": _normalize_hadith_daily(c.get("hadith_daily")),
         "silent_until": int(c.get("silent_until") or 0),
-        "start_screen": str(c.get("start_screen") or "home")[:16],
+        "ui": _normalize_ui_block(
+            c.get("ui") if isinstance(c.get("ui"), dict) else None,
+            legacy_start=str(c.get("start_screen") or "home"),
+        ),
     }
     sw = out.get("salawat")
     if isinstance(sw, dict):
@@ -253,6 +319,12 @@ def save_companion(pid: str, patch: dict[str, Any], *, actor: str = "user") -> d
     merged = _merge(cur, patch)
     if "hadith_daily" in patch or "hadith_daily" in merged:
         merged["hadith_daily"] = _normalize_hadith_daily(merged.get("hadith_daily"))
+    if "ui" in patch or isinstance(merged.get("ui"), dict):
+        merged["ui"] = _normalize_ui_block(
+            merged.get("ui") if isinstance(merged.get("ui"), dict) else None,
+            legacy_start=str(merged.get("start_screen") or "home"),
+        )
+    merged.pop("start_screen", None)
     merged["v"] = 1
     raw = json.dumps(merged, separators=(",", ":"), ensure_ascii=True)
     if len(raw.encode()) > 8000:
@@ -265,3 +337,54 @@ def save_companion(pid: str, patch: dict[str, Any], *, actor: str = "user") -> d
     )
     db.audit(actor, "companion_save", pid)
     return build_payload(pid)
+
+
+def copy_companion_to_other_devices(source_pid: str, owner_user_id: int, *, ui_only: bool = True) -> dict[str, Any]:
+    """Copy companion (or ui block) from source device to all other devices owned by user."""
+    if not db.available():
+        raise RuntimeError("Database not configured")
+    row = db.execute(
+        "SELECT companion_json FROM devices_meta WHERE product_id=%s AND owner_user_id=%s",
+        (source_pid, owner_user_id),
+        fetch="one",
+    )
+    if not row:
+        raise LookupError("Device not found")
+    try:
+        src = json.loads(row[0] or "{}")
+    except Exception:
+        src = {}
+    if ui_only:
+        patch_block = _normalize_ui_block(
+            src.get("ui") if isinstance(src.get("ui"), dict) else None,
+            legacy_start=str(src.get("start_screen") or "home"),
+        )
+    else:
+        patch_block = {k: v for k, v in src.items()
+                       if k not in ("companion_version", "updated", "days", "v")}
+    others = db.execute(
+        """SELECT product_id FROM devices_meta
+           WHERE owner_user_id=%s AND product_id<>%s""",
+        (owner_user_id, source_pid),
+        fetch="all",
+    )
+    updated: list[str] = []
+    for (opid,) in others or []:
+        if ui_only:
+            save_companion(opid, {"ui": patch_block}, actor=f"user:{owner_user_id}")
+        else:
+            cur = load_raw(opid)
+            merged = _merge(cur, patch_block)
+            if isinstance(merged.get("ui"), dict):
+                merged["ui"] = _normalize_ui_block(merged["ui"])
+            merged.pop("start_screen", None)
+            raw = json.dumps(merged, separators=(",", ":"), ensure_ascii=True)
+            db.execute(
+                """UPDATE devices_meta SET companion_json=%s,
+                   companion_version=companion_version+1,
+                   companion_updated_at=NOW() WHERE product_id=%s""",
+                (raw, opid),
+            )
+        updated.append(str(opid))
+    db.audit(f"user:{owner_user_id}", "companion_copy", f"{source_pid}->{','.join(updated)}")
+    return {"copied_to": updated, "count": len(updated)}
