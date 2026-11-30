@@ -1787,8 +1787,9 @@
     ["morning", "Morning (after Fajr)"],
     ["afternoon", "Afternoon / Evening (after Asr)"],
     ["night", "Night (before sleep)"],
-    ["after_prayer", "After each prayer"],
     ["waking", "Waking up"],
+    ["general", "General (day & night)"],
+    ["after_prayer", "After each prayer"],
   ];
 
   async function renderAzkarSettings(params) {
@@ -1882,13 +1883,36 @@
         <p class="lead">${tabs}</p>
         ${items.map((it) => `
           <article class="card" style="margin-top:12px">
-            <p class="arabic-block" dir="rtl" style="font-size:1.2rem;line-height:1.5">${esc(it.arabic || "")}</p>
-            <p style="margin-top:8px"><em>${esc(it.translit || "")}</em></p>
-            <p>${esc(it.meaning || "")}</p>
-            <p class="hint">Repeat × ${esc(String(it.repeat || 1))}${it.source ? " · " + esc(it.source) : ""}</p>
+            <h2 style="margin:0;font-size:1.05rem">${esc(it.title || "Azkar")}${it.enabled === false ? " · optional" : ""}</h2>
+            ${it.reciter ? `<p class="hint" style="margin-top:4px">${esc(it.reciter)}</p>` : ""}
+            ${it.arabic ? `<p class="arabic-block" dir="rtl" style="font-size:1.2rem;line-height:1.5;margin-top:8px">${esc(it.arabic)}</p>` : ""}
+            ${it.translit ? `<p style="margin-top:8px"><em>${esc(it.translit)}</em></p>` : ""}
+            ${it.meaning ? `<p>${esc(it.meaning)}</p>` : ""}
+            <p class="hint">${it.repeat && it.arabic ? "Repeat × " + esc(String(it.repeat)) : "Full audio"}${it.source ? " · " + esc(it.source) : ""}</p>
+            ${it.url ? `<button type="button" class="btn btn-secondary" data-az-play="${esc(it.url)}">Play</button>
+              <button type="button" class="btn btn-sm btn-secondary" data-az-stop hidden>Stop</button>` : ""}
           </article>`).join("")}
         <a class="link link-block" href="#/worship">Back to Worship</a>
       </div>`;
+    let azAudio = null;
+    const stopAz = () => {
+      if (azAudio) { azAudio.pause(); azAudio = null; }
+      app.querySelectorAll("[data-az-stop]").forEach((b) => { b.hidden = true; });
+    };
+    app.querySelectorAll("[data-az-play]").forEach((btn) => {
+      btn.onclick = () => {
+        stopAz();
+        azAudio = new Audio(btn.getAttribute("data-az-play"));
+        azAudio.preload = "none";
+        const stopBtn = btn.parentElement && btn.parentElement.querySelector("[data-az-stop]");
+        if (stopBtn) stopBtn.hidden = false;
+        azAudio.play().catch((err) => toast(err.message || "Play failed", "error"));
+        azAudio.onended = stopAz;
+      };
+    });
+    app.querySelectorAll("[data-az-stop]").forEach((btn) => {
+      btn.onclick = () => stopAz();
+    });
   }
 
   function normHmInput(val) {

@@ -197,7 +197,11 @@ CREATE TABLE IF NOT EXISTS azkar_items (
   audio_url TEXT NOT NULL DEFAULT '',
   audio_provider TEXT NOT NULL DEFAULT '',
   audio_key TEXT NOT NULL DEFAULT '',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  title TEXT NOT NULL DEFAULT '',
+  reciter TEXT NOT NULL DEFAULT '',
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  item_number INT NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS azkar_meta (
@@ -366,6 +370,23 @@ def migrate(existing_store: dict | None = None) -> None:
                 row = conn.execute("SELECT 1 FROM azkar_meta WHERE id=1").fetchone()
                 if not row:
                     conn.execute("INSERT INTO azkar_meta (id) VALUES (1)")
+            except Exception:
+                pass
+            for stmt in (
+                "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS reciter TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE",
+                "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS item_number INT NOT NULL DEFAULT 0",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_azkar_audio_url_uq "
+                "ON azkar_items (audio_url) WHERE audio_url <> ''",
+            ):
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    pass
+            try:
+                import azkar_ext
+                azkar_ext.seed_makkah_live_if_needed()
             except Exception:
                 pass
             try:

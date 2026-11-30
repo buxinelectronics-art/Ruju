@@ -564,7 +564,7 @@ def admin_login():
     # Songs uploads may be up to 10 MB; Excel previews up to 20 MB; else 8 MB.
     if request.path.startswith("/api/admin/songs"):
         app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024 + 256 * 1024
-    elif request.path.startswith("/api/admin/azkar/import"):
+    elif request.path.startswith("/api/admin/azkar/import") or request.path.startswith("/api/admin/azkar/bulk"):
         app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024 + 256 * 1024
     elif "/preview" in request.path and (
         request.path.startswith("/api/admin/qa") or request.path.startswith("/api/admin/hadith")

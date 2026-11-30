@@ -71,7 +71,9 @@
  #include <math.h>
  #include <time.h>
  #include <LittleFS.h>
- #include "huruf_bitmaps.h"
+#include <memory>
+#include <new>
+#include "huruf_bitmaps.h"
  #include "qrcode.h"                 // ricmoo QRCode (LOCK_VERSION 3 in qrcode.h)
 
 // Wi-Fi is NOT written in the code: the owner enters it from a phone.
@@ -82,7 +84,7 @@
  // Set from Admin for THIS board — never commit real values to GitHub.
  #define PRODUCT_ID   "QP-XXXXXXXX"
  #define DEVICE_TOKEN "PASTE_DEVICE_TOKEN_HERE"
- #define FW_VERSION   "8.4"
+ #define FW_VERSION   "8.5"
  #define SALAWAT_FS_PATH "/salawat.mp3"
  #define SALAWAT_MAX_BYTES (150U * 1024U)
  // Default content site (dashboard can override per device). No trailing slash.
@@ -116,7 +118,7 @@ enum { KEY1 = 0, KEY2 = 1, KEY3 = 2, KEY4 = 3, KEY5 = 4 };
 U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, 6, 5);
 
 // ---------------- tuning ----------------
- static const size_t   RING_SIZE      = 24576;  // compressed audio buffer (saves RAM for TLS)
+static const size_t   RING_SIZE      = 20480;  // audio / recording buffer (saves RAM for TLS)
 static const size_t   PREBUFFER      = 12288;  // fill this much before (re)starting sound
 static const size_t   LOW_WATER      = 1600;   // fade out before the buffer runs dry
 static const size_t   IN_SIZE        = 4096;   // decoder input window
@@ -409,6 +411,12 @@ static uint8_t ringBuf[RING_SIZE];
  static volatile int8_t claimHelloResult = 0; // 0 idle, 1 linked, -1 unlinked, -2 error
  static uint8_t claimFailReason = 0; // 0 connecting, 1 low mem, 2 no internet, 3 server wake, 4 bad auth
  static uint8_t netFailReason = 0;   // last TLS/connect fail (same codes 1–3)
+// last playback download problem, shown on screen
+static volatile uint8_t  lastNetFail = 0;      // PError
+static volatile int      lastNetCode = 0;      // HTTP status or TLS error
+static volatile uint32_t lastNetFree = 0;      // free heap before connecting
+static char     playErr[22], playErrInfo[26];
+static uint32_t playErrUntil = 0;
  static uint32_t claimLinkedAt = 0;
  static uint32_t claimLastPollMs = 0;
  static void openProGate(ProFeat f);
@@ -587,6 +595,7 @@ static uint32_t resetSessionLocked() {
 }
 
 static uint32_t playerStart(Clip c, bool continuous) {
+  playErrUntil = 0;
   lockSh();
   uint32_t g = resetSessionLocked();
   sh.first = c;
@@ -1247,17 +1256,23 @@ static FetchResult fetchOnce(uint32_t gen, const Clip& c, Download& dl) {
      if (absContent) needNew = true;
      if (needNew) {
        cl.stop();
-       if (!tlsHeapOk()) return FR_LOWMEM;
+       if (&cl == &client) aiClient.stop(); else client.stop();   // one secure link at a time
+       lastNetFree = ESP.getFreeHeap();
+       if (!tlsHeapOk()) { lastNetFail = PE_LOWMEM; return FR_RETRY; }
+       lastNetFree = ESP.getFreeHeap();
        if (voice || content || backendContent) cl.useBuiltinCACertBundle(); else cl.setInsecure();
        cl.setHandshakeTimeout(12);
        LOGF("TLS connect host=%s free=%u maxblk=%u\n", hostBuf,
             (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
        if (!cl.connect(hostBuf, 443, 8000)) {
          logTlsFail(hostBuf, cl);
-         if (WiFi.status() != WL_CONNECTED) return FR_RETRY;
-         if (netFailReason == 1) return FR_LOWMEM;
-         return FR_SERVER;
+         char e[8] = "";
+         lastNetCode = cl.lastError(e, sizeof(e));
+         lastNetFail = (lastNetFree < 45000) ? PE_LOWMEM : PE_SERVER;
+         cl.stop();
+         return FR_RETRY;                       // try again before giving up
        }
+       lastNetFail = PE_NONE;
      }
      if (stale(gen)) return FR_ABORT;
  
@@ -1297,7 +1312,7 @@ static FetchResult fetchOnce(uint32_t gen, const Clip& c, Download& dl) {
  
      if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
        cl.stop();
-       if (++redirects > 3) { LOGF("too many redirects\n"); return FR_RETRY; }
+       if (++redirects > 5) { LOGF("too many redirects\n"); return FR_RETRY; }
        if (!location[0]) return FR_RETRY;
        if (location[0] == '/') {
          // same host, new path
@@ -1316,7 +1331,13 @@ static FetchResult fetchOnce(uint32_t gen, const Clip& c, Download& dl) {
    }
  
   if (code == 404) { cl.stop(); return FR_NOTFOUND; }
-  if (code != 200 && code != 206) { LOGF("HTTP %d\n", code); cl.stop(); return FR_RETRY; }
+  if (code != 200 && code != 206) {
+    LOGF("HTTP %d\n", code);
+    lastNetCode = code;
+    lastNetFail = PE_SERVER;
+    cl.stop();
+    return FR_RETRY;
+  }
 
   uint32_t skipOld = 0;                       // server ignored Range: discard what we have
   if (code == 200) {
@@ -1393,6 +1414,9 @@ static FetchResult fetchOnce(uint32_t gen, const Clip& c, Download& dl) {
 static PError fetchClip(uint32_t gen, const Clip& c, bool& aborted) {
   Download dl;
   int fails = 0;
+  lastNetFail = PE_NONE;
+  lastNetCode = 0;
+  lastNetFree = ESP.getFreeHeap();
   aborted = false;
   for (;;) {
     uint32_t t0 = millis();
@@ -1425,7 +1449,10 @@ static PError fetchClip(uint32_t gen, const Clip& c, bool& aborted) {
     if (dl.received > before) fails = 0;            // progress: keep going
     else if (!(reused && fails == 0)) fails++;      // old keep-alive socket: free retry
     else { cl.stop(); fails = 1; continue; }
-    if (fails >= MAX_RETRIES) { closeClip(gen); return PE_NETWORK; }
+    if (fails >= MAX_RETRIES) {
+      closeClip(gen);
+      return lastNetFail ? (PError)lastNetFail : PE_NETWORK;
+    }
     for (int i = 0; i < fails * 3; i++) {           // back off, but stay cancellable
       if (stale(gen)) { aborted = true; return PE_NONE; }
       vTaskDelay(pdMS_TO_TICKS(100));
@@ -1743,7 +1770,12 @@ static void aiAnswerQuestion(uint32_t gen) {
   lockSh(); if (gen == sh.ai.gen) sh.ai.busy = false; unlockSh();
   if (code != 200) { aiHttpError(gen, code < 0 ? 0 : code); return; }
 
-  static char raw[1600], question[240], answer[1200];
+  struct AiTmp { char raw[1600], question[240], answer[1200]; };
+  std::unique_ptr<AiTmp> tmp(new (std::nothrow) AiTmp);
+  if (!tmp) { aiFail(gen, "Low memory"); return; }
+  char (&raw)[1600] = tmp->raw;
+  char (&question)[240] = tmp->question;
+  char (&answer)[1200] = tmp->answer;
    char voiceId[24] = "";
   if (!jsonFind(aiBody, "question", raw, sizeof(raw))) raw[0] = 0;
   asciiClean(raw, question, sizeof(question));
@@ -3191,6 +3223,8 @@ static bool aiNetStep() {
   return true;
 }
 
+static bool salawatCacheStep();
+
 static void netTask(void*) {
   uint32_t doneGen = 0;
   for (;;) {
@@ -3223,6 +3257,7 @@ static void netTask(void*) {
        continue;
      }
  
+    salawatCacheStep();
     helloStep();
  
      lockSh();
@@ -3466,19 +3501,25 @@ static void recFreeIfMine() {
   if (recActive) { recActive = false; recFree(); }
 }
 
+struct MicBufs {                     // allocated only while the mic is on
+  int32_t raw[256 * 2];
+  int16_t block[FLAC_BLOCK];
+  uint8_t frame[2200];
+};
+static MicBufs* micBufs = nullptr;
+
 static void micStop() {
   if (!micOn) return;
   recFreeIfMine();
   i2sClose(i2sRx);
+  free(micBufs);
+  micBufs = nullptr;
   micOn = false;
   lockSh(); sh.ai.micReady = false; unlockSh();
   while (!i2sInit()) { i2sClose(i2sTx); vTaskDelay(pdMS_TO_TICKS(200)); }
 }
 
 static void micStep() {
-  static int32_t  raw[256 * 2];
-  static int16_t  block[FLAC_BLOCK];
-  static uint8_t  frame[2200];
   static size_t   fill = 0;
   static uint32_t frameNo = 0, held = 0, tail = 0;
   static int32_t  dc = 0;
@@ -3491,7 +3532,8 @@ static void micStep() {
     pinMode(I2S_DOUT, OUTPUT);              // amplifier data line low = silent speaker
     digitalWrite(I2S_DOUT, LOW);
     if (mp3) { MP3FreeDecoder(mp3); mp3 = nullptr; }   // more room for the AI
-    if (!micInit()) {
+    if (!micBufs) micBufs = (MicBufs*)malloc(sizeof(MicBufs));
+    if (!micBufs || !micInit()) {
       i2sClose(i2sRx);
       lockSh(); uint32_t g = sh.ai.gen; unlockSh();
       aiFail(g, "Mic start failed");
@@ -3503,10 +3545,13 @@ static void micStep() {
     micWarm = 0;
     dc = 0;
   }
-  if (!i2sRx) { vTaskDelay(pdMS_TO_TICKS(20)); return; }
+  if (!i2sRx || !micBufs) { vTaskDelay(pdMS_TO_TICKS(20)); return; }
+  int32_t* const raw = micBufs->raw;
+  int16_t* const block = micBufs->block;
+  uint8_t* const frame = micBufs->frame;
 
   size_t bytes = 0;
-  i2s_channel_read(i2sRx, raw, sizeof(raw), &bytes, pdMS_TO_TICKS(100));
+  i2s_channel_read(i2sRx, raw, sizeof(micBufs->raw), &bytes, pdMS_TO_TICKS(100));
   int n = bytes / 8;
   if (n <= 0) { vTaskDelay(pdMS_TO_TICKS(5)); return; }
 
@@ -4446,7 +4491,17 @@ static int azkarCount = 0, azkarIdx = 0, azkarScroll = 0;
 static uint32_t azkarIds[32];
 static int azkarRepeat = 1, azkarLines = 0;
 static char azkarBody[1504];
+static char azkarReciter[40];
 static bool azkarTriedPublic = false;
+static bool azkarPicking = false;
+static int azkarPickSel = 0;
+static const char* const AZKAR_SESS_KEYS[] = {
+  "morning", "afternoon", "night", "waking", "general", "after_prayer"
+};
+static const char* const AZKAR_SESS_LABELS[] = {
+  "Morning", "Evening", "Before sleep", "Waking up", "General", "After prayer"
+};
+static const int AZKAR_SESS_COUNT = 6;
  static int qaLines = 0;
  static char (*const qaLine)[26] = textLines;
  
@@ -4515,19 +4570,30 @@ static bool azkarTriedPublic = false;
  }
  
  static void azkarOpen(const char* session) {
+   azkarPicking = false;
    if (session && session[0])
      snprintf(azkarActiveSession, sizeof(azkarActiveSession), "%s", session);
    azkarTriedPublic = false;
    azkarAutoPlay = false;
    azkarPhase = LP_LOAD;
    azkarCount = azkarIdx = azkarScroll = 0;
-   hadithTitle[0] = azkarBody[0] = hadithSource[0] = 0;
+   hadithTitle[0] = azkarBody[0] = hadithSource[0] = azkarReciter[0] = 0;
    azkarRepeat = 1;
    azkarLines = 0;
    itemAudioUrl[0] = 0;
    char path[48];
    snprintf(path, sizeof(path), "index?session=%s", azkarActiveSession);
    azkarDocRequest(path);
+ }
+
+ static void azkarOpenPicker() {
+   stopContentAudio();
+   azkarPicking = true;
+   azkarPhase = LP_READY;
+   azkarAutoPlay = false;
+   azkarCount = 0;
+   itemAudioUrl[0] = 0;
+   hadithTitle[0] = azkarBody[0] = hadithSource[0] = azkarReciter[0] = 0;
  }
 
  static void azkarLoadItem() {
@@ -4955,7 +5021,8 @@ static bool azkarTriedPublic = false;
      if (strstr(buf, "\"items\"") && strstr(buf, "\"count\"")) {
        azkarCount = 0;
        const char* p = buf;
-       while (azkarCount < (int)azkarItemLimit && (p = strstr(p, "\"id\"")) != nullptr) {
+       // Browse up to 32 items (all reciters). Reminder auto-play still uses enabled-first order from API.
+       while (azkarCount < 32 && (p = strstr(p, "\"id\"")) != nullptr) {
          p += 4;
          int id = atoi(p);
          if (id > 0) azkarIds[azkarCount++] = (uint32_t)id;
@@ -4974,19 +5041,28 @@ static bool azkarTriedPublic = false;
        azkarLoadItem();
        return;
      }
-     if (strstr(buf, "\"translit\"") || strstr(buf, "\"meaning\"")) {
+     if (strstr(buf, "\"title\"") || strstr(buf, "\"translit\"") || strstr(buf, "\"meaning\"") ||
+         strstr(buf, "\"url\"")) {
        jsonFind(buf, "title", hadithTitle, sizeof(hadithTitle));
+       jsonFind(buf, "reciter", azkarReciter, sizeof(azkarReciter));
        char tr[768], mn[768];
        jsonFind(buf, "translit", tr, sizeof(tr));
        jsonFind(buf, "meaning", mn, sizeof(mn));
        azkarRepeat = jsonInt(buf, "\"repeat\"", 1);
        jsonFind(buf, "source", hadithSource, sizeof(hadithSource));
        jsonFind(buf, "url", itemAudioUrl, sizeof(itemAudioUrl));
-       snprintf(azkarBody, sizeof(azkarBody), "%s\n%s", tr, mn);
+       if (tr[0] || mn[0]) snprintf(azkarBody, sizeof(azkarBody), "%s\n%s", tr, mn);
+       else if (azkarReciter[0]) snprintf(azkarBody, sizeof(azkarBody), "%s", azkarReciter);
+       else azkarBody[0] = 0;
        wrapLines(azkarBody, hadithLine, 24, &azkarLines);
        if (!hadithTitle[0] && tr[0]) snprintf(hadithTitle, sizeof(hadithTitle), "%.22s", tr);
-       char rep[32];
-       snprintf(rep, sizeof(rep), "x%d %s", azkarRepeat, hadithSource);
+       if (!hadithTitle[0] && azkarReciter[0])
+         snprintf(hadithTitle, sizeof(hadithTitle), "%.22s", azkarReciter);
+       char rep[40];
+       if (azkarReciter[0])
+         snprintf(rep, sizeof(rep), "%.22s", azkarReciter);
+       else
+         snprintf(rep, sizeof(rep), "%s", hadithSource);
        snprintf(hadithSource, sizeof(hadithSource), "%s", rep);
        azkarPhase = LP_READY;
        dirty = true;
@@ -5322,11 +5398,24 @@ static bool azkarTriedPublic = false;
  void drawAzkar() {
    drawStatusBar();
    u8g2.setFont(u8g2_font_6x10_tr);
+   if (azkarPicking) {
+     u8g2.drawStr(0, 12, "Azkar session");
+     u8g2.setFont(u8g2_font_5x7_tr);
+     int start = (azkarPickSel > 2) ? azkarPickSel - 2 : 0;
+     for (int i = 0; i < 4 && start + i < AZKAR_SESS_COUNT; i++) {
+       int idx = start + i;
+       char line[28];
+       snprintf(line, sizeof(line), "%c%s", (idx == azkarPickSel) ? '>' : ' ', AZKAR_SESS_LABELS[idx]);
+       u8g2.drawStr(0, 24 + i * 9, line);
+     }
+     drawFooter("<Back", "1/2", "3 Open");
+     return;
+   }
    if (azkarPhase == LP_LOAD) { txtC(28, "Loading..."); drawFooter("<Back", "1/2 Nav", "3 Audio"); return; }
-   if (azkarPhase == LP_EMPTY) { txtC(28, "Empty"); drawFooter("<Back", nullptr, "5 AI"); return; }
-   if (azkarPhase == LP_ERR) { txtC(28, status); drawFooter("<Back", nullptr, "5 AI"); return; }
+   if (azkarPhase == LP_EMPTY) { txtC(28, "Empty"); drawFooter("<Back", "1/2 Sess", "5 AI"); return; }
+   if (azkarPhase == LP_ERR) { txtC(28, status); drawFooter("<Back", "1/2 Sess", "5 AI"); return; }
    char head[28];
-   snprintf(head, sizeof(head), "%.8s #%d", azkarActiveSession, azkarIdx + 1);
+   snprintf(head, sizeof(head), "%.8s #%d/%d", azkarActiveSession, azkarIdx + 1, azkarCount);
    u8g2.setFont(u8g2_font_5x7_tr);
    u8g2.drawStr(0, 10, head);
    u8g2.setFont(u8g2_font_6x10_tr);
@@ -5772,6 +5861,16 @@ void drawUI() {
       case SCR_DEVQR:    drawDevQr();  break;
     }
   }
+  if (playErrUntil && bootPhase == BOOT_DONE) {      // why the sound stopped
+    u8g2.setDrawColor(0);
+    u8g2.drawBox(1, 16, 126, 32);
+    u8g2.setDrawColor(1);
+    u8g2.drawFrame(1, 16, 126, 32);
+    u8g2.setFont(u8g2_font_6x10_tr);
+    txtC(21, playErr);
+    u8g2.setFont(u8g2_font_5x7_tr);
+    txtC(35, playErrInfo);
+  }
   u8g2.sendBuffer();
 }
 
@@ -6007,9 +6106,10 @@ void closeAI() {
   prevScreen = aiReturnPrev;
 }
 
+void aiWrap(const char* t);
+
 void pollAI() {
   if (screen != SCR_AI) return;
-  static char text[1200];
   lockSh();
   const AiShared& a = sh.ai;
   AiPhase p = a.phase;
@@ -6018,13 +6118,13 @@ void pollAI() {
   uint32_t ms = a.recMs, id = a.answerId;
   bool newPhase = p != aiPhase;
   bool newAnswer = p == AI_ANSWER && id != aiShownId;
-  if (newAnswer) memcpy(text, a.answer, sizeof(text));
+  if (newAnswer) { aiLineCount = aiScroll = 0; aiWrap(a.answer); }
   if (p == AI_ERROR) memcpy(aiError, a.error, sizeof(aiError));
   unlockSh();
 
   if (newPhase || ready != aiReady || busy != aiBusy) dirty = true;
   if (newPhase && p == AI_THINKING) aiLineCount = 0;
-  if (newAnswer) { aiShownId = id; aiLineCount = aiScroll = 0; aiWrap(text); dirty = true; }
+  if (newAnswer) { aiShownId = id; dirty = true; }
   aiPhase = p;
   aiReady = ready;
   aiBusy = busy;
@@ -6110,7 +6210,7 @@ static void homeOpenMenuKey(uint8_t key) {
       goScreen(SCR_ADHAN);
       break;
     case MK_AZKAR:
-      azkarOpen("morning");
+      azkarOpenPicker();
       goScreen(SCR_AZKAR);
       break;
     case MK_HURUF:
@@ -6449,10 +6549,14 @@ void finishBoot() {
      salawatCacheWant = false;
      return false;
    }
+   static uint32_t lastTry = 0;
+   if (lastTry && millis() - lastTry < 60000UL) return false;   // do not hammer on failure
+   lastTry = millis();
    client.stop();
+   aiClient.stop();
    if (!tlsHeapOk()) return false;
    client.useBuiltinCACertBundle();
-   if (!client.connect(hostBuf, 443, 12000)) return false;
+   if (!client.connect(hostBuf, 443, 8000)) { client.stop(); return false; }
    char req[360];
    int n = snprintf(req, sizeof(req),
                     "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: QuranPlayer/" FW_VERSION "\r\n"
@@ -6480,9 +6584,14 @@ void finishBoot() {
    if (!out) { client.stop(); return false; }
    uint8_t buf[256];
    uint32_t total = 0;
+   uint32_t lastData = millis();
    while (client.connected() || client.available()) {
+     if (stale(cgen) || millis() - lastData > STALL_MS) {      // user pressed play, or stalled
+       out.close(); LittleFS.remove(SALAWAT_FS_PATH); client.stop(); return false;
+     }
      int avail = client.available();
      if (avail <= 0) { vTaskDelay(1); continue; }
+     lastData = millis();
      int got = client.read(buf, avail > (int)sizeof(buf) ? (int)sizeof(buf) : avail);
      if (got <= 0) break;
      if (total + (uint32_t)got > SALAWAT_MAX_BYTES) { out.close(); LittleFS.remove(SALAWAT_FS_PATH); client.stop(); salawatCacheWant = false; return false; }
@@ -6510,7 +6619,6 @@ void finishBoot() {
        stopContentAudio();
      }
    }
-   salawatCacheStep();
 
    if (salawatPlaying) return;
    if (!reminderMayStart()) return;
@@ -6641,6 +6749,11 @@ void pollPlayer() {
      else if (s.error == PE_LOWMEM) msg = "Low memory";
      else if (s.error == PE_SERVER) msg = "Server error";
      else msg = "Network error";
+     snprintf(playErr, sizeof(playErr), "%s", msg);
+     if (s.error == PE_NOTFOUND) playErrInfo[0] = 0;
+     else snprintf(playErrInfo, sizeof(playErrInfo), "code %d mem %uk",
+                   (int)lastNetCode, (unsigned)(lastNetFree / 1024));
+     playErrUntil = millis() + 8000;
     dirty = true;
   } else {
      if (s.clip.surah >= 1 && s.clip.surah <= 114 &&
@@ -6728,8 +6841,12 @@ void handleKey(const KeyEvent& ev) {
    }
    if (screen == SCR_LINKED) return;
 
-   if (salawatPlaying || (contentPlaying && (screen == SCR_AZKAR || screen == SCR_HADITH)))
+   if (salawatPlaying || (contentPlaying && (screen == SCR_AZKAR || screen == SCR_HADITH))) {
+     const bool azkarWasPlaying = contentPlaying && screen == SCR_AZKAR;
      stopReminderPlayback();
+     // KEY3 while Azkar audio plays = stop only (do not restart).
+     if (azkarWasPlaying && k == KEY3) { dirty = true; return; }
+   }
  
    if (screen == SCR_PRO) {
      if (k == KEY4) { goBack(); return; }
@@ -6923,6 +7040,18 @@ void handleKey(const KeyEvent& ev) {
        break;
 
      case SCR_AZKAR:
+       if (contentPlaying && k != KEY3) stopContentAudio();  // any other key stops long streams
+       if (azkarPicking) {
+         if (k == KEY1) azkarPickSel = (azkarPickSel + AZKAR_SESS_COUNT - 1) % AZKAR_SESS_COUNT;
+         else if (k == KEY2) azkarPickSel = (azkarPickSel + 1) % AZKAR_SESS_COUNT;
+         else if (k == KEY3) azkarOpen(AZKAR_SESS_KEYS[azkarPickSel]);
+         dirty = true;
+         break;
+       }
+       if (azkarPhase == LP_EMPTY || azkarPhase == LP_ERR) {
+         if (k == KEY1 || k == KEY2) { azkarOpenPicker(); dirty = true; }
+         break;
+       }
        if (azkarPhase != LP_READY) break;
        if (k == KEY3) {
          if (contentPlaying) stopContentAudio();
@@ -7367,6 +7496,11 @@ void loop() {
    }
 
   ledTick();
+
+  if (playErrUntil && (int32_t)(millis() - playErrUntil) >= 0) {
+    playErrUntil = 0;
+    dirty = true;
+  }
 
   // redraw on change; progress 2x per second; clock / WiFi bars every 5 s
   static uint32_t lastDraw = 0;
