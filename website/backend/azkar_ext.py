@@ -162,6 +162,12 @@ def _require_db():
         raise RuntimeError("DATABASE_URL required")
 
 
+def _db_or_err():
+    if not db.available():
+        return _err("Database not configured (DATABASE_URL)", 503)
+    return None
+
+
 def _validate_fields(d: dict, *, require_session: bool = True) -> dict:
     session = str(d.get("session") or "").strip().lower()
     if require_session and not _session_ok(session):
@@ -628,86 +634,106 @@ def admin_reorder():
 
 @bp.post("/api/admin/azkar/bulk-preview")
 def admin_bulk_preview():
-    _require_db()
-    ensure_columns()
-    d = request.get_json(silent=True) or {}
-    text = str(d.get("text") or "")
-    if request.files.get("file"):
-        raw = request.files["file"].read()
-        name = (request.files["file"].filename or "").lower()
-        try:
-            text = raw.decode("utf-8-sig")
-        except Exception:
-            text = raw.decode("latin-1", errors="replace")
-        if name.endswith(".xlsx") and gh:
-            # Prefer pipe/CSV text; if xlsx, map known columns when possible
+    try:
+        d = request.get_json(silent=True) or {}
+        text = str(d.get("text") or "")
+        if request.files.get("file"):
+            raw = request.files["file"].read()
+            name = (request.files["file"].filename or "").lower()
             try:
-                xrows, xerr = gh.parse_azkar_xlsx(raw)
-                if xerr:
-                    return jsonify(ok=False, errors=xerr, rows=[])
-                # Old excel format lacks audio URL — reject clearly
+                text = raw.decode("utf-8-sig")
+            except Exception:
+                text = raw.decode("latin-1", errors="replace")
+            if name.endswith(".xlsx") and gh:
                 return jsonify(
                     ok=False,
+                    error="Excel for bulk link import must be CSV/text: number|session|title|reciter|audio URL",
                     errors=["Excel for bulk link import must be CSV/text: number|session|title|reciter|audio URL"],
                     rows=[],
                 )
+        if not (text or "").strip():
+            return jsonify(
+                ok=False,
+                error="Paste at least one line: number | session | title | reciter | https://…mp3",
+                errors=["Paste at least one line: number | session | title | reciter | https://…mp3"],
+                rows=[],
+                count=0,
+            )
+        rows, errors = _parse_bulk_text(text)
+        preview = []
+        if not errors and db.available():
+            try:
+                ensure_columns()
+                preview = _preview_enrich(rows)
             except Exception:
-                pass
-    rows, errors = _parse_bulk_text(text)
-    preview = _preview_enrich(rows) if not errors else []
-    return jsonify(ok=not errors, errors=errors, count=len(rows), rows=preview)
+                preview = [{**r, "action": "create"} for r in rows]
+        elif not errors:
+            preview = [{**r, "action": "create"} for r in rows]
+        err0 = errors[0] if errors else None
+        return jsonify(
+            ok=not errors,
+            error=err0,
+            errors=errors,
+            count=len(rows),
+            rows=preview,
+        )
+    except Exception as ex:
+        return _err(f"Bulk preview failed: {ex}", 500)
 
 
 @bp.post("/api/admin/azkar/bulk-save")
 def admin_bulk_save():
-    _require_db()
-    ensure_columns()
-    d = request.get_json(silent=True) or {}
-    rows_in = d.get("rows")
-    text = str(d.get("text") or "")
-    if isinstance(rows_in, list) and rows_in:
-        rows, errors = [], []
-        for i, raw in enumerate(rows_in, 1):
-            if not isinstance(raw, dict):
-                errors.append(f"Row {i}: invalid")
-                continue
-            session = _map_session(str(raw.get("session") or "")) or str(raw.get("session") or "").strip().lower()
-            if not _session_ok(session):
-                errors.append(f"Row {i}: invalid session")
-                continue
-            url = str(raw.get("audio_url") or raw.get("url") or "").strip()
-            if not url.startswith("https://"):
-                errors.append(f"Row {i}: https audio URL required")
-                continue
-            try:
-                fields = _validate_fields({**raw, "session": session, "audio_url": url})
-            except ValueError as ex:
-                errors.append(f"Row {i}: {ex}")
-                continue
-            rows.append(fields)
-    else:
-        parsed, errors = _parse_bulk_text(text)
-        rows = []
-        for p in parsed:
-            try:
-                rows.append(_validate_fields(p))
-            except ValueError as ex:
-                errors.append(f"Line {p.get('line')}: {ex}")
-    if errors:
-        return jsonify(ok=False, errors=errors)
-    if not rows:
-        return _err("No rows to save")
-    created = updated = 0
-    for fields in rows:
-        # Preserve enabled from seed/preview when provided
-        action = _upsert_audio_row(fields)
-        if action == "created":
-            created += 1
+    if (e := _db_or_err()):
+        return e
+    try:
+        ensure_columns()
+        d = request.get_json(silent=True) or {}
+        rows_in = d.get("rows")
+        text = str(d.get("text") or "")
+        if isinstance(rows_in, list) and rows_in:
+            rows, errors = [], []
+            for i, raw in enumerate(rows_in, 1):
+                if not isinstance(raw, dict):
+                    errors.append(f"Row {i}: invalid")
+                    continue
+                session = _map_session(str(raw.get("session") or "")) or str(raw.get("session") or "").strip().lower()
+                if not _session_ok(session):
+                    errors.append(f"Row {i}: invalid session")
+                    continue
+                url = str(raw.get("audio_url") or raw.get("url") or "").strip()
+                if not url.startswith("https://"):
+                    errors.append(f"Row {i}: https audio URL required")
+                    continue
+                try:
+                    fields = _validate_fields({**raw, "session": session, "audio_url": url})
+                except ValueError as ex:
+                    errors.append(f"Row {i}: {ex}")
+                    continue
+                rows.append(fields)
         else:
-            updated += 1
-    ver = _bump_version()
-    db.audit("admin", "azkar_bulk_save", f"c={created},u={updated}")
-    return jsonify(ok=True, version=ver, created=created, updated=updated, saved=created + updated)
+            parsed, errors = _parse_bulk_text(text)
+            rows = []
+            for p in parsed:
+                try:
+                    rows.append(_validate_fields(p))
+                except ValueError as ex:
+                    errors.append(f"Line {p.get('line')}: {ex}")
+        if errors:
+            return jsonify(ok=False, error=errors[0], errors=errors), 400
+        if not rows:
+            return _err("No rows to save")
+        created = updated = 0
+        for fields in rows:
+            action = _upsert_audio_row(fields)
+            if action == "created":
+                created += 1
+            else:
+                updated += 1
+        ver = _bump_version()
+        db.audit("admin", "azkar_bulk_save", f"c={created},u={updated}")
+        return jsonify(ok=True, version=ver, created=created, updated=updated, saved=created + updated)
+    except Exception as ex:
+        return _err(f"Bulk save failed: {ex}", 500)
 
 
 @bp.post("/api/admin/azkar/bulk-action")

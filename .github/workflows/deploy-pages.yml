@@ -12,7 +12,8 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  # Do not cancel an in-flight Pages deploy — that often fails the next push.
+  cancel-in-progress: false
 
 jobs:
   deploy:

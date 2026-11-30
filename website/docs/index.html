@@ -591,7 +591,12 @@ async function call(path, method = "GET", body) {
     );
   }
   if (!r.ok) {
-    const err = (await r.json().catch(() => ({}))).error || "Request failed";
+    const data = await r.json().catch(async () => {
+      const t = await r.text().catch(() => "");
+      return { error: t ? t.slice(0, 160) : "" };
+    });
+    const err = (data && (data.error || (data.errors && data.errors[0])))
+      || ("Request failed (HTTP " + r.status + ")");
     if (r.status === 401) {
       sessionStorage.removeItem(PW_KEY);
       password = "";
