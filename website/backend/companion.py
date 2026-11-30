@@ -8,6 +8,13 @@ from typing import Any
 import db
 import prayer_times
 
+try:
+    import github_ops as gh
+    import storage
+except Exception:
+    gh = None  # type: ignore
+    storage = None  # type: ignore
+
 # Keep payload small for ESP32 (doc buffer ~4 KB; target ~2 KB).
 MAX_COMPANION_BYTES = 2000
 
@@ -42,6 +49,57 @@ def _merge(base: dict, over: dict) -> dict:
     return out
 
 
+def _normalize_admin_defaults(raw: dict) -> dict:
+    """Map companion_defaults flat keys into nested companion shape."""
+    if not raw:
+        return {}
+    out: dict = {}
+    base_keys = {k: v for k, v in raw.items()
+                 if k not in (
+                     "salawat_on", "salawat_every_min", "salawat_quiet_start",
+                     "salawat_quiet_end", "daily_hadith_count",
+                 )}
+    out = _merge(dict(DEFAULT_COMPANION), base_keys) if base_keys else {}
+    sal = dict(out.get("salawat") or DEFAULT_COMPANION["salawat"])
+    if "salawat_on" in raw:
+        sal["on"] = 1 if raw["salawat_on"] else 0
+    if "salawat_every_min" in raw:
+        sal["every"] = max(1, min(180, int(raw["salawat_every_min"] or 10)))
+    qs = sal.get("quiet") or [22, 6]
+    if "salawat_quiet_start" in raw:
+        qs = [int(raw["salawat_quiet_start"]), int(qs[1] if len(qs) > 1 else 6)]
+    if "salawat_quiet_end" in raw:
+        qs = [int(qs[0] if qs else 22), int(raw["salawat_quiet_end"])]
+    sal["quiet"] = qs
+    out["salawat"] = sal
+    if "daily_hadith_count" in raw:
+        out["hadith_daily"] = _merge(
+            dict(out.get("hadith_daily") or DEFAULT_COMPANION["hadith_daily"]),
+            {"count": int(raw["daily_hadith_count"] or 1)},
+        )
+    return out
+
+
+def _salawat_play_url(voice: str) -> str:
+    if not gh or not storage:
+        return ""
+    try:
+        if not gh.configured():
+            return ""
+        idx = gh.load_salawat_index()
+        vid = str(voice or "default").strip().lower()
+        if not vid or vid == "default":
+            vid = str(idx.get("default") or "")
+        if not vid or vid not in (idx.get("voices") or {}):
+            return ""
+        entry = idx["voices"][vid]
+        ver = int(idx.get("version") or 0)
+        url = storage.public_play_url(entry, f"salawat/{vid}.mp3", ver)
+        return str(url or "")[:248]
+    except Exception:
+        return ""
+
+
 def load_raw(pid: str) -> dict[str, Any]:
     if not db.available():
         return dict(DEFAULT_COMPANION)
@@ -59,7 +117,7 @@ def load_raw(pid: str) -> dict[str, Any]:
     try:
         drow = db.execute("SELECT defaults_json FROM companion_defaults WHERE id=1", fetch="one")
         if drow and drow[0]:
-            defaults = _merge(defaults, json.loads(drow[0] or "{}"))
+            defaults = _merge(defaults, _normalize_admin_defaults(json.loads(drow[0] or "{}")))
     except Exception:
         pass
     return _merge(defaults, raw)
@@ -85,12 +143,19 @@ def build_payload(pid: str, *, include_days: bool = True) -> dict[str, Any]:
         "updated": int(time.time()),
         "prayers": c.get("prayers") or DEFAULT_COMPANION["prayers"],
         "adhan_vol": int(c.get("adhan_vol") or 80),
-        "salawat": c.get("salawat") or DEFAULT_COMPANION["salawat"],
+        "salawat": dict(c.get("salawat") or DEFAULT_COMPANION["salawat"]),
         "azkar": c.get("azkar") or DEFAULT_COMPANION["azkar"],
         "hadith_daily": c.get("hadith_daily") or DEFAULT_COMPANION["hadith_daily"],
         "silent_until": int(c.get("silent_until") or 0),
         "start_screen": str(c.get("start_screen") or "home")[:16],
     }
+    sw = out.get("salawat")
+    if isinstance(sw, dict):
+        url = _salawat_play_url(str(sw.get("voice") or "default"))
+        if url:
+            sw = dict(sw)
+            sw["url"] = url
+            out["salawat"] = sw
     if include_days:
         # Location from device settings_json or owner profile.
         lat, lon, tz_name, method, asr = 13.45, -16.58, "Africa/Banjul", "MWL", "Shafi"

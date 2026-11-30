@@ -139,10 +139,12 @@ On first boot with `DATABASE_URL`, schema is created and existing devices from t
 |------|--------|
 | 0 Memory / compact settings | Done (heap watermark, companion API) |
 | 1 Adhan play + app settings | Done (press-to-play, Pages MP3, prayer toggles) |
-| 2 Salawat | Next |
+| 2 Salawat | Done (admin voices, app settings, FW 7.7 timer + LittleFS ≤150 KB) |
 | 3–9 Azkar, Hadith daily, personalisation, … | Pending |
 
-Upload in Admin → Adhan: `adhan.mp3` and `fajr.mp3` (Fajr currently copies Adhan until you upload a Fajr voice). No new Render secrets required for Parts 0–1.
+Upload in Admin → Adhan: `adhan.mp3` and `fajr.mp3` (Fajr currently copies Adhan until you upload a Fajr voice).  
+Upload in Admin → Salawat: short human MP3 ≤150 KB, set default. Empty until you upload.  
+No new Render secrets for Parts 0–2.
 
 ## Test checklist (keep `PAYMENT_MODE=test`)
 

@@ -70,6 +70,7 @@
 #include "libhelix-mp3/mp3dec.h"
  #include <math.h>
  #include <time.h>
+ #include <LittleFS.h>
  #include "huruf_bitmaps.h"
  #include "qrcode.h"                 // ricmoo QRCode (LOCK_VERSION 3 in qrcode.h)
 
@@ -80,7 +81,9 @@
  #define BACKEND_HOST "ruju-zxb0.onrender.com"   // no https://, no slash
  #define PRODUCT_ID   "QP-F25ABFFA"
  #define DEVICE_TOKEN "owDMt4bJ-o9EkX7l37tgMX8nd_7kMt_s8UCP8GDNm80"
- #define FW_VERSION   "7.6"
+ #define FW_VERSION   "7.7"
+ #define SALAWAT_FS_PATH "/salawat.mp3"
+ #define SALAWAT_MAX_BYTES (150U * 1024U)
  // Default content site (dashboard can override per device). No trailing slash.
  #define CONTENT_BASE_URL "https://buxinelectronics-art.github.io/Ruju"
  #define CONTENT_SURAH 255          // Clip.surah for GitHub Pages / content MP3s
@@ -333,6 +336,17 @@ static uint8_t ringBuf[RING_SIZE];
  static uint32_t companionVer = 0;   // Preferences "comp" / "ver" (applied file)
  static uint32_t companionWantVer = 0; // from hello; fetch when differs
  static volatile bool companionNeedFetch = false;
+ // Salawat reminder (companion Part 2)
+ static bool salawatOn = true;
+ static uint16_t salawatEveryMin = 10;
+ static uint8_t salawatQuietStart = 22, salawatQuietEnd = 6;
+ static uint8_t salawatVol = 70;
+ static char salawatUrl[128];
+ static uint32_t lastSalawatMs = 0;
+ static uint8_t salawatDays = 0x7F;
+ static bool salawatPlaying = false;
+ static bool salawatCacheWant = false;
+ static float salawatPrevVol = -1.0f;
  static char contentHost[64] = "buxinelectronics-art.github.io";
  static char contentBase[64] = "/Ruju";   // path prefix, no trailing slash
  static uint32_t contentVerHadith = 1;
@@ -962,6 +976,28 @@ static FetchResult fetchOnce(uint32_t gen, const Clip& c, Download& dl) {
      lockSh();
      snprintf(target, sizeof(target), "%s", sh.contentPath);
      unlockSh();
+     if (target[0] == '/' && strncmp(target, "//", 2) != 0 && LittleFS.exists(target)) {
+       File lf = LittleFS.open(target, "r");
+       if (!lf) return FR_NOTFOUND;
+       uint32_t fsz = (uint32_t)lf.size();
+       if (fsz == 0 || fsz > SALAWAT_MAX_BYTES) { lf.close(); return FR_NOTFOUND; }
+       if (!dl.opened) {
+         if (!openClip(gen, c, fsz)) { lf.close(); return FR_ABORT; }
+         dl.opened = true;
+         dl.fileSize = fsz;
+       }
+       static uint8_t lfbuf[512];
+       while (lf.available()) {
+         if (stale(gen)) { lf.close(); return FR_ABORT; }
+         size_t n = lf.read(lfbuf, sizeof(lfbuf));
+         if (n == 0) break;
+         dl.received += n;
+         if (!feedAudio(gen, dl, lfbuf, n)) { lf.close(); return FR_ABORT; }
+         vTaskDelay(1);
+       }
+       lf.close();
+       return FR_OK;
+     }
    }
    const bool backendContent = content && (strncmp(target, "/api/", 5) == 0);
    // One TLS session: backend traffic shares aiClient; Pages/Quran use client.
@@ -2107,6 +2143,57 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    if (vol >= 5 && vol <= 100) {
      // keep for later Adhan-specific volume; do not override Quran volume yet
    }
+   const char* sw = strstr(aiBody, "\"salawat\"");
+   if (sw) {
+     salawatOn = jsonInt(sw, "\"on\"", salawatOn ? 1 : 0) != 0;
+     int ev = jsonInt(sw, "\"every\"", (int)salawatEveryMin);
+     if (ev >= 1 && ev <= 180) salawatEveryMin = (uint16_t)ev;
+     int sv = jsonInt(sw, "\"vol\"", (int)salawatVol);
+     if (sv >= 5 && sv <= 100) salawatVol = (uint8_t)sv;
+     const char* qarr = strstr(sw, "\"quiet\"");
+     if (qarr && qarr - sw < 120) {
+       const char* lb = strchr(qarr, '[');
+       if (lb) {
+         int a = atoi(lb + 1);
+         const char* comma = strchr(lb, ',');
+         int b = comma ? atoi(comma + 1) : (int)salawatQuietEnd;
+         if (a >= 0 && a <= 23) salawatQuietStart = (uint8_t)a;
+         if (b >= 0 && b <= 23) salawatQuietEnd = (uint8_t)b;
+       }
+     }
+     const char* darr = strstr(sw, "\"days\"");
+     if (darr && darr - sw < 160) {
+       const char* lb = strchr(darr, '[');
+       uint8_t mask = 0;
+       if (lb) {
+         const char* p = lb + 1;
+         for (int i = 0; i < 7; i++) {
+           while (*p == ' ' || *p == ',') p++;
+           if (*p == '1') mask |= (uint8_t)(1u << i);
+           else if (*p == '0') {}
+           p = strchr(p, ',');
+           if (!p && i < 6) break;
+           if (p) p++;
+         }
+       }
+       if (mask) salawatDays = mask;
+     }
+     const char* ukey = strstr(sw, "\"url\"");
+     if (ukey && ukey - sw < 280) {
+       const char* colon = strchr(ukey, ':');
+       while (colon && *colon != '"') colon++;
+       if (colon && *colon == '"') {
+         char u[128];
+         jsonString(colon + 1, u, sizeof(u));
+         if (u[0] && strcmp(u, salawatUrl) != 0) {
+           snprintf(salawatUrl, sizeof(salawatUrl), "%s", u);
+           salawatCacheWant = true;
+         } else if (u[0]) {
+           snprintf(salawatUrl, sizeof(salawatUrl), "%s", u);
+         }
+       }
+     }
+   }
    companionVer = companionWantVer ? companionWantVer
                                   : (uint32_t)jsonInt(aiBody, "\"companion_version\"", (int)companionVer);
    Preferences cp;
@@ -3134,6 +3221,11 @@ static char (&qaAnswer)[1504] = hadithText;
  
  static void stopContentAudio() {
    contentPlaying = false;
+   salawatPlaying = false;
+   if (salawatPrevVol >= 0.0f) {
+     playerVolume(salawatPrevVol);
+     salawatPrevVol = -1.0f;
+   }
    if (session) {
      Status s = playerStatus();
      if (s.clip.surah == CONTENT_SURAH) stopPlayback("Ready");
@@ -4258,6 +4350,10 @@ void goBack() {
      dirty = true;
      return;
    }
+  if (salawatPlaying) {
+    stopContentAudio();
+    lastSalawatMs = millis();
+  }
   if (session) stopPlayback("Stopped");
    contentPlaying = false;
   switch (screen) {
@@ -4416,6 +4512,179 @@ void finishBoot() {
    dirty = true;
  }
  
+ static bool salawatInQuiet(int hour) {
+   if (salawatQuietStart == salawatQuietEnd) return false;
+   if (salawatQuietStart < salawatQuietEnd)
+     return hour >= salawatQuietStart && hour < salawatQuietEnd;
+   return hour >= salawatQuietStart || hour < salawatQuietEnd;
+ }
+
+ static bool salawatInAdhanWindow() {
+   if (!prayerEnsureToday()) return false;
+   time_t nowt = time(nullptr);
+   struct tm lt; localtime_r(&nowt, &lt);
+   int now = lt.tm_hour * 60 + lt.tm_min;
+   static const int order[5] = { PT_FAJR, PT_DHUHR, PT_ASR, PT_MAGHRIB, PT_ISHA };
+   for (int i = 0; i < 5; i++) {
+     int id = order[i];
+     if (!prayerEnabled(id)) continue;
+     int t = prayerMin[id];
+     if (now >= t && now < t + ADHAN_WINDOW_MIN) return true;
+   }
+   return false;
+ }
+
+ static bool salawatDayEnabled() {
+   time_t nowt = time(nullptr);
+   struct tm lt; localtime_r(&nowt, &lt);
+   return (salawatDays & (uint8_t)(1u << lt.tm_wday)) != 0;
+ }
+
+ static void salawatBeginPlay() {
+   if (session) stopPlayback("Stopped");
+   salawatPlaying = true;
+   salawatPrevVol = -1.0f;
+   lockSh();
+   salawatPrevVol = sh.volume;
+   unlockSh();
+   playerVolume((float)salawatVol / 100.0f);
+   const char* playPath = nullptr;
+   if (WiFi.status() == WL_CONNECTED && salawatUrl[0]) {
+     playPath = salawatUrl;
+   } else if (LittleFS.exists(SALAWAT_FS_PATH)) {
+     playPath = SALAWAT_FS_PATH;
+   } else {
+     salawatPlaying = false;
+     lastSalawatMs = millis();
+     return;
+   }
+   if (strncmp(playPath, "https://", 8) == 0) {
+     lockSh();
+     snprintf(sh.contentPath, sizeof(sh.contentPath), "%s", playPath);
+     unlockSh();
+   } else if (playPath[0] == '/') {
+     lockSh();
+     snprintf(sh.contentPath, sizeof(sh.contentPath), "%s", playPath);
+     unlockSh();
+   } else if (strncmp(playPath, "/api/", 5) == 0) {
+     lockSh();
+     snprintf(sh.contentPath, sizeof(sh.contentPath), "%s", playPath);
+     unlockSh();
+   } else {
+     lockSh();
+     snprintf(sh.contentPath, sizeof(sh.contentPath), "%s", playPath);
+     unlockSh();
+   }
+   Clip c = { CONTENT_SURAH, 3, 0 };
+   playGen = playerStart(c, false);
+   session = true;
+   paused = false;
+   stepPending = false;
+   contentPlaying = true;
+   status = "Salawat";
+   dirty = true;
+ }
+
+ static bool salawatCacheStep() {
+   if (!salawatCacheWant || salawatUrl[0] == 0) return false;
+   if (WiFi.status() != WL_CONNECTED || session || adhanRun != AR_IDLE || adhanAiBusy()) return false;
+   lockSh();
+   bool busy = sh.active || sh.docWant || sh.ai.open;
+   unlockSh();
+   if (busy) return false;
+   if (strncmp(salawatUrl, "https://", 8) != 0) {
+     salawatCacheWant = false;
+     return false;
+   }
+   char hostBuf[96], path[200];
+   if (!parseHttpsUrl(salawatUrl, hostBuf, sizeof(hostBuf), path, sizeof(path))) {
+     salawatCacheWant = false;
+     return false;
+   }
+   client.stop();
+   if (!tlsHeapOk()) return false;
+   client.useBuiltinCACertBundle();
+   if (!client.connect(hostBuf, 443, 12000)) return false;
+   char req[360];
+   int n = snprintf(req, sizeof(req),
+                    "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: QuranPlayer/" FW_VERSION "\r\n"
+                    "Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                    path, hostBuf);
+   if (client.write((const uint8_t*)req, n) != (size_t)n) { client.stop(); return false; }
+   char line[160];
+   lockSh();
+   uint32_t cgen = sh.gen;
+   unlockSh();
+   if (!readLine(client, stale, cgen, line, sizeof(line), STALL_MS)) {
+     client.stop(); return false;
+   }
+   int code = strchr(line, ' ') ? atoi(strchr(line, ' ') + 1) : 0;
+   if (code != 200) { client.stop(); salawatCacheWant = false; return false; }
+   long clen = -1;
+   for (;;) {
+     if (!readLine(client, stale, cgen, line, sizeof(line), STALL_MS)) break;
+     if (!line[0]) break;
+     const char* v;
+     if (headerIs(line, "Content-Length", &v)) clen = atol(v);
+   }
+   if (clen > (long)SALAWAT_MAX_BYTES || clen == 0) { client.stop(); salawatCacheWant = false; return false; }
+   File out = LittleFS.open(SALAWAT_FS_PATH, "w");
+   if (!out) { client.stop(); return false; }
+   uint8_t buf[256];
+   uint32_t total = 0;
+   while (client.connected() || client.available()) {
+     int avail = client.available();
+     if (avail <= 0) { vTaskDelay(1); continue; }
+     int got = client.read(buf, avail > (int)sizeof(buf) ? (int)sizeof(buf) : avail);
+     if (got <= 0) break;
+     if (total + (uint32_t)got > SALAWAT_MAX_BYTES) { out.close(); LittleFS.remove(SALAWAT_FS_PATH); client.stop(); salawatCacheWant = false; return false; }
+     out.write(buf, got);
+     total += (uint32_t)got;
+   }
+   out.close();
+   client.stop();
+   salawatCacheWant = false;
+   LOGF("salawat cached %u bytes\n", (unsigned)total);
+   return true;
+ }
+
+ static void salawatTick() {
+   if (bootPhase != BOOT_DONE) return;
+   if (!salawatOn || !timeSynced) return;
+   if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT || screen == SCR_LINKED) return;
+
+   if (salawatPlaying && session) {
+     Status s = playerStatus();
+     if (!session || (s.gen == playGen && s.state == PS_ERROR)) {
+       salawatPlaying = false;
+       lastSalawatMs = millis();
+       stopContentAudio();
+     }
+   }
+   salawatCacheStep();
+
+   if (salawatPlaying) return;
+   if (adhanRun != AR_IDLE) return;
+   if (adhanAiBusy()) return;
+   if (session && !contentPlaying) return;
+   if (contentPlaying) return;
+
+   time_t nowt = time(nullptr);
+   struct tm lt; localtime_r(&nowt, &lt);
+   if (!salawatDayEnabled()) return;
+   if (salawatInQuiet(lt.tm_hour)) return;
+   if (salawatInAdhanWindow()) return;
+   if (!salawatUrl[0] && !LittleFS.exists(SALAWAT_FS_PATH)) return;
+
+   uint32_t need = (uint32_t)salawatEveryMin * 60000UL;
+   if (lastSalawatMs == 0) lastSalawatMs = millis();
+   if (millis() - lastSalawatMs < need) return;
+
+   salawatBeginPlay();
+   lastSalawatMs = millis();
+   salawatCacheWant = true;
+ }
+
  static void adhanTick() {
    if (bootPhase != BOOT_DONE) return;
    if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT || screen == SCR_LINKED) return;
@@ -4902,6 +5171,7 @@ void setup() {
   // no saved Wi-Fi, or KEY4 held at power-on -> setup
   if (!ssid.length() || digitalRead(BTN[3]) == LOW) runWifiSetup(ssid.length() > 0);
  
+   if (!LittleFS.begin(true)) LOGF("LittleFS mount failed\n");
    dsLoadPrefs();
    proLoadPrefs();
    contentParseUrl(ds.contentUrl);
@@ -4995,6 +5265,7 @@ void loop() {
 
    applyCloudSettings();
    adhanTick();
+   salawatTick();
    contentPollDocs();
 
    static bool mediaBootRefreshDone = false;

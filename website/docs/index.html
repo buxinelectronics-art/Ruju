@@ -96,6 +96,7 @@
     <button type="button" data-tab="analysis">Analysis</button>
     <button type="button" data-tab="audit">Audit</button>
     <button type="button" data-tab="adhan">Adhan</button>
+    <button type="button" data-tab="salawat">Salawat</button>
     <button type="button" data-tab="huruf">Huruf</button>
     <button type="button" data-tab="hadith">Hadith</button>
     <button type="button" data-tab="qa">Q&amp;A</button>
@@ -191,6 +192,33 @@
   <section id="tab-adhan" hidden>
     <div class="box" id="cardAdhan"></div>
     <div class="box" id="cardFajr"></div>
+  </section>
+
+  <section id="tab-salawat" hidden>
+    <div class="box">
+      <b>Salawat voices</b>
+      <p class="hint">Short MP3 clips only (max 150 KB). Nothing is pre-loaded — upload voices here before devices can play Salawat.</p>
+      <div id="salawatList"></div>
+      <hr>
+      <b>Upload new voice</b>
+      <label class="row"><span>Voice ID</span>
+        <input id="salawatNewId" type="text" maxlength="32" pattern="[a-z][a-z0-9_-]*" placeholder="e.g. short1"></label>
+      <div id="salawatUploadBox"></div>
+    </div>
+    <div class="box">
+      <b>New-device defaults (companion)</b>
+      <form id="salawatDefaults">
+        <label class="row"><span>Salawat on</span>
+          <input type="checkbox" name="salawat_on" checked></label>
+        <label class="row"><span>Every (minutes)</span>
+          <input type="number" name="salawat_every_min" min="1" max="180" value="10"></label>
+        <label class="row"><span>Quiet start (hour)</span>
+          <input type="number" name="salawat_quiet_start" min="0" max="23" value="22"></label>
+        <label class="row"><span>Quiet end (hour)</span>
+          <input type="number" name="salawat_quiet_end" min="0" max="23" value="6"></label>
+        <button type="submit">Save defaults</button>
+      </form>
+    </div>
   </section>
 
   <section id="tab-huruf" hidden>
@@ -785,6 +813,87 @@ async function loadAdhan() {
   }));
 }
 
+async function loadSalawat() {
+  const d = await call("/content/salawat");
+  const root = $("salawatList");
+  root.replaceChildren();
+  if (!d.voices || !d.voices.length) {
+    root.appendChild(el("p", { class: "hint", text: "No voices yet. Upload a short MP3 below." }));
+  }
+  (d.voices || []).forEach(v => {
+    const box = el("div", { class: "box" });
+    box.appendChild(el("b", { text: v.id + (v.default ? " (default)" : "") }));
+    box.appendChild(el("p", { class: "hint", text: v.present
+      ? `${v.source || "?"} · ${fmtBytes(v.size)}`
+      : "Missing file" }));
+    if (v.url) {
+      const a = el("audio", { controls: "controls", preload: "none" });
+      a.src = v.url;
+      box.appendChild(a);
+    }
+    if (!v.default && v.present) {
+      const setDef = el("button", { type: "button", text: "Set default" });
+      setDef.onclick = () => run(async () => {
+        await call("/content/salawat/default", "POST", { id: v.id });
+        setMsg("Default salawat: " + v.id, true);
+        await loadSalawat();
+      });
+      box.appendChild(setDef);
+    }
+    const delBtn = el("button", { type: "button", text: "Delete" });
+    delBtn.onclick = () => confirm("Delete voice " + v.id + "?") && run(async () => {
+      await call("/content/salawat/" + encodeURIComponent(v.id), "DELETE");
+      setMsg("Deleted " + v.id, true);
+      await loadSalawat();
+    });
+    box.appendChild(delBtn);
+    root.appendChild(box);
+  });
+  const up = $("salawatUploadBox");
+  up.replaceChildren();
+  const prov = providerSelect();
+  const link = el("input", { type: "url", maxlength: "250", placeholder: "Or paste https://…mp3 link" });
+  const input = el("input", { type: "file", accept: "audio/mpeg,.mp3" });
+  const btn = el("button", { type: "button", text: "Upload voice" });
+  btn.onclick = () => run(async () => {
+    const id = ($("salawatNewId").value || "").trim().toLowerCase();
+    if (!/^[a-z][a-z0-9_-]{0,31}$/.test(id)) throw new Error("Voice ID: lowercase a-z, then a-z 0-9 _ -");
+    const fd = new FormData();
+    fd.append("id", id);
+    fd.append("provider", prov.value);
+    if (link.value.trim()) fd.append("link", link.value.trim());
+    else if (input.files[0]) fd.append("file", input.files[0], input.files[0].name);
+    else throw new Error("Choose an MP3 or paste a link");
+    await upload("/content/salawat", fd);
+    input.value = ""; link.value = ""; $("salawatNewId").value = "";
+    setMsg("Uploaded " + id, true);
+    await loadSalawat();
+  });
+  up.append(labeled("Storage", prov), labeled("Paste link", link), input, btn);
+  try {
+    const defs = await call("/companion-defaults");
+    const f = $("salawatDefaults");
+    const row = defs.defaults || {};
+    if (f.elements.salawat_on) f.elements.salawat_on.checked = !!row.salawat_on;
+    if (f.elements.salawat_every_min) f.elements.salawat_every_min.value = row.salawat_every_min ?? 10;
+    if (f.elements.salawat_quiet_start) f.elements.salawat_quiet_start.value = row.salawat_quiet_start ?? 22;
+    if (f.elements.salawat_quiet_end) f.elements.salawat_quiet_end.value = row.salawat_quiet_end ?? 6;
+  } catch (e) { /* ignore */ }
+}
+$("salawatDefaults").onsubmit = e => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  run(async () => {
+    await call("/companion-defaults", "PATCH", {
+      salawat_on: fd.get("salawat_on") === "on",
+      salawat_every_min: Number(fd.get("salawat_every_min")) || 10,
+      salawat_quiet_start: Number(fd.get("salawat_quiet_start")),
+      salawat_quiet_end: Number(fd.get("salawat_quiet_end")),
+    });
+    setMsg("Companion defaults saved.", true);
+  });
+};
+
 async function loadHuruf() {
   const d = await call("/content/huruf");
   const root = $("hurufSlots");
@@ -1258,7 +1367,7 @@ $("storageSave").onclick = () => run(async () => {
 });
 
 function showTab(name) {
-  ["devices","users","billing","subscriptions","payments","analysis","audit","adhan","huruf","hadith","qa","songs","storage","api"].forEach(t => {
+  ["devices","users","billing","subscriptions","payments","analysis","audit","adhan","salawat","huruf","hadith","qa","songs","storage","api"].forEach(t => {
     $("tab-" + t).hidden = t !== name;
   });
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
@@ -1269,6 +1378,7 @@ function showTab(name) {
   if (name === "analysis") loadAnalysisTab().catch(e => setMsg(e.message, false));
   if (name === "audit") loadAudit().catch(e => setMsg(e.message, false));
   if (name === "adhan") loadAdhan().catch(e => setMsg(e.message, false));
+  if (name === "salawat") loadSalawat().catch(e => setMsg(e.message, false));
   if (name === "huruf") loadHuruf().catch(e => setMsg(e.message, false));
   if (name === "hadith") loadHadithLive().catch(e => setMsg(e.message, false));
   if (name === "qa") loadQaLive().catch(e => setMsg(e.message, false));

@@ -16,6 +16,7 @@
     add: "Add Device",
     worship: "Worship",
     adhan: "Adhan",
+    salawat: "Salawat",
     subscribe: "Subscribe",
     payments: "Payments",
     profile: "Account",
@@ -1014,6 +1015,7 @@
       case "add": renderAdd(); break;
       case "worship": await renderWorship(); break;
       case "adhan": await renderAdhanSettings(params); break;
+      case "salawat": await renderSalawatSettings(params); break;
       case "subscribe": await renderSubscribe(params); break;
       case "payments": await renderPayments(); break;
       case "profile": renderProfile(); break;
@@ -1045,12 +1047,16 @@
             <h2>${esc(d.name || d.id)}</h2>
             <div class="btn-row">
               <button type="button" class="btn btn-primary" data-adhan="${esc(d.id)}">Adhan</button>
+              <button type="button" class="btn btn-secondary" data-salawat="${esc(d.id)}">Salawat</button>
             </div>
           </article>`).join("")}
-        <p class="lead" style="font-size:0.8rem;margin-top:16px">Salawat, Azkar and more come next. Adhan works on the device now — open Adhan and press OK to play.</p>
+        <p class="lead" style="font-size:0.8rem;margin-top:16px">Salawat reminders are free. The device plays automatically when a voice is uploaded in Admin.</p>
       </div>`;
     app.querySelectorAll("[data-adhan]").forEach((btn) => {
       btn.onclick = () => setRoute("adhan", new URLSearchParams({ pid: btn.dataset.adhan }));
+    });
+    app.querySelectorAll("[data-salawat]").forEach((btn) => {
+      btn.onclick = () => setRoute("salawat", new URLSearchParams({ pid: btn.dataset.salawat }));
     });
   }
 
@@ -1154,6 +1160,118 @@
     };
   }
 
+  const SALAWAT_EVERY = [1, 5, 10, 15, 30, 60];
+  const SALAWAT_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+  async function renderSalawatSettings(params) {
+    screenTitle.textContent = MAIN_TITLES.salawat;
+    const pid = (params && params.get("pid")) || (state.devices[0] && state.devices[0].id) || "";
+    if (!pid) {
+      app.innerHTML = `<div class="screen empty">Pick a device first.</div>`;
+      return;
+    }
+    app.innerHTML = `<div class="screen empty">Loading Salawat settings…</div>`;
+    let companion;
+    let voices = [];
+    let defaultVoice = "";
+    try {
+      const [cData, vData] = await Promise.all([
+        api("/api/user/devices/" + encodeURIComponent(pid) + "/companion"),
+        api("/api/user/salawat/voices"),
+      ]);
+      companion = cData.companion || {};
+      voices = vData.voices || [];
+      defaultVoice = vData.default || "";
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    const sw = companion.salawat || { on: 1, every: 10, voice: "default", vol: 70, quiet: [22, 6], days: [1, 1, 1, 1, 1, 1, 1] };
+    const every = Number(sw.every) || 10;
+    const preset = SALAWAT_EVERY.includes(every) ? String(every) : "custom";
+    const quiet = sw.quiet || [22, 6];
+    const days = Array.isArray(sw.days) && sw.days.length >= 7 ? sw.days : [1, 1, 1, 1, 1, 1, 1];
+    const voiceOpts = voices.length
+      ? voices.map((v) => `<option value="${esc(v.id)}" ${(sw.voice === v.id || (!sw.voice && v.default)) ? "selected" : ""}>${esc(v.id)}${v.default ? " (default)" : ""}</option>`).join("")
+      : `<option value="default">Default (upload in Admin)</option>`;
+    const dayBoxes = SALAWAT_DAYS.map((label, i) =>
+      `<label class="field row"><input type="checkbox" name="day" data-day="${i}" ${days[i] ? "checked" : ""}> ${label}</label>`).join("");
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Device ${esc(pid)}. Salawat is a free reminder — short clip on a schedule.</p>
+        <label class="field row"><input type="checkbox" id="sw-on" ${sw.on ? "checked" : ""}> Salawat on</label>
+        <div class="field"><label>Interval</label>
+          <select id="sw-every-preset">
+            ${SALAWAT_EVERY.map((n) => `<option value="${n}" ${preset === String(n) ? "selected" : ""}>Every ${n} min</option>`).join("")}
+            <option value="custom" ${preset === "custom" ? "selected" : ""}>Custom</option>
+          </select>
+        </div>
+        <div class="field" id="sw-custom-wrap" style="${preset === "custom" ? "" : "display:none"}">
+          <label>Custom minutes (1–180)</label>
+          <input type="number" id="sw-every-custom" min="1" max="180" value="${esc(String(every))}">
+        </div>
+        <div class="field"><label>Voice</label>
+          <select id="sw-voice">${voiceOpts}</select>
+        </div>
+        <div class="field"><label>Volume</label>
+          <input type="range" id="sw-vol" min="5" max="100" value="${esc(String(sw.vol || 70))}">
+          <span id="sw-vol-lbl">${esc(String(sw.vol || 70))}%</span>
+        </div>
+        <div class="field"><label>Quiet hours start</label>
+          <input type="number" id="sw-qstart" min="0" max="23" value="${esc(String(quiet[0] ?? 22))}"></div>
+        <div class="field"><label>Quiet hours end</label>
+          <input type="number" id="sw-qend" min="0" max="23" value="${esc(String(quiet[1] ?? 6))}"></div>
+        <div class="field"><label>Days</label>${dayBoxes}</div>
+        <button type="button" class="btn btn-primary" id="sw-save">Save</button>
+        <p class="lead" id="sw-status" style="font-size:0.85rem;margin-top:8px"></p>
+        <a class="link link-block" href="#/worship">Back to Worship</a>
+      </div>`;
+    const presetEl = $("#sw-every-preset");
+    const customWrap = $("#sw-custom-wrap");
+    presetEl.onchange = () => { customWrap.style.display = presetEl.value === "custom" ? "" : "none"; };
+    const vol = $("#sw-vol");
+    const volLbl = $("#sw-vol-lbl");
+    vol.oninput = () => { volLbl.textContent = vol.value + "%"; };
+    $("#sw-save").onclick = async () => {
+      const btn = $("#sw-save");
+      setBusy(btn, true, "Saving…");
+      let everyMin = Number(presetEl.value);
+      if (presetEl.value === "custom") {
+        everyMin = Number($("#sw-every-custom").value) || 10;
+      }
+      everyMin = Math.max(1, Math.min(180, everyMin));
+      const dayArr = [];
+      app.querySelectorAll("[data-day]").forEach((cb) => {
+        dayArr.push(cb.checked ? 1 : 0);
+      });
+      const voiceVal = $("#sw-voice").value || "default";
+      const patch = {
+        salawat: {
+          on: $("#sw-on").checked ? 1 : 0,
+          every: everyMin,
+          voice: voiceVal,
+          vol: Number(vol.value) || 70,
+          quiet: [Number($("#sw-qstart").value), Number($("#sw-qend").value)],
+          days: dayArr,
+        },
+      };
+      try {
+        const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion", {
+          method: "PATCH",
+          body: { companion: patch },
+        });
+        setBusy(btn, false);
+        $("#sw-status").textContent = data.sent_to_device
+          ? "Saved. Device updates on next check-in."
+          : "Saved.";
+        toast("Salawat settings saved.", "ok");
+      } catch (err) {
+        setBusy(btn, false);
+        toast(err.message, "error");
+      }
+    };
+  }
+
   function renderHelp() {
     screenTitle.textContent = MAIN_TITLES.help;
     app.innerHTML = `
@@ -1166,7 +1284,7 @@
           <a href="./legal/terms.html" target="_blank" rel="noopener">Terms (draft)</a>
           <a href="./legal/refund.html" target="_blank" rel="noopener">Refunds (draft)</a>
         </div>
-        <p class="lead" style="margin-top:16px">Pro: AI, Hadith and Q&amp;A. Free: Quran, Ustaz, Adhan, Huruf, Songs.</p>
+        <p class="lead" style="margin-top:16px">Pro: AI, Hadith and Q&amp;A. Free: Quran, Ustaz, Adhan, Salawat, Huruf, Songs.</p>
         <p class="lead" style="font-size:0.75rem;margin-top:12px">City coordinates: GeoNames (CC BY 4.0).</p>
       </div>`;
   }

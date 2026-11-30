@@ -281,6 +281,58 @@ def revoke_pro(pid):
     return jsonify(ok=True)
 
 
+def _companion_defaults_row() -> dict:
+    row = db.execute("SELECT defaults_json FROM companion_defaults WHERE id=1", fetch="one")
+    if not row or not row[0]:
+        return {
+            "salawat_on": True,
+            "salawat_every_min": 10,
+            "salawat_quiet_start": 22,
+            "salawat_quiet_end": 6,
+            "daily_hadith_count": 1,
+        }
+    try:
+        obj = json.loads(row[0] or "{}")
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+@bp.get("/api/admin/companion-defaults")
+def companion_defaults_get():
+    return jsonify(defaults=_companion_defaults_row())
+
+
+@bp.patch("/api/admin/companion-defaults")
+def companion_defaults_patch():
+    if not db.available():
+        return jsonify(error="Database not configured"), 503
+    d = request.get_json(silent=True) or {}
+    cur = _companion_defaults_row()
+    allowed = (
+        "salawat_on", "salawat_every_min", "salawat_quiet_start",
+        "salawat_quiet_end", "daily_hadith_count",
+    )
+    for k in allowed:
+        if k in d:
+            cur[k] = d[k]
+    if "salawat_every_min" in cur:
+        cur["salawat_every_min"] = max(1, min(180, int(cur["salawat_every_min"] or 10)))
+    for hk in ("salawat_quiet_start", "salawat_quiet_end", "daily_hadith_count"):
+        if hk in cur:
+            cur[hk] = int(cur[hk])
+    if "salawat_on" in cur:
+        cur["salawat_on"] = bool(cur["salawat_on"])
+    raw = json.dumps(cur, separators=(",", ":"), ensure_ascii=True)
+    db.execute(
+        """INSERT INTO companion_defaults (id, defaults_json) VALUES (1, %s)
+           ON CONFLICT (id) DO UPDATE SET defaults_json=EXCLUDED.defaults_json""",
+        (raw,),
+    )
+    db.audit("admin", "companion_defaults", raw[:400])
+    return jsonify(ok=True, defaults=cur)
+
+
 @bp.get("/api/admin/audit")
 def audit_list():
     rows = db.execute(

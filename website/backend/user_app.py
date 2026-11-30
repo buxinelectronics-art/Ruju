@@ -745,6 +745,30 @@ def get_companion(pid):
     return jsonify(companion=companion_mod.build_payload(pid, include_days=True))
 
 
+@bp.get("/api/user/salawat/voices")
+@require_user
+def user_salawat_voices():
+    try:
+        import github_ops as gh_mod
+        if not gh_mod.configured():
+            return jsonify(voices=[], default="", version=1)
+        idx = gh_mod.load_salawat_index()
+        default_id = str(idx.get("default") or "")
+        voices = []
+        for vid, entry in sorted((idx.get("voices") or {}).items()):
+            if not isinstance(entry, dict):
+                continue
+            voices.append({
+                "id": vid,
+                "size": int(entry.get("size") or 0),
+                "default": vid == default_id,
+            })
+        return jsonify(voices=voices, default=default_id, version=int(idx.get("version") or 1))
+    except Exception as ex:
+        current_app.logger.exception("salawat voices")
+        return _json_error(str(ex), 502)
+
+
 @bp.patch("/api/user/devices/<pid>/companion")
 @require_user
 @require_csrf

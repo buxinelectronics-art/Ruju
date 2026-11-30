@@ -17,9 +17,12 @@ GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
 # Repo paths (GitHub Pages publishes website/docs/ as the site root).
 ALLOWED = (
     "website/docs/adhan/", "website/docs/huruf/", "website/docs/hadith/",
-    "website/docs/qa/", "website/docs/songs/",
+    "website/docs/qa/", "website/docs/songs/", "website/docs/salawat/",
 )
-ALLOWED_FILES = ("website/docs/media.json",)
+ALLOWED_FILES = ("website/docs/media.json", "website/docs/salawat.json")
+SALAWAT_JSON = "website/docs/salawat.json"
+SALAWAT_PREFIX = "website/docs/salawat/"
+SALAWAT_MP3_MAX = 150 * 1024
 SONGS_PREFIX = "website/docs/songs/"
 SONGS_PAGE_SIZE = 10
 SONGS_PAGE_MAX_BYTES = 3000
@@ -630,3 +633,34 @@ def songs_page_deletes(old_count: int, new_count: int) -> dict[str, None]:
     for p in range(new_pages + 1, old_pages + 1):
         out[f"{SONGS_PREFIX}page{p:03d}.json"] = None
     return out
+
+
+_SALAWAT_ID = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+def salawat_id_ok(vid: str) -> bool:
+    return bool(_SALAWAT_ID.match(str(vid or "").strip().lower()))
+
+
+def load_salawat_index() -> dict[str, Any]:
+    raw = get_file_bytes(SALAWAT_JSON)
+    if not raw:
+        return {"version": 1, "default": "", "voices": {}}
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {"version": 1, "default": "", "voices": {}}
+    if not isinstance(obj, dict):
+        return {"version": 1, "default": "", "voices": {}}
+    obj.setdefault("version", 1)
+    obj.setdefault("default", "")
+    voices = obj.get("voices")
+    obj["voices"] = voices if isinstance(voices, dict) else {}
+    return obj
+
+
+def save_salawat_index(obj: dict[str, Any], message: str) -> str:
+    obj = dict(obj)
+    obj["version"] = int(obj.get("version") or 0) + 1
+    raw = json.dumps(obj, ensure_ascii=True, separators=(",", ":")).encode()
+    return atomic_update({SALAWAT_JSON: raw}, message)

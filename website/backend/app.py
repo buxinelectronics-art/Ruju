@@ -16,7 +16,7 @@ GITHUB_REPO = os.getenv("GITHUB_REPO", "buxinelectronics-art/Ruju")
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
 GITHUB_ALLOWED = (
     "website/docs/adhan/", "website/docs/huruf/", "website/docs/hadith/",
-    "website/docs/qa/", "website/docs/songs/",
+    "website/docs/qa/", "website/docs/songs/", "website/docs/salawat/",
 )
 fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(SECRET_KEY.encode()).digest()))
 
@@ -820,6 +820,178 @@ def adhan_upload():
         except Exception:
             app.logger.exception("adhan old delete failed")
     return jsonify(ok=True, kind=kind, source=stored.meta(), media_version=media.get("version"))
+
+SALAWAT_MP3_MAX = 150 * 1024
+
+
+def _salawat_voice_url(idx: dict, vid: str) -> str | None:
+    if not vid:
+        return None
+    entry = (idx.get("voices") or {}).get(vid) or {}
+    ver = int(idx.get("version") or 0)
+    return storage.public_play_url(entry, f"salawat/{vid}.mp3", ver)
+
+
+@app.get("/api/admin/content/salawat")
+def salawat_status():
+    if (e := need_github()):
+        return e
+    try:
+        idx = gh.load_salawat_index()
+    except Exception as ex:
+        return error(str(ex), 502)
+    voices = []
+    default_id = str(idx.get("default") or "")
+    for vid, entry in sorted((idx.get("voices") or {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        path = f"website/docs/salawat/{vid}.mp3"
+        try:
+            info = gh.get_file(path)
+        except Exception:
+            info = None
+        play = _salawat_voice_url(idx, vid)
+        voices.append({
+            "id": vid,
+            "default": vid == default_id,
+            "path": path,
+            "present": bool(info) or bool(entry.get("url")),
+            "size": entry.get("size") or (info or {}).get("size", 0),
+            "sha": ((info or {}).get("sha") or "")[:12],
+            "url": play,
+            "source": entry.get("provider") or ("github" if info else ""),
+            "key": entry.get("key") or "",
+        })
+    return jsonify(
+        index=idx,
+        voices=voices,
+        default=default_id,
+        media_version=idx.get("version", 1),
+        default_provider=storage.default_provider(data.get("settings")),
+    )
+
+
+@app.post("/api/admin/content/salawat")
+def salawat_upload():
+    if (e := need_github()):
+        return e
+    vid = str(request.form.get("id") or request.form.get("kind") or "").strip().lower()
+    if not gh.salawat_id_ok(vid):
+        return error("id must be 1-32 chars: a-z, 0-9, _ or -", 400)
+    try:
+        provider = _audio_provider(request.form)
+        idx = gh.load_salawat_index()
+        old_entry = (idx.get("voices") or {}).get(vid)
+        stored = _ingest_audio(
+            file_storage=request.files.get("file"),
+            link=str(request.form.get("link", "")),
+            provider=provider,
+            docs_rel=f"salawat/{vid}.mp3",
+            object_key=storage.object_key_for("salawat", f"{vid}.mp3"),
+            max_bytes=SALAWAT_MP3_MAX,
+            max_kbps=None,
+        )
+        voices = dict(idx.get("voices") or {})
+        voices[vid] = storage.entry_from_stored(stored)
+        idx["voices"] = voices
+        gh.save_salawat_index(idx, f"Add salawat voice {vid}")
+    except (StorageError, ValueError) as ex:
+        return error(str(ex), 400)
+    except Exception as ex:
+        return error(str(ex), 502)
+    if old_entry and (
+        old_entry.get("key") != stored.key or old_entry.get("provider") != stored.provider
+    ):
+        try:
+            storage.delete_stored(old_entry)
+        except Exception:
+            app.logger.exception("salawat old delete failed")
+    return jsonify(ok=True, id=vid, source=stored.meta(), version=idx.get("version"))
+
+
+@app.delete("/api/admin/content/salawat/<vid>")
+def salawat_delete(vid):
+    if (e := need_github()):
+        return e
+    vid = str(vid or "").strip().lower()
+    if not gh.salawat_id_ok(vid):
+        return error("Not found", 404)
+    try:
+        idx = gh.load_salawat_index()
+        voices = dict(idx.get("voices") or {})
+        removed = voices.pop(vid, None)
+        if not removed:
+            return error("Not found", 404)
+        if str(idx.get("default") or "") == vid:
+            idx["default"] = ""
+        idx["voices"] = voices
+        idx["version"] = int(idx.get("version") or 0) + 1
+        raw = json.dumps(idx, ensure_ascii=True, separators=(",", ":")).encode()
+        changes: dict[str, bytes | None] = {
+            gh.SALAWAT_JSON: raw,
+            f"website/docs/salawat/{vid}.mp3": None,
+        }
+        sha = gh.atomic_update(changes, f"Remove salawat {vid}")
+        storage.delete_stored(removed)
+    except Exception as ex:
+        return error(str(ex), 502)
+    return jsonify(ok=True, commit=sha, version=idx.get("version"))
+
+
+@app.post("/api/admin/content/salawat/default")
+def salawat_set_default():
+    if (e := need_github()):
+        return e
+    vid = str((body() or {}).get("id") or "").strip().lower()
+    if not vid:
+        return error("id required", 400)
+    if not gh.salawat_id_ok(vid):
+        return error("invalid id", 400)
+    try:
+        idx = gh.load_salawat_index()
+        if vid not in (idx.get("voices") or {}):
+            return error("Voice not uploaded", 404)
+        idx["default"] = vid
+        gh.save_salawat_index(idx, f"Set default salawat {vid}")
+    except Exception as ex:
+        return error(str(ex), 502)
+    return jsonify(ok=True, default=vid, version=idx.get("version"))
+
+
+@app.get("/api/device/salawat/audio")
+def device_salawat_audio():
+    pid = device_id(persist_seen=False)
+    if not pid:
+        return error("Bad device login", 401)
+    try:
+        idx = gh.load_salawat_index()
+    except Exception:
+        return error("Salawat unavailable", 503)
+    req_id = str(request.args.get("id") or "").strip().lower()
+    default_id = str(idx.get("default") or "")
+    vid = req_id if req_id and req_id != "default" else default_id
+    if not vid or vid not in (idx.get("voices") or {}):
+        return error("Not found", 404)
+    entry = idx["voices"][vid]
+    url = _salawat_voice_url(idx, vid)
+    if not url:
+        return error("Not found", 404)
+    if request.args.get("bin") == "1":
+        path = f"website/docs/salawat/{vid}.mp3"
+        raw = gh.get_file_bytes(path)
+        if not raw and entry.get("url"):
+            try:
+                from storage.link_fetch import fetch_direct_mp3, assert_safe_url
+                assert_safe_url(str(entry["url"]))
+                raw = fetch_direct_mp3(str(entry["url"]))
+            except Exception:
+                raw = None
+        if not raw:
+            return redirect(url, code=302)
+        if len(raw) > SALAWAT_MP3_MAX:
+            return error("File too large", 413)
+        return Response(raw, mimetype="audio/mpeg")
+    return jsonify(url=url, id=vid, size=int(entry.get("size") or 0), version=int(idx.get("version") or 0))
 
 @app.get("/api/admin/content/huruf")
 def huruf_status():
