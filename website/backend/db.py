@@ -231,6 +231,62 @@ CREATE TABLE IF NOT EXISTS device_hadith_state (
 
 CREATE INDEX IF NOT EXISTS idx_hadith_history_user ON hadith_history(user_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS dua_items (
+  id BIGSERIAL PRIMARY KEY,
+  sort_order INT NOT NULL DEFAULT 0,
+  title TEXT NOT NULL DEFAULT '',
+  arabic TEXT NOT NULL DEFAULT '',
+  translit TEXT NOT NULL DEFAULT '',
+  meaning TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS names99_items (
+  id BIGSERIAL PRIMARY KEY,
+  sort_order INT NOT NULL DEFAULT 0,
+  number INT NOT NULL DEFAULT 0,
+  arabic TEXT NOT NULL DEFAULT '',
+  translit TEXT NOT NULL DEFAULT '',
+  meaning TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ayah_daily_meta (
+  id INT PRIMARY KEY DEFAULT 1,
+  surah INT NOT NULL DEFAULT 0,
+  ayah INT NOT NULL DEFAULT 0,
+  arabic TEXT NOT NULL DEFAULT '',
+  translit TEXT NOT NULL DEFAULT '',
+  meaning TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS prayer_logs (
+  user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+  log_date DATE NOT NULL,
+  fajr BOOLEAN NOT NULL DEFAULT FALSE,
+  dhuhr BOOLEAN NOT NULL DEFAULT FALSE,
+  asr BOOLEAN NOT NULL DEFAULT FALSE,
+  maghrib BOOLEAN NOT NULL DEFAULT FALSE,
+  isha BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, log_date)
+);
+
+CREATE TABLE IF NOT EXISTS tasbih_history (
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+  count INT NOT NULL DEFAULT 0,
+  target INT NOT NULL DEFAULT 33,
+  label TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasbih_history_user ON tasbih_history(user_id, created_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_devices_owner ON devices_meta(owner_user_id);
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
@@ -300,6 +356,12 @@ def migrate(existing_store: dict | None = None) -> None:
                 row = conn.execute("SELECT 1 FROM azkar_meta WHERE id=1").fetchone()
                 if not row:
                     conn.execute("INSERT INTO azkar_meta (id) VALUES (1)")
+            except Exception:
+                pass
+            try:
+                row = conn.execute("SELECT 1 FROM ayah_daily_meta WHERE id=1").fetchone()
+                if not row:
+                    conn.execute("INSERT INTO ayah_daily_meta (id) VALUES (1)")
             except Exception:
                 pass
             try:

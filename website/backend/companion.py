@@ -39,6 +39,23 @@ DEFAULT_COMPANION: dict[str, Any] = {
     },
     "hadith_daily": {"count": 1, "times": []},
     "silent_until": 0,
+    "features": {
+        "tasbih": 1,
+        "hijri": 1,
+        "tasbih_target": 33,
+        "friday_kahf": 1,
+        "friday_salawat": 1,
+        "ramadan": 0,
+        "suhoor_offset": -30,
+        "fast_mon": 0,
+        "fast_thu": 0,
+        "fast_white": 0,
+        "daily_ayah": 0,
+        "daily_dua": 0,
+        "names99": 0,
+        "silent_until": 0,
+    },
+    "quran": {"sleep_min": 0, "goal_ayahs": 0, "memo_repeat": 1},
     "ui": {
         "start": "home",
         "menu": ["quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar", "settings"],
@@ -47,14 +64,17 @@ DEFAULT_COMPANION: dict[str, Any] = {
         "volume": -1,
         "time24": 1,
         "lang": "en",
+        "hijri_adj": 0,
     },
 }
 
 UI_START_KEYS = frozenset({
     "home", "quran", "ustaz", "adhan", "huruf", "songs", "azkar", "hadith", "tasbih", "qa",
+    "ayah", "dua", "names",
 })
 UI_MENU_KEYS = frozenset({
     "quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar", "settings", "tasbih",
+    "ayah", "dua", "names",
 })
 UI_MENU_DEFAULT = list(DEFAULT_COMPANION["ui"]["menu"])
 
@@ -137,6 +157,8 @@ def _normalize_ui_block(raw: dict | None, *, legacy_start: str | None = None) ->
     lang = str(base.get("lang") or "en").strip().lower()[:8]
     if not lang:
         lang = "en"
+    hijri_adj = int(base.get("hijri_adj") if base.get("hijri_adj") is not None else 0)
+    hijri_adj = max(-2, min(2, hijri_adj))
     return {
         "start": start,
         "menu": menu,
@@ -145,7 +167,65 @@ def _normalize_ui_block(raw: dict | None, *, legacy_start: str | None = None) ->
         "volume": vol,
         "time24": time24,
         "lang": lang,
+        "hijri_adj": hijri_adj,
     }
+
+
+def _normalize_features(raw: dict | None) -> dict:
+    base = dict(DEFAULT_COMPANION["features"])
+    if isinstance(raw, dict):
+        for k in base:
+            if k in raw:
+                if k == "suhoor_offset":
+                    base[k] = max(-120, min(120, int(raw[k] or 0)))
+                elif k == "tasbih_target":
+                    tt = int(raw[k] or 33)
+                    base[k] = tt if tt in (33, 99, 100) else 33
+                elif k in ("ramadan", "fast_mon", "fast_thu", "fast_white",
+                           "daily_ayah", "daily_dua", "names99",
+                           "friday_kahf", "friday_salawat", "tasbih", "hijri"):
+                    base[k] = 1 if raw[k] else 0
+                elif k == "silent_until":
+                    base[k] = max(0, int(raw[k] or 0))
+        # Legacy / firmware alias: fast_mon_thu
+        if "fast_mon_thu" in raw and "fast_mon" not in raw and "fast_thu" not in raw:
+            on = 1 if raw["fast_mon_thu"] else 0
+            base["fast_mon"] = on
+            base["fast_thu"] = on
+    return base
+
+
+def _device_features(feats: dict) -> dict:
+    """Compact feature block for ESP companion file (~2 KB budget)."""
+    so = int(feats.get("suhoor_offset") or 0)
+    # Device beep uses minutes-before-Fajr as a positive offset.
+    so_dev = abs(so) if so != 0 else 0
+    so_dev = max(0, min(120, so_dev))
+    return {
+        "tasbih": 1 if feats.get("tasbih") else 0,
+        "hijri": 1 if feats.get("hijri") else 0,
+        "tasbih_target": int(feats.get("tasbih_target") or 33),
+        "friday_kahf": 1 if feats.get("friday_kahf") else 0,
+        "friday_salawat": 1 if feats.get("friday_salawat") else 0,
+        "ramadan": 1 if feats.get("ramadan") else 0,
+        "suhoor_offset": so_dev,
+        "fast_mon_thu": 1 if (feats.get("fast_mon") or feats.get("fast_thu")) else 0,
+        "fast_mon": 1 if feats.get("fast_mon") else 0,
+        "fast_thu": 1 if feats.get("fast_thu") else 0,
+        "fast_white": 1 if feats.get("fast_white") else 0,
+        "daily_ayah": 1 if feats.get("daily_ayah") else 0,
+        "daily_dua": 1 if feats.get("daily_dua") else 0,
+        "names99": 1 if feats.get("names99") else 0,
+    }
+
+
+def _normalize_quran_block(raw: dict | None) -> dict:
+    base = dict(DEFAULT_COMPANION["quran"])
+    if isinstance(raw, dict):
+        base["sleep_min"] = max(0, min(180, int(raw.get("sleep_min") or 0)))
+        base["goal_ayahs"] = max(0, min(9999, int(raw.get("goal_ayahs") or 0)))
+        base["memo_repeat"] = max(1, min(99, int(raw.get("memo_repeat") or 1)))
+    return base
 
 
 def _normalize_hadith_daily(hd: dict | None) -> dict:
@@ -199,7 +279,21 @@ def load_raw(pid: str) -> dict[str, Any]:
             defaults = _merge(defaults, _normalize_admin_defaults(json.loads(drow[0] or "{}")))
     except Exception:
         pass
-    return _merge(defaults, raw)
+    merged = _merge(defaults, raw)
+    merged["features"] = _normalize_features(
+        merged.get("features") if isinstance(merged.get("features"), dict) else None,
+    )
+    merged["quran"] = _normalize_quran_block(
+        merged.get("quran") if isinstance(merged.get("quran"), dict) else None,
+    )
+    st = int(merged.get("silent_until") or merged["features"].get("silent_until") or 0)
+    merged["silent_until"] = st
+    merged["features"]["silent_until"] = st
+    merged["ui"] = _normalize_ui_block(
+        merged.get("ui") if isinstance(merged.get("ui"), dict) else None,
+        legacy_start=str(merged.get("start_screen") or "home"),
+    )
+    return merged
 
 
 def version_of(pid: str) -> int:
@@ -226,6 +320,14 @@ def build_payload(pid: str, *, include_days: bool = True) -> dict[str, Any]:
         "azkar": c.get("azkar") or DEFAULT_COMPANION["azkar"],
         "hadith_daily": _normalize_hadith_daily(c.get("hadith_daily")),
         "silent_until": int(c.get("silent_until") or 0),
+        "features": _device_features(
+            _normalize_features(
+                c.get("features") if isinstance(c.get("features"), dict) else None,
+            ),
+        ),
+        "quran": _normalize_quran_block(
+            c.get("quran") if isinstance(c.get("quran"), dict) else None,
+        ),
         "ui": _normalize_ui_block(
             c.get("ui") if isinstance(c.get("ui"), dict) else None,
             legacy_start=str(c.get("start_screen") or "home"),
@@ -308,6 +410,30 @@ def build_payload(pid: str, *, include_days: bool = True) -> dict[str, Any]:
     return out
 
 
+def enrich_app_payload(pid: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Full companion for phone app (includes app-only blocks, not sent to firmware)."""
+    raw = load_raw(pid)
+    out = dict(payload)
+    out["features"] = _normalize_features(
+        raw.get("features") if isinstance(raw.get("features"), dict) else None,
+    )
+    out["quran"] = _normalize_quran_block(
+        raw.get("quran") if isinstance(raw.get("quran"), dict) else None,
+    )
+    st = int(raw.get("silent_until") or out["features"].get("silent_until") or 0)
+    out["silent_until"] = st
+    out["features"]["silent_until"] = st
+    ui = _normalize_ui_block(
+        raw.get("ui") if isinstance(raw.get("ui"), dict) else None,
+        legacy_start=str(raw.get("start_screen") or "home"),
+    )
+    if isinstance(out.get("ui"), dict):
+        out["ui"] = _merge(out["ui"], ui)
+    else:
+        out["ui"] = ui
+    return out
+
+
 def save_companion(pid: str, patch: dict[str, Any], *, actor: str = "user") -> dict[str, Any]:
     """Merge patch into companion_json, bump version (newest write wins)."""
     if not db.available():
@@ -324,6 +450,23 @@ def save_companion(pid: str, patch: dict[str, Any], *, actor: str = "user") -> d
             merged.get("ui") if isinstance(merged.get("ui"), dict) else None,
             legacy_start=str(merged.get("start_screen") or "home"),
         )
+    if "features" in patch or isinstance(merged.get("features"), dict):
+        merged["features"] = _normalize_features(
+            merged.get("features") if isinstance(merged.get("features"), dict) else None,
+        )
+        st = int(merged.get("silent_until") or merged["features"].get("silent_until") or 0)
+        merged["silent_until"] = st
+        merged["features"]["silent_until"] = st
+    if "quran" in patch or isinstance(merged.get("quran"), dict):
+        merged["quran"] = _normalize_quran_block(
+            merged.get("quran") if isinstance(merged.get("quran"), dict) else None,
+        )
+    if "silent_until" in patch:
+        st = max(0, int(patch.get("silent_until") or 0))
+        merged["silent_until"] = st
+        feats = _normalize_features(merged.get("features") if isinstance(merged.get("features"), dict) else None)
+        feats["silent_until"] = st
+        merged["features"] = feats
     merged.pop("start_screen", None)
     merged["v"] = 1
     raw = json.dumps(merged, separators=(",", ":"), ensure_ascii=True)
@@ -336,7 +479,7 @@ def save_companion(pid: str, patch: dict[str, Any], *, actor: str = "user") -> d
         (raw, pid),
     )
     db.audit(actor, "companion_save", pid)
-    return build_payload(pid)
+    return enrich_app_payload(pid, build_payload(pid))
 
 
 def copy_companion_to_other_devices(source_pid: str, owner_user_id: int, *, ui_only: bool = True) -> dict[str, Any]:

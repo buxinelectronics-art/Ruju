@@ -275,6 +275,136 @@ body {
   letter-spacing: -0.04em;
 }
 
+.home-hero {
+  background: linear-gradient(145deg, #0f2420 0%, var(--surface) 60%);
+  border: 1px solid #2a4038;
+  border-radius: calc(var(--radius) + 4px);
+  padding: 20px 18px;
+  margin-bottom: 14px;
+}
+.home-hero .next-prayer {
+  font-size: 1.75rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  margin: 4px 0 2px;
+  color: var(--text);
+}
+.home-hero .hijri-line {
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+.home-stat-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.stat-card {
+  background: var(--surface);
+  border: 1px solid #24302c;
+  border-radius: var(--radius);
+  padding: 14px;
+}
+.stat-card .label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.stat-card .value { font-size: 1.05rem; font-weight: 600; margin-top: 4px; }
+.btn-lg { padding: 18px 20px; font-size: 1.1rem; }
+.hub-grid { display: grid; gap: 10px; }
+.hub-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 16px 18px;
+  background: var(--surface);
+  border: 1px solid #24302c;
+  border-radius: var(--radius);
+  color: var(--text);
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  margin-top: 0;
+}
+.hub-btn span.sub { font-weight: 400; font-size: 0.8rem; color: var(--muted); display: block; margin-top: 2px; }
+.hub-btn:active { transform: scale(0.99); background: var(--surface2); }
+.tasbih-display {
+  font-size: 3.5rem;
+  font-weight: 800;
+  text-align: center;
+  padding: 28px 0;
+  color: var(--accent);
+  letter-spacing: -0.04em;
+}
+.tasbih-tap {
+  min-height: 120px;
+  border-radius: var(--radius);
+  border: 2px dashed #2a4038;
+  background: #0d1816;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1rem;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.qibla-dial {
+  width: min(280px, 80vw);
+  height: min(280px, 80vw);
+  margin: 16px auto;
+  border-radius: 50%;
+  border: 3px solid var(--accent-dim);
+  background: radial-gradient(circle at 50% 50%, #143028, var(--surface));
+  position: relative;
+}
+.qibla-dial .needle {
+  position: absolute;
+  left: 50%;
+  top: 12%;
+  width: 4px;
+  height: 38%;
+  margin-left: -2px;
+  background: linear-gradient(var(--accent), #c9e8de);
+  border-radius: 4px;
+  transform-origin: center 88%;
+  transition: transform 0.15s ease-out;
+}
+.qibla-dial .kaaba-mark {
+  position: absolute;
+  left: 50%;
+  top: 8px;
+  transform: translateX(-50%);
+  font-size: 1.2rem;
+}
+.prayer-checks label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 0;
+  border-bottom: 1px solid #24302c;
+  font-size: 1.05rem;
+  cursor: pointer;
+}
+.prayer-checks input { width: 22px; height: 22px; accent-color: var(--accent); }
+.disclaimer {
+  font-size: 0.8rem;
+  color: var(--warn);
+  background: #2a2410;
+  border: 1px solid #4a3d18;
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  line-height: 1.45;
+}
+.empty-state {
+  text-align: center;
+  padding: 32px 16px;
+  color: var(--muted);
+  border: 1px dashed #2a3a35;
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
 @media (min-width: 481px) {
   body { background: #060908; }
   #app { padding-top: 8px; }

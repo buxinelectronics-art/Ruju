@@ -7,13 +7,10 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Ruju</title>
-  <link rel="manifest" href="{{ url_for('static', filename='app/manifest.json') }}">
-  <link rel="icon" href="{{ url_for('static', filename='app/icon.svg') }}" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="{{ url_for('static', filename='app/icon.svg') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='app/app.css') }}">
-  {% if google_client_id %}
-  <meta name="google-signin-client_id" content="{{ google_client_id }}">
-  {% endif %}
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <link rel="stylesheet" href="./app.css">
 </head>
 <body>
   <header id="top-bar" class="top-bar hidden" aria-live="polite">
@@ -23,29 +20,32 @@
   <nav id="bottom-nav" class="bottom-nav hidden" aria-label="Main">
     <button type="button" data-nav="devices" aria-current="page">
       <span class="nav-icon" aria-hidden="true">◫</span>
-      <span>Devices</span>
+      <span>Home</span>
     </button>
-    <button type="button" data-nav="add">
-      <span class="nav-icon" aria-hidden="true">＋</span>
-      <span>Add</span>
+    <button type="button" data-nav="worship">
+      <span class="nav-icon" aria-hidden="true">☽</span>
+      <span>Worship</span>
     </button>
-    <button type="button" data-nav="subscribe">
-      <span class="nav-icon" aria-hidden="true">★</span>
-      <span>Subscribe</span>
+    <button type="button" data-nav="quran">
+      <span class="nav-icon" aria-hidden="true">۞</span>
+      <span>Quran</span>
     </button>
-    <button type="button" data-nav="payments">
-      <span class="nav-icon" aria-hidden="true">¤</span>
-      <span>Payments</span>
+    <button type="button" data-nav="device">
+      <span class="nav-icon" aria-hidden="true">▣</span>
+      <span>Device</span>
     </button>
     <button type="button" data-nav="profile">
       <span class="nav-icon" aria-hidden="true">◎</span>
-      <span>Profile</span>
+      <span>Account</span>
     </button>
   </nav>
   <div id="toast" class="toast hidden" role="status"></div>
   <script>
-    window.RUJU_GOOGLE_CLIENT_ID = {{ google_client_id|tojson if google_client_id else 'null' }};
+    // Backend on Render; this page is GitHub Pages.
+    window.RUJU_API = "https://ruju-zxb0.onrender.com";
+    // Optional: set in Google Cloud Console for this GitHub Pages origin.
+    window.RUJU_GOOGLE_CLIENT_ID = window.RUJU_GOOGLE_CLIENT_ID || null;
   </script>
-  <script src="{{ url_for('static', filename='app/app.js') }}" defer></script>
+  <script src="./app.js" defer></script>
 </body>
 </html>

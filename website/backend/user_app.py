@@ -742,7 +742,8 @@ def get_companion(pid):
     if not owned:
         return _json_error("Device not found", 404)
     import companion as companion_mod
-    return jsonify(companion=companion_mod.build_payload(pid, include_days=True))
+    payload = companion_mod.build_payload(pid, include_days=True)
+    return jsonify(companion=companion_mod.enrich_app_payload(pid, payload))
 
 
 @bp.get("/api/user/azkar")
@@ -861,7 +862,9 @@ def copy_companion(pid):
         return _json_error(str(e), 503)
     except ValueError as e:
         return _json_error(str(e))
-    payload = companion_mod.build_payload(pid, include_days=True)
+    payload = companion_mod.enrich_app_payload(
+        pid, companion_mod.build_payload(pid, include_days=True),
+    )
     return jsonify(
         ok=True,
         companion=payload,
@@ -869,6 +872,25 @@ def copy_companion(pid):
         count=result.get("count") or 0,
         sent_to_device=True,
     )
+
+
+@bp.post("/api/user/devices/<pid>/companion/silent")
+@require_user
+@require_csrf
+def companion_silent_hour(pid):
+    owned = db.execute(
+        "SELECT 1 FROM devices_meta WHERE product_id=%s AND owner_user_id=%s",
+        (pid, g.user["id"]), fetch="one",
+    )
+    if not owned:
+        return _json_error("Device not found", 404)
+    import companion as companion_mod
+    until = int(time.time()) + 3600
+    try:
+        payload = companion_mod.save_companion(pid, {"silent_until": until}, actor=f"user:{g.user['id']}")
+    except ValueError as e:
+        return _json_error(str(e))
+    return jsonify(ok=True, companion=payload, silent_until=until, sent_to_device=True)
 
 
 @bp.post("/api/user/devices/<pid>/subscribe")

@@ -98,6 +98,8 @@
     <button type="button" data-tab="adhan">Adhan</button>
     <button type="button" data-tab="salawat">Salawat</button>
     <button type="button" data-tab="azkar">Azkar</button>
+    <button type="button" data-tab="dua">Dua</button>
+    <button type="button" data-tab="names99">99 Names</button>
     <button type="button" data-tab="huruf">Huruf</button>
     <button type="button" data-tab="hadith">Hadith</button>
     <button type="button" data-tab="qa">Q&amp;A</button>
@@ -278,6 +280,48 @@
       <input id="azkarXlsx" type="file" accept=".xlsx">
       <button type="button" id="azkarXlsxGo">Import</button>
       <p id="azkarXlsxMsg" class="hint"></p>
+    </div>
+  </section>
+
+  <section id="tab-dua" hidden>
+    <div class="box">
+      <p class="hint">Authentic duas only — upload from your licensed sources. Nothing is pre-loaded.</p>
+      <button type="button" id="duaRefresh">Refresh list</button>
+      <div id="duaList"></div>
+    </div>
+    <div class="box">
+      <b>Add / edit dua</b>
+      <form id="duaForm">
+        <input type="hidden" id="duaEditId" value="">
+        <label class="row"><span>Title</span><input id="duaTitle" maxlength="200"></label>
+        <label class="row"><span>Arabic</span><textarea id="duaArabic" rows="3"></textarea></label>
+        <label class="row"><span>Transliteration</span><textarea id="duaTranslit" rows="2"></textarea></label>
+        <label class="row"><span>Meaning</span><textarea id="duaMeaning" rows="2"></textarea></label>
+        <label class="row"><span>Source</span><input id="duaSource" maxlength="300"></label>
+        <button type="submit">Save</button>
+        <button type="button" id="duaFormClear">Clear</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="tab-names99" hidden>
+    <div class="box">
+      <p class="hint">99 Names — upload authentic text only. Nothing is pre-loaded.</p>
+      <button type="button" id="namesRefresh">Refresh list</button>
+      <div id="namesList"></div>
+    </div>
+    <div class="box">
+      <b>Add / edit name</b>
+      <form id="namesForm">
+        <input type="hidden" id="namesEditId" value="">
+        <label class="row"><span>Number (1–99)</span><input id="namesNum" type="number" min="0" max="99"></label>
+        <label class="row"><span>Arabic</span><textarea id="namesArabic" rows="2"></textarea></label>
+        <label class="row"><span>Transliteration</span><input id="namesTranslit"></label>
+        <label class="row"><span>Meaning</span><textarea id="namesMeaning" rows="2"></textarea></label>
+        <label class="row"><span>Source</span><input id="namesSource" maxlength="300"></label>
+        <button type="submit">Save</button>
+        <button type="button" id="namesFormClear">Clear</button>
+      </form>
     </div>
   </section>
 
@@ -1551,8 +1595,96 @@ $("storageSave").onclick = () => run(async () => {
   await loadStorage();
 });
 
+async function loadDuaAdmin() {
+  const d = await call("/dua");
+  const box = $("duaList");
+  box.replaceChildren();
+  (d.items || []).forEach(it => {
+    const row = el("div", { class: "box" });
+    row.appendChild(el("b", { text: it.title || ("#" + it.id) }));
+    row.appendChild(el("p", { class: "hint", text: (it.translit || "").slice(0, 120) }));
+    const edit = el("button", { type: "button", text: "Edit" });
+    edit.onclick = () => {
+      $("duaEditId").value = it.id;
+      $("duaTitle").value = it.title || "";
+      $("duaArabic").value = it.arabic || "";
+      $("duaTranslit").value = it.translit || "";
+      $("duaMeaning").value = it.meaning || "";
+      $("duaSource").value = it.source || "";
+    };
+    const del = el("button", { type: "button", text: "Delete" });
+    del.onclick = () => run(async () => {
+      await call("/dua/" + it.id, "DELETE");
+      await loadDuaAdmin();
+    });
+    row.append(edit, del);
+    box.appendChild(row);
+  });
+}
+$("duaRefresh").onclick = () => run(() => loadDuaAdmin());
+$("duaFormClear").onclick = () => { $("duaForm").reset(); $("duaEditId").value = ""; };
+$("duaForm").onsubmit = e => {
+  e.preventDefault();
+  return run(async () => {
+    const body = {
+      title: $("duaTitle").value, arabic: $("duaArabic").value,
+      translit: $("duaTranslit").value, meaning: $("duaMeaning").value, source: $("duaSource").value,
+    };
+    const id = $("duaEditId").value;
+    if (id) await call("/dua/" + id, "PATCH", body);
+    else await call("/dua", "POST", body);
+    $("duaForm").reset(); $("duaEditId").value = "";
+    await loadDuaAdmin();
+    setMsg("Dua saved.", true);
+  });
+};
+
+async function loadNamesAdmin() {
+  const d = await call("/names99");
+  const box = $("namesList");
+  box.replaceChildren();
+  (d.items || []).forEach(it => {
+    const row = el("div", { class: "box" });
+    row.appendChild(el("b", { text: (it.number ? it.number + ". " : "") + (it.translit || it.arabic || it.id) }));
+    const edit = el("button", { type: "button", text: "Edit" });
+    edit.onclick = () => {
+      $("namesEditId").value = it.id;
+      $("namesNum").value = it.number || "";
+      $("namesArabic").value = it.arabic || "";
+      $("namesTranslit").value = it.translit || "";
+      $("namesMeaning").value = it.meaning || "";
+      $("namesSource").value = it.source || "";
+    };
+    const del = el("button", { type: "button", text: "Delete" });
+    del.onclick = () => run(async () => {
+      await call("/names99/" + it.id, "DELETE");
+      await loadNamesAdmin();
+    });
+    row.append(edit, del);
+    box.appendChild(row);
+  });
+}
+$("namesRefresh").onclick = () => run(() => loadNamesAdmin());
+$("namesFormClear").onclick = () => { $("namesForm").reset(); $("namesEditId").value = ""; };
+$("namesForm").onsubmit = e => {
+  e.preventDefault();
+  return run(async () => {
+    const body = {
+      number: Number($("namesNum").value) || 0,
+      arabic: $("namesArabic").value, translit: $("namesTranslit").value,
+      meaning: $("namesMeaning").value, source: $("namesSource").value,
+    };
+    const id = $("namesEditId").value;
+    if (id) await call("/names99/" + id, "PATCH", body);
+    else await call("/names99", "POST", body);
+    $("namesForm").reset(); $("namesEditId").value = "";
+    await loadNamesAdmin();
+    setMsg("Name saved.", true);
+  });
+};
+
 function showTab(name) {
-  ["devices","users","billing","subscriptions","payments","analysis","audit","adhan","salawat","azkar","huruf","hadith","qa","songs","storage","api"].forEach(t => {
+  ["devices","users","billing","subscriptions","payments","analysis","audit","adhan","salawat","azkar","dua","names99","huruf","hadith","qa","songs","storage","api"].forEach(t => {
     $("tab-" + t).hidden = t !== name;
   });
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
@@ -1565,6 +1697,8 @@ function showTab(name) {
   if (name === "adhan") loadAdhan().catch(e => setMsg(e.message, false));
   if (name === "salawat") loadSalawat().catch(e => setMsg(e.message, false));
   if (name === "azkar") loadAzkar().catch(e => setMsg(e.message, false));
+  if (name === "dua") loadDuaAdmin().catch(e => setMsg(e.message, false));
+  if (name === "names99") loadNamesAdmin().catch(e => setMsg(e.message, false));
   if (name === "huruf") loadHuruf().catch(e => setMsg(e.message, false));
   if (name === "hadith") loadHadithLive().catch(e => setMsg(e.message, false));
   if (name === "qa") loadQaLive().catch(e => setMsg(e.message, false));

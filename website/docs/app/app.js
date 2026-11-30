@@ -26,8 +26,41 @@
     profile: "Account",
     help: "Help",
     "device-settings": "Device settings",
+    quran: "Quran",
+    device: "Device",
+    tasbih: "Tasbih",
+    hijri: "Hijri calendar",
+    "quran-tools": "Quran tools",
+    qibla: "Qibla",
+    "prayer-log": "Prayer tracker",
+    zakat: "Zakat calculator",
+    "daily-ayah": "Daily Ayah",
+    "daily-dua": "Daily Dua",
+    names99: "99 Names",
+    "worship-features": "Worship settings",
+  };
+  const NAV_SECTION = {
+    devices: "devices", worship: "worship", adhan: "worship", salawat: "worship",
+    azkar: "worship", "azkar-read": "worship", hadith: "worship", "hadith-read": "worship",
+    tasbih: "worship", hijri: "worship", "prayer-log": "worship", qibla: "worship",
+    zakat: "worship", "worship-features": "worship",
+    quran: "quran", "quran-tools": "quran", "daily-ayah": "quran", "daily-dua": "quran", names99: "quran",
+    device: "device", add: "device", subscribe: "device", "device-settings": "device",
+    profile: "profile", payments: "profile", help: "profile",
   };
   const PRAYER_NAMES = ["fajr", "dhuhr", "asr", "maghrib", "isha"];
+  const KAABA_LAT = 21.4225;
+  const KAABA_LON = 39.8262;
+  const ISLAMIC_EVENTS = [
+    { key: "ramadan", name: "Ramadan (approx. start)", month: 9, day: 1,
+      note: "Dates vary by moon sighting — confirm locally." },
+    { key: "eid-fitr", name: "Eid al-Fitr (approx.)", month: 10, day: 1,
+      note: "After Ramadan; confirm with your community." },
+    { key: "eid-adha", name: "Eid al-Adha (approx.)", month: 12, day: 10,
+      note: "Based on the lunar calendar; confirm locally." },
+    { key: "mawlid", name: "Mawlid an-Nabi (approx.)", month: 3, day: 12,
+      note: "Observance varies; confirm locally." },
+  ];
   const UI_START_OPTIONS = [
     { id: "home", label: "Home menu" },
     { id: "quran", label: "Quran" },
@@ -247,10 +280,99 @@
   }
 
   function syncNav(view) {
+    const section = NAV_SECTION[view] || "devices";
     bottomNav.querySelectorAll("button").forEach((btn) => {
-      const on = btn.dataset.nav === view;
+      const on = btn.dataset.nav === section;
       btn.toggleAttribute("aria-current", on ? "page" : false);
     });
+  }
+
+  function primaryPid() {
+    return (state.devices[0] && state.devices[0].id) || "";
+  }
+
+  function hijriString(adj) {
+    const d = new Date();
+    if (adj) d.setDate(d.getDate() + adj);
+    try {
+      return new Intl.DateTimeFormat(undefined, {
+        day: "numeric", month: "long", year: "numeric", calendar: "islamic-umalqura",
+      }).format(d);
+    } catch (_) {
+      try {
+        return new Intl.DateTimeFormat(undefined, {
+          day: "numeric", month: "long", year: "numeric", calendar: "islamic",
+        }).format(d);
+      } catch (__) {
+        return d.toLocaleDateString();
+      }
+    }
+  }
+
+  function qiblaBearing(lat, lon) {
+    const phi1 = (lat * Math.PI) / 180;
+    const phi2 = (KAABA_LAT * Math.PI) / 180;
+    const dLon = ((KAABA_LON - lon) * Math.PI) / 180;
+    const y = Math.sin(dLon);
+    const x = Math.cos(phi1) * Math.tan(phi2) - Math.sin(phi1) * Math.cos(dLon);
+    let brng = (Math.atan2(y, x) * 180) / Math.PI;
+    return (brng + 360) % 360;
+  }
+
+  function nextPrayerFromCompanion(companion) {
+    const days = (companion && companion.days) || [];
+    if (!days.length) return null;
+    const now = Date.now();
+    const labels = { fajr: "Fajr", dhuhr: "Dhuhr", asr: "Asr", maghrib: "Maghrib", isha: "Isha" };
+    for (const day of days) {
+      if (!day || typeof day !== "object") continue;
+      for (const name of PRAYER_NAMES) {
+        const raw = day[name] || day[name + "_time"];
+        if (!raw) continue;
+        const ts = typeof raw === "number"
+          ? (raw < 1e12 ? raw * 1000 : raw)
+          : new Date(raw).getTime();
+        if (!Number.isNaN(ts) && ts > now) {
+          const t = new Date(ts);
+          return {
+            name: labels[name] || name,
+            time: t.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }),
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  async function saveCompanionPatch(pid, patch, btn, okMsg) {
+    const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion", {
+      method: "PATCH",
+      body: { companion: patch },
+    });
+    const ver = (data.companion && data.companion.companion_version) || "";
+    const msg = okMsg || (
+      ver ? "Saved. Sent to device on next check-in (companion v" + ver + ")." : "Saved. Sent to device on next check-in."
+    );
+    if (btn) setBusy(btn, false);
+    toast(msg, "ok");
+    return data.companion || {};
+  }
+
+  async function silentForHour(pid) {
+    if (!pid) {
+      toast("Select a device first.", "error");
+      return;
+    }
+    try {
+      const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion/silent", {
+        method: "POST",
+      });
+      const until = (data.silent_until || 0) * 1000;
+      const when = until ? new Date(until).toLocaleTimeString() : "";
+      toast(when ? "Silent until " + when + ". Sent to device." : "Silent for 1 hour. Sent to device.", "ok");
+    } catch (err) {
+      toast(err.message, "error");
+    }
   }
 
   function formData(form) {
@@ -356,7 +478,11 @@
   }
 
   function requireLinkedDevice(view) {
-    const open = new Set(["add", "help", "profile", "complete-profile"]);
+    const open = new Set([
+      "add", "help", "profile", "complete-profile", "device", "quran",
+      "tasbih", "hijri", "qibla", "zakat", "prayer-log",
+      "daily-ayah", "daily-dua", "names99", "quran-tools",
+    ]);
     if (open.has(view)) return false;
     if (claimFromStorage().code) {
       setRoute("add");
@@ -613,7 +739,7 @@
 
   async function renderDevices() {
     screenTitle.textContent = MAIN_TITLES.devices;
-    app.innerHTML = `<div class="screen empty">Loading devices…</div>`;
+    app.innerHTML = `<div class="screen empty">Loading…</div>`;
     try {
       await loadDevices();
     } catch (err) {
@@ -623,20 +749,61 @@
     if (!state.devices.length) {
       app.innerHTML = `
         <div class="screen">
-          <h2 style="margin:0 0 8px">Connect your device</h2>
+          <h2 style="margin:0 0 8px">As-salamu alaykum</h2>
+          <p class="hijri-line" style="margin-bottom:16px">${esc(hijriString(0))}</p>
           <p class="lead">Scan the QR on the player or enter the 6-character claim code.</p>
-          <button type="button" class="btn btn-primary" id="go-add">Enter claim code</button>
+          <button type="button" class="btn btn-primary btn-lg" id="go-add">Connect device</button>
+          <button type="button" class="btn btn-secondary" id="go-worship">Explore worship tools</button>
         </div>`;
       $("#go-add").addEventListener("click", () => setRoute("add"));
+      const w = $("#go-worship");
+      if (w) w.onclick = () => setRoute("worship");
       return;
     }
-    app.innerHTML = `<div class="screen">${state.devices.map(deviceCard).join("")}</div>`;
+    const pid = primaryPid();
+    let companion = {};
+    try {
+      const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion");
+      companion = data.companion || {};
+    } catch (_) { /* placeholder */ }
+    const hijAdj = (companion.ui && companion.ui.hijri_adj) || 0;
+    const next = nextPrayerFromCompanion(companion) || { name: "—", time: "Set location in Account" };
+    const onlineN = state.devices.filter((d) => d.online).length;
+    const proN = state.devices.filter((d) => (d.plan || "") === "pro").length;
+    const todayKey = new Date().toISOString().slice(0, 10);
+    let azkarDone = localStorage.getItem("ruju_azkar_" + todayKey) === "1";
+    let hadithDone = localStorage.getItem("ruju_hadith_" + todayKey) === "1";
+    app.innerHTML = `
+      <div class="screen">
+        <div class="home-hero">
+          <div class="label" style="font-size:0.75rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.06em">Next prayer</div>
+          <div class="next-prayer">${esc(next.name)} <span style="font-weight:500;font-size:1.1rem;color:var(--accent)">${esc(next.time)}</span></div>
+          <div class="hijri-line">${esc(hijriString(hijAdj))}</div>
+        </div>
+        <div class="home-stat-row">
+          <div class="stat-card"><div class="label">Devices online</div><div class="value">${onlineN} / ${state.devices.length}</div></div>
+          <div class="stat-card"><div class="label">Pro</div><div class="value">${proN} active</div></div>
+          <div class="stat-card"><div class="label">Azkar today</div><div class="value">${azkarDone ? "Done" : "Pending"}</div></div>
+          <div class="stat-card"><div class="label">Hadith today</div><div class="value">${hadithDone ? "Done" : "Pending"}</div></div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-lg" id="home-silent">Silent for 1 hour</button>
+        <div style="margin-top:14px">${state.devices.map(deviceCard).join("")}</div>
+      </div>`;
     app.querySelectorAll(".card").forEach((card) => {
-      const pid = card.dataset.pid;
+      const dpid = card.dataset.pid;
       card.querySelectorAll("[data-act]").forEach((btn) => {
-        btn.addEventListener("click", () => deviceAction(pid, btn.dataset.act, card));
+        btn.addEventListener("click", () => deviceAction(dpid, btn.dataset.act, card));
       });
     });
+    const silentBtn = $("#home-silent");
+    if (silentBtn) silentBtn.onclick = () => silentForHour(pid);
+    app.querySelectorAll(".home-stat-row .stat-card").forEach((el, i) => {
+      if (i === 2) el.style.cursor = "pointer";
+      if (i === 3) el.style.cursor = "pointer";
+    });
+    const statCards = app.querySelectorAll(".home-stat-row .stat-card");
+    if (statCards[2]) statCards[2].onclick = () => setRoute("azkar-read");
+    if (statCards[3]) statCards[3].onclick = () => setRoute("hadith-read", new URLSearchParams({ pid }));
   }
 
   async function deviceAction(pid, act) {
@@ -883,6 +1050,14 @@
           <button type="submit" class="btn btn-primary">Save changes</button>
         </form>
         <div class="profile-section">
+          <h3>Account</h3>
+          <div class="help-list">
+            <a href="#/payments">Payment history</a>
+            <a href="#/subscribe">Subscribe / Pro</a>
+            <a href="#/help">Help</a>
+          </div>
+        </div>
+        <div class="profile-section">
           <h3>Help &amp; legal</h3>
           <div class="help-list">
             <a href="mailto:support@ruju.app">Contact support</a>
@@ -1062,6 +1237,18 @@
       case "payments": await renderPayments(); break;
       case "profile": renderProfile(); break;
       case "help": renderHelp(); break;
+      case "quran": await renderQuranHub(); break;
+      case "device": await renderDeviceHub(); break;
+      case "tasbih": await renderTasbih(); break;
+      case "hijri": await renderHijri(); break;
+      case "worship-features": await renderWorshipFeatures(); break;
+      case "daily-ayah": await renderDailyAyah(); break;
+      case "daily-dua": await renderDailyDua(); break;
+      case "names99": await renderNames99(); break;
+      case "quran-tools": await renderQuranTools(); break;
+      case "qibla": await renderQibla(); break;
+      case "prayer-log": await renderPrayerLog(); break;
+      case "zakat": renderZakat(); break;
       case "devices":
       default: await renderDevices(); break;
     }
@@ -1075,28 +1262,43 @@
       app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
       return;
     }
-    if (!state.devices.length) {
-      app.innerHTML = `<div class="screen"><p class="lead">Connect a device to manage Adhan and reminders.</p>
-        <button type="button" class="btn btn-primary" id="w-add">Add device</button></div>`;
-      $("#w-add").onclick = () => setRoute("add");
-      return;
-    }
+    const pid = primaryPid();
+    const devSection = state.devices.length ? `
+      <p class="lead">Per-device Adhan &amp; reminders (sent on next check-in).</p>
+      ${state.devices.map((d) => `
+        <article class="card">
+          <h2>${esc(d.name || d.id)}</h2>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary" data-adhan="${esc(d.id)}">Adhan</button>
+            <button type="button" class="btn btn-secondary" data-salawat="${esc(d.id)}">Salawat</button>
+            <button type="button" class="btn btn-secondary" data-azkar="${esc(d.id)}">Azkar</button>
+            <button type="button" class="btn btn-secondary" data-hadith="${esc(d.id)}">Hadith</button>
+            <button type="button" class="btn btn-secondary" data-device="${esc(d.id)}">Device UI</button>
+          </div>
+        </article>`).join("")}` : `
+      <p class="lead">Connect a device to sync Adhan &amp; Azkar to your player.</p>
+      <button type="button" class="btn btn-primary" id="w-add">Add device</button>`;
+
     app.innerHTML = `
       <div class="screen">
-        <p class="lead">Worship settings are saved per device and sent when it checks in.</p>
-        ${state.devices.map((d) => `
-          <article class="card">
-            <h2>${esc(d.name || d.id)}</h2>
-            <div class="btn-row">
-              <button type="button" class="btn btn-primary" data-adhan="${esc(d.id)}">Adhan</button>
-              <button type="button" class="btn btn-secondary" data-salawat="${esc(d.id)}">Salawat</button>
-              <button type="button" class="btn btn-secondary" data-azkar="${esc(d.id)}">Azkar</button>
-              <button type="button" class="btn btn-secondary" data-hadith="${esc(d.id)}">Hadith</button>
-              <button type="button" class="btn btn-secondary" data-device="${esc(d.id)}">Device settings</button>
-            </div>
-          </article>`).join("")}
-        <p class="lead" style="font-size:0.8rem;margin-top:16px">Salawat reminders are free. The device plays automatically when a voice is uploaded in Admin.</p>
+        <button type="button" class="btn btn-secondary btn-lg" id="worship-silent">Silent for 1 hour</button>
+        <div class="hub-grid" style="margin-top:12px">
+          <button type="button" class="hub-btn" data-go="tasbih">Tasbih<span class="sub">Local counter &amp; history</span></button>
+          <button type="button" class="hub-btn" data-go="hijri">Hijri calendar<span class="sub">Date adjust ±2 days</span></button>
+          <button type="button" class="hub-btn" data-go="prayer-log">Prayer tracker<span class="sub">Mark today's prayers</span></button>
+          <button type="button" class="hub-btn" data-go="qibla">Qibla<span class="sub">Compass or bearing</span></button>
+          <button type="button" class="hub-btn" data-go="zakat">Zakat calculator<span class="sub">Estimate — confirm with a scholar</span></button>
+          <button type="button" class="hub-btn" data-go="worship-features">Friday, Ramadan &amp; fasting<span class="sub">Companion sync</span></button>
+        </div>
+        <div style="margin-top:18px">${devSection}</div>
       </div>`;
+    const wadd = $("#w-add");
+    if (wadd) wadd.onclick = () => setRoute("add");
+    const sil = $("#worship-silent");
+    if (sil) sil.onclick = () => silentForHour(pid);
+    app.querySelectorAll("[data-go]").forEach((btn) => {
+      btn.onclick = () => setRoute(btn.dataset.go);
+    });
     app.querySelectorAll("[data-adhan]").forEach((btn) => {
       btn.onclick = () => setRoute("adhan", new URLSearchParams({ pid: btn.dataset.adhan }));
     });
@@ -1790,6 +1992,499 @@
       }
       app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
     }
+  }
+
+  async function renderQuranHub() {
+    screenTitle.textContent = MAIN_TITLES.quran;
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Quran on your device plus tools on this phone.</p>
+        <div class="hub-grid">
+          <button type="button" class="hub-btn" data-go="quran-tools">Quran tools<span class="sub">Bookmarks, goal, sleep timer</span></button>
+          <button type="button" class="hub-btn" data-go="daily-ayah">Daily Ayah<span class="sub">From Admin uploads</span></button>
+          <button type="button" class="hub-btn" data-go="daily-dua">Daily Dua<span class="sub">From Admin uploads</span></button>
+          <button type="button" class="hub-btn" data-go="names99">99 Names<span class="sub">From Admin uploads</span></button>
+        </div>
+      </div>`;
+    app.querySelectorAll("[data-go]").forEach((btn) => {
+      btn.onclick = () => setRoute(btn.dataset.go);
+    });
+  }
+
+  async function renderDeviceHub() {
+    screenTitle.textContent = MAIN_TITLES.device;
+    try {
+      if (!state.devices.length) await loadDevices();
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    if (!state.devices.length) {
+      app.innerHTML = `
+        <div class="screen">
+          <p class="lead">Claim your Quran Player with the 6-character code or QR.</p>
+          <button type="button" class="btn btn-primary btn-lg" id="dh-add">Claim device</button>
+        </div>`;
+      $("#dh-add").onclick = () => setRoute("add");
+      return;
+    }
+    app.innerHTML = `
+      <div class="screen">
+        <div class="hub-grid">
+          <button type="button" class="hub-btn" data-go="add">Add another device</button>
+          <button type="button" class="hub-btn" data-go="subscribe">Subscribe / Pro</button>
+          <button type="button" class="hub-btn" data-go="device-settings">Device settings (UI menu)</button>
+        </div>
+        <div style="margin-top:14px">${state.devices.map(deviceCard).join("")}</div>
+      </div>`;
+    app.querySelectorAll("[data-go]").forEach((btn) => {
+      btn.onclick = () => {
+        const v = btn.dataset.go;
+        if (v === "device-settings") {
+          setRoute(v, new URLSearchParams({ pid: primaryPid() }));
+        } else if (v === "subscribe") {
+          setRoute(v, new URLSearchParams({ pid: primaryPid() }));
+        } else setRoute(v);
+      };
+    });
+    app.querySelectorAll(".card").forEach((card) => {
+      const dpid = card.dataset.pid;
+      card.querySelectorAll("[data-act]").forEach((btn) => {
+        btn.addEventListener("click", () => deviceAction(dpid, btn.dataset.act, card));
+      });
+    });
+  }
+
+  async function renderTasbih() {
+    screenTitle.textContent = MAIN_TITLES.tasbih;
+    const key = "ruju_tasbih";
+    const store = JSON.parse(localStorage.getItem(key) || '{"count":0,"target":33,"history":[]}');
+    const history = Array.isArray(store.history) ? store.history : [];
+    app.innerHTML = `
+      <div class="screen">
+        <div class="tasbih-display" id="tb-count">${esc(String(store.count || 0))}</div>
+        <p class="lead" style="text-align:center;margin-top:0">Target: <strong id="tb-target">${esc(String(store.target || 33))}</strong></p>
+        <div class="tasbih-tap" id="tb-tap" tabindex="0">Tap to count</div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary" data-preset="33">33</button>
+          <button type="button" class="btn btn-secondary" data-preset="99">99</button>
+          <button type="button" class="btn btn-secondary" data-preset="100">100</button>
+        </div>
+        <button type="button" class="btn btn-secondary" id="tb-reset">Reset</button>
+        <button type="button" class="btn btn-primary" id="tb-save">Save to history</button>
+        <div class="card" style="margin-top:16px">
+          <h2>Recent (phone)</h2>
+          ${history.length ? history.slice(0, 8).map((h) =>
+            `<p class="meta">${esc(fmtDate(h.t))}: ${esc(String(h.count))} / ${esc(String(h.target))}</p>`).join("")
+            : `<p class="meta">No history yet.</p>`}
+        </div>
+      </div>`;
+    let count = Number(store.count) || 0;
+    let target = Number(store.target) || 33;
+    const persist = () => localStorage.setItem(key, JSON.stringify({ count, target, history }));
+    const sync = () => {
+      const el = $("#tb-count");
+      if (el) el.textContent = String(count);
+      const tg = $("#tb-target");
+      if (tg) tg.textContent = String(target);
+    };
+    $("#tb-tap").addEventListener("click", () => {
+      count += 1;
+      if (count >= target) toast("Target reached.", "ok");
+      sync();
+      persist();
+    });
+    app.querySelectorAll("[data-preset]").forEach((btn) => {
+      btn.onclick = () => { target = Number(btn.dataset.preset) || 33; sync(); persist(); };
+    });
+    $("#tb-reset").onclick = () => { count = 0; sync(); persist(); };
+    $("#tb-save").onclick = async () => {
+      const entry = { t: Date.now(), count, target };
+      history.unshift(entry);
+      store.history = history.slice(0, 50);
+      persist();
+      try {
+        await api("/api/user/tasbih/history", { method: "POST", body: { count, target, label: "" } });
+      } catch (_) { /* local only ok */ }
+      toast("Saved.", "ok");
+      renderTasbih();
+    };
+  }
+
+  async function renderHijri() {
+    screenTitle.textContent = MAIN_TITLES.hijri;
+    const pid = primaryPid();
+    let adj = 0;
+    if (pid) {
+      try {
+        const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion");
+        adj = (data.companion && data.companion.ui && data.companion.ui.hijri_adj) || 0;
+      } catch (_) {}
+    }
+    const events = ISLAMIC_EVENTS.map((ev) =>
+      `<div class="card"><h2>${esc(ev.name)}</h2><p class="meta">${esc(ev.note)}<br>Islamic month ${ev.month}, day ~${ev.day} (approximate)</p></div>`).join("");
+    app.innerHTML = `
+      <div class="screen">
+        <div class="home-hero">
+          <div class="label" style="font-size:0.75rem;color:var(--muted)">Today</div>
+          <div class="next-prayer" style="font-size:1.4rem" id="hijri-display">${esc(hijriString(adj))}</div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary" id="hij-minus">−1 day</button>
+          <button type="button" class="btn btn-secondary" id="hij-plus">+1 day</button>
+        </div>
+        <button type="button" class="btn btn-primary" id="hij-save">Save adjust to device</button>
+        <p class="lead" style="font-size:0.8rem">Adjust ±2 days to match local moon sighting (stored in companion ui.hijri_adj).</p>
+        <h2 style="margin:18px 0 8px;font-size:1rem">Islamic events (approximate)</h2>
+        ${events}
+      </div>`;
+    $("#hij-minus").onclick = () => { adj = Math.max(-2, adj - 1); $("#hijri-display").textContent = hijriString(adj); };
+    $("#hij-plus").onclick = () => { adj = Math.min(2, adj + 1); $("#hijri-display").textContent = hijriString(adj); };
+    $("#hij-save").onclick = async () => {
+      if (!pid) { toast("Link a device to sync.", "error"); return; }
+      const btn = $("#hij-save");
+      setBusy(btn, true, "Saving…");
+      try {
+        await saveCompanionPatch(pid, { ui: { hijri_adj: adj } }, btn, "Saved. Sent to device on next check-in.");
+      } catch (err) {
+        setBusy(btn, false);
+        toast(err.message, "error");
+      }
+    };
+  }
+
+  async function renderWorshipFeatures() {
+    screenTitle.textContent = MAIN_TITLES["worship-features"];
+    const pid = primaryPid();
+    if (!pid) {
+      app.innerHTML = `<div class="screen"><p class="lead">Link a device to sync these settings.</p>
+        <button class="btn btn-primary" id="wf-add">Add device</button></div>`;
+      $("#wf-add").onclick = () => setRoute("add");
+      return;
+    }
+    app.innerHTML = `<div class="screen empty">Loading…</div>`;
+    let companion;
+    try {
+      const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion");
+      companion = data.companion || {};
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    const f = companion.features || {};
+    app.innerHTML = `
+      <div class="screen">
+        <div class="card">
+          <h2>Friday</h2>
+          <label class="field row"><input type="checkbox" id="ff-kahf" ${f.friday_kahf ? "checked" : ""}> Surah Al-Kahf reminder</label>
+          <label class="field row"><input type="checkbox" id="ff-sal" ${f.friday_salawat ? "checked" : ""}> Extra Salawat on Friday</label>
+        </div>
+        <div class="card">
+          <h2>Ramadan mode</h2>
+          <label class="field row"><input type="checkbox" id="ff-ram" ${f.ramadan ? "checked" : ""}> Ramadan mode on</label>
+          <label class="field">Suhoor offset (minutes before Fajr)
+            <input type="number" id="ff-suhoor" min="-120" max="120" value="${esc(String(f.suhoor_offset != null ? f.suhoor_offset : -30))}">
+          </label>
+          <p class="meta">Iftar countdown follows Maghrib from your prayer times.</p>
+        </div>
+        <div class="card">
+          <h2>Voluntary fasting reminders</h2>
+          <label class="field row"><input type="checkbox" id="ff-mon" ${f.fast_mon ? "checked" : ""}> Mondays</label>
+          <label class="field row"><input type="checkbox" id="ff-thu" ${f.fast_thu ? "checked" : ""}> Thursdays</label>
+          <label class="field row"><input type="checkbox" id="ff-white" ${f.fast_white ? "checked" : ""}> White days (13–15)</label>
+        </div>
+        <div class="card">
+          <h2>Device content menus</h2>
+          <label class="field row"><input type="checkbox" id="ff-ayah" ${f.daily_ayah ? "checked" : ""}> Daily Ayah on device</label>
+          <label class="field row"><input type="checkbox" id="ff-dua" ${f.daily_dua ? "checked" : ""}> Daily Dua on device</label>
+          <label class="field row"><input type="checkbox" id="ff-names" ${f.names99 ? "checked" : ""}> 99 Names on device</label>
+          <label class="field row"><input type="checkbox" id="ff-hijri" ${f.hijri !== 0 ? "checked" : ""}> Hijri on device status</label>
+          <p class="meta">Content stays empty until Admin uploads authentic text.</p>
+        </div>
+        <button type="button" class="btn btn-primary" id="ff-save">Save</button>
+      </div>`;
+    $("#ff-save").onclick = async () => {
+      const btn = $("#ff-save");
+      setBusy(btn, true, "Saving…");
+      const patch = {
+        features: {
+          friday_kahf: $("#ff-kahf").checked ? 1 : 0,
+          friday_salawat: $("#ff-sal").checked ? 1 : 0,
+          ramadan: $("#ff-ram").checked ? 1 : 0,
+          suhoor_offset: Number($("#ff-suhoor").value) || 0,
+          fast_mon: $("#ff-mon").checked ? 1 : 0,
+          fast_thu: $("#ff-thu").checked ? 1 : 0,
+          fast_white: $("#ff-white").checked ? 1 : 0,
+          daily_ayah: $("#ff-ayah").checked ? 1 : 0,
+          daily_dua: $("#ff-dua").checked ? 1 : 0,
+          names99: $("#ff-names").checked ? 1 : 0,
+          hijri: $("#ff-hijri").checked ? 1 : 0,
+          tasbih: 1,
+        },
+      };
+      try {
+        await saveCompanionPatch(pid, patch, btn);
+      } catch (err) {
+        setBusy(btn, false);
+        toast(err.message, "error");
+      }
+    };
+  }
+
+  async function renderDailyAyah() {
+    screenTitle.textContent = MAIN_TITLES["daily-ayah"];
+    app.innerHTML = `<div class="screen empty">Loading…</div>`;
+    try {
+      const data = await api("/api/user/daily-ayah");
+      if (!data.configured || !data.item) {
+        app.innerHTML = `<div class="screen"><div class="empty-state">No daily ayah yet.<br>Add content in Admin.</div></div>`;
+        return;
+      }
+      const it = data.item;
+      app.innerHTML = `<div class="screen"><article class="card">
+        <p class="meta">Surah ${esc(String(it.surah))} : ${esc(String(it.ayah))}</p>
+        <p style="font-size:1.1rem;line-height:1.6">${esc(it.arabic)}</p>
+        <p class="meta">${esc(it.translit)}</p>
+        <p>${esc(it.meaning)}</p>
+        ${it.source ? `<p class="meta">Source: ${esc(it.source)}</p>` : ""}
+      </article></div>`;
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+    }
+  }
+
+  async function renderDailyDua() {
+    screenTitle.textContent = MAIN_TITLES["daily-dua"];
+    app.innerHTML = `<div class="screen empty">Loading…</div>`;
+    try {
+      const data = await api("/api/user/dua");
+      const items = data.items || [];
+      if (!items.length) {
+        app.innerHTML = `<div class="screen"><div class="empty-state">No duas uploaded.<br>Add content in Admin.</div></div>`;
+        return;
+      }
+      app.innerHTML = `<div class="screen">${items.map((it) => `
+        <article class="card">
+          <h2>${esc(it.title || "Dua")}</h2>
+          <p style="font-size:1.05rem">${esc(it.arabic)}</p>
+          <p class="meta">${esc(it.translit)}</p>
+          <p>${esc(it.meaning)}</p>
+        </article>`).join("")}</div>`;
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+    }
+  }
+
+  async function renderNames99() {
+    screenTitle.textContent = MAIN_TITLES.names99;
+    app.innerHTML = `<div class="screen empty">Loading…</div>`;
+    try {
+      const data = await api("/api/user/names99");
+      const items = data.items || [];
+      if (!items.length) {
+        app.innerHTML = `<div class="screen"><div class="empty-state">No names uploaded.<br>Add content in Admin.</div></div>`;
+        return;
+      }
+      app.innerHTML = `<div class="screen">${items.map((it) => `
+        <article class="card">
+          <h2>${it.number ? esc(String(it.number)) + ". " : ""}${esc(it.translit || it.arabic || "Name")}</h2>
+          <p style="font-size:1.05rem">${esc(it.arabic)}</p>
+          <p>${esc(it.meaning)}</p>
+        </article>`).join("")}</div>`;
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+    }
+  }
+
+  async function renderQuranTools() {
+    screenTitle.textContent = MAIN_TITLES["quran-tools"];
+    const pid = primaryPid();
+    const localKey = "ruju_quran_local";
+    const local = JSON.parse(localStorage.getItem(localKey) || "{}");
+    let companion = { quran: {} };
+    if (pid) {
+      try {
+        const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion");
+        companion = data.companion || companion;
+      } catch (_) {}
+    }
+    const q = companion.quran || {};
+    const bookmarks = Array.isArray(local.bookmarks) ? local.bookmarks : [];
+    app.innerHTML = `
+      <div class="screen">
+        <article class="card">
+          <h2>Continue reading</h2>
+          <p class="meta">${local.last ? esc(local.last) : "No saved position yet."}</p>
+          <input class="field" id="qt-last" placeholder="e.g. Surah 2 : 255" value="${esc(local.last || "")}">
+          <button type="button" class="btn btn-secondary" id="qt-last-save">Save on phone</button>
+        </article>
+        <article class="card">
+          <h2>Bookmarks</h2>
+          ${bookmarks.length ? bookmarks.map((b, i) => `<p class="meta">${esc(b)} <button type="button" class="btn btn-sm btn-secondary" data-rm-bm="${i}">Remove</button></p>`).join("") : `<p class="meta">None yet.</p>`}
+          <input id="qt-bm" placeholder="Add bookmark label">
+          <button type="button" class="btn btn-secondary" id="qt-bm-add">Add</button>
+        </article>
+        <article class="card">
+          <h2>Synced to device</h2>
+          <label class="field">Reading goal (ayahs)
+            <input type="number" id="qt-goal" min="0" max="9999" value="${esc(String(q.goal_ayahs != null ? q.goal_ayahs : 0))}">
+          </label>
+          <label class="field">Sleep timer (minutes)
+            <input type="number" id="qt-sleep" min="0" max="180" value="${esc(String(q.sleep_min != null ? q.sleep_min : 0))}">
+          </label>
+          <label class="field">Memo repeat
+            <input type="number" id="qt-memo" min="1" max="99" value="${esc(String(q.memo_repeat != null ? q.memo_repeat : 1))}">
+          </label>
+          ${pid ? `<button type="button" class="btn btn-primary" id="qt-sync">Save &amp; send to device</button>` : `<p class="meta">Link a device to sync timer &amp; goal.</p>`}
+        </article>
+      </div>`;
+    $("#qt-last-save").onclick = () => {
+      local.last = ($("#qt-last").value || "").trim();
+      localStorage.setItem(localKey, JSON.stringify(local));
+      toast("Saved on phone.", "ok");
+    };
+    $("#qt-bm-add").onclick = () => {
+      const v = ($("#qt-bm").value || "").trim();
+      if (!v) return;
+      bookmarks.push(v);
+      local.bookmarks = bookmarks;
+      localStorage.setItem(localKey, JSON.stringify(local));
+      renderQuranTools();
+    };
+    app.querySelectorAll("[data-rm-bm]").forEach((btn) => {
+      btn.onclick = () => {
+        bookmarks.splice(Number(btn.dataset.rmBm), 1);
+        local.bookmarks = bookmarks;
+        localStorage.setItem(localKey, JSON.stringify(local));
+        renderQuranTools();
+      };
+    });
+    const syncBtn = $("#qt-sync");
+    if (syncBtn) {
+      syncBtn.onclick = async () => {
+        setBusy(syncBtn, true, "Saving…");
+        try {
+          await saveCompanionPatch(pid, {
+            quran: {
+              goal_ayahs: Number($("#qt-goal").value) || 0,
+              sleep_min: Number($("#qt-sleep").value) || 0,
+              memo_repeat: Number($("#qt-memo").value) || 1,
+            },
+          }, syncBtn);
+        } catch (err) {
+          setBusy(syncBtn, false);
+          toast(err.message, "error");
+        }
+      };
+    }
+  }
+
+  async function renderQibla() {
+    screenTitle.textContent = MAIN_TITLES.qibla;
+    const u = state.user || {};
+    let lat = u.lat != null ? Number(u.lat) : null;
+    let lon = u.lon != null ? Number(u.lon) : null;
+    if ((lat == null || lon == null) && navigator.geolocation) {
+      app.innerHTML = `<div class="screen empty">Getting location…</div>`;
+      await new Promise((resolve) => {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => { lat = pos.coords.latitude; lon = pos.coords.longitude; resolve(); },
+          () => resolve(),
+          { timeout: 8000 },
+        );
+      });
+    }
+  const deg = (lat != null && lon != null) ? qiblaBearing(lat, lon) : null;
+    app.innerHTML = `
+      <div class="screen">
+        ${deg != null ? `
+          <div class="qibla-dial" id="qibla-dial">
+            <span class="kaaba-mark" aria-hidden="true">🕋</span>
+            <span class="needle" id="qibla-needle" style="transform:rotate(${esc(String(deg))}deg)"></span>
+          </div>
+          <p class="lead" style="text-align:center">${esc(deg.toFixed(1))}° from north to Kaaba</p>` : `
+          <p class="lead">Set city in Account or allow location for Qibla bearing.</p>`}
+        <p class="meta" style="font-size:0.8rem">Compass mode uses device orientation when supported; otherwise bearing only.</p>
+      </div>`;
+    let heading = 0;
+    const onOrient = (e) => {
+      const h = e.webkitCompassHeading != null ? e.webkitCompassHeading : (360 - (e.alpha || 0));
+      heading = h;
+      if (deg != null) {
+        const needle = $("#qibla-needle");
+        if (needle) needle.style.transform = "rotate(" + (deg - heading) + "deg)";
+      }
+    };
+    if (window.DeviceOrientationEvent) {
+      window.addEventListener("deviceorientationabsolute", onOrient);
+      window.addEventListener("deviceorientation", onOrient);
+    }
+  }
+
+  async function renderPrayerLog() {
+    screenTitle.textContent = MAIN_TITLES["prayer-log"];
+    const today = new Date().toISOString().slice(0, 10);
+    const lsKey = "ruju_prayer_" + today;
+    let prayers = JSON.parse(localStorage.getItem(lsKey) || "{}");
+    try {
+      const data = await api("/api/user/prayer-log?date=" + encodeURIComponent(today));
+      if (data.prayers) prayers = data.prayers;
+    } catch (_) {}
+    const row = (name, label) => `
+      <label><input type="checkbox" data-prayer="${name}" ${prayers[name] ? "checked" : ""}> ${label}</label>`;
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Mark prayers for ${esc(today)}.</p>
+        <div class="prayer-checks card">
+          ${row("fajr", "Fajr")}${row("dhuhr", "Dhuhr")}${row("asr", "Asr")}
+          ${row("maghrib", "Maghrib")}${row("isha", "Isha")}
+        </div>
+        <button type="button" class="btn btn-primary" id="pl-save">Save</button>
+      </div>`;
+    $("#pl-save").onclick = async () => {
+      const next = {};
+      app.querySelectorAll("[data-prayer]").forEach((cb) => {
+        next[cb.dataset.prayer] = cb.checked;
+      });
+      localStorage.setItem(lsKey, JSON.stringify(next));
+      try {
+        await api("/api/user/prayer-log", { method: "PUT", body: { date: today, prayers: next } });
+        toast("Saved.", "ok");
+      } catch (_) {
+        toast("Saved on phone.", "ok");
+      }
+    };
+  }
+
+  function renderZakat() {
+    screenTitle.textContent = MAIN_TITLES.zakat;
+    app.innerHTML = `
+      <div class="screen">
+        <p class="disclaimer">This tool only helps you estimate holdings. It is not a fatwa — confirm amounts and nisab with a qualified scholar.</p>
+        <form id="zak-form">
+          <label class="field">Gold value (your currency)
+            <input type="number" name="gold" min="0" step="0.01" value="0"></label>
+          <label class="field">Silver value
+            <input type="number" name="silver" min="0" step="0.01" value="0"></label>
+          <label class="field">Cash &amp; savings
+            <input type="number" name="cash" min="0" step="0.01" value="0"></label>
+          <label class="field">Other zakatable assets
+            <input type="number" name="other" min="0" step="0.01" value="0"></label>
+          <label class="field">Nisab reference (optional gold grams)
+            <input type="number" name="nisab_g" min="0" step="0.1" value="85" title="Approximate; verify locally"></label>
+          <button type="submit" class="btn btn-primary">Calculate (2.5%)</button>
+        </form>
+        <p id="zak-out" class="lead" style="margin-top:16px"></p>
+      </div>`;
+    $("#zak-form").onsubmit = (e) => {
+      e.preventDefault();
+      const fd = formData(e.target);
+      const total = Number(fd.gold || 0) + Number(fd.silver || 0) + Number(fd.cash || 0) + Number(fd.other || 0);
+      const zakat = total * 0.025;
+      $("#zak-out").textContent = total > 0
+        ? `Total zakatable: ${total.toFixed(2)} — indicative Zakat (2.5%): ${zakat.toFixed(2)}. Check nisab (~${fd.nisab_g}g gold) with a scholar before paying.`
+        : "Enter your assets above.";
+    };
   }
 
   function renderHelp() {

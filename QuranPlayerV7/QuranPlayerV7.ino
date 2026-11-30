@@ -81,7 +81,7 @@
  #define BACKEND_HOST "ruju-zxb0.onrender.com"   // no https://, no slash
  #define PRODUCT_ID   "QP-F25ABFFA"
  #define DEVICE_TOKEN "owDMt4bJ-o9EkX7l37tgMX8nd_7kMt_s8UCP8GDNm80"
- #define FW_VERSION   "8.0"
+ #define FW_VERSION   "8.1"
  #define SALAWAT_FS_PATH "/salawat.mp3"
  #define SALAWAT_MAX_BYTES (150U * 1024U)
  // Default content site (dashboard can override per device). No trailing slash.
@@ -294,14 +294,15 @@ struct Download {
 
  enum MenuKey : uint8_t {
    MK_QURAN = 0, MK_USTAZ, MK_ADHAN, MK_HURUF, MK_HADITH, MK_QA, MK_SONGS, MK_AZKAR,
-   MK_SETTINGS, MK_TASBIH, MK_COUNT
+   MK_SETTINGS, MK_TASBIH, MK_AYAH, MK_DUA, MK_NAMES, MK_COUNT
  };
 
  enum Screen : uint8_t {
    SCR_HOME = 0, SCR_PLAYER = 1, SCR_AYAHS = 2, SCR_SETTINGS = 3, SCR_AI = 4,
    SCR_ADHAN = 5, SCR_HURUF = 6, SCR_HADITH = 7, SCR_QA = 8, SCR_SONGS = 9,
    SCR_PRO = 10, SCR_CLAIM = 11, SCR_CLAIM_WAIT = 12, SCR_LINKED = 13,
-   SCR_DEVINFO = 14, SCR_DEVQR = 15, SCR_AZKAR = 16, SCR_TASBIH = 17
+   SCR_DEVINFO = 14, SCR_DEVQR = 15, SCR_AZKAR = 16, SCR_TASBIH = 17,
+   SCR_AYAH = 18, SCR_DUA = 19, SCR_NAMES = 20
  };
 enum PlayMode : uint8_t { MODE_SURAH = 0, MODE_AYAH = 1 };
 enum BootPhase : uint8_t { BOOT_WIFI, BOOT_BISMILLAH, BOOT_DONE };
@@ -312,6 +313,7 @@ enum BootPhase : uint8_t { BOOT_WIFI, BOOT_BISMILLAH, BOOT_DONE };
  enum AsrId : uint8_t { ASR_SHAFI = 0, ASR_HANAFI = 1 };
  enum HighLatId : uint8_t { HL_NONE = 0, HL_MIDNIGHT = 1, HL_ONESEVENTH = 2, HL_ANGLE = 3 };
  enum DocErr : uint8_t { DOC_OK = 0, DOC_WIFI = 1, DOC_NOTFOUND = 2, DOC_BAD = 3, DOC_PRO = 4 };
+ enum LibPhase : uint8_t { LP_LOAD = 0, LP_READY = 1, LP_EMPTY = 2, LP_ERR = 3 };
 struct KeyEvent { uint8_t key; uint8_t repeat; };   // repeat 0 = fresh press
  enum ProFeat : uint8_t { PF_NONE = 0, PF_AI = 1, PF_HADITH = 2, PF_QA = 3 };
  
@@ -416,6 +418,71 @@ static uint8_t ringBuf[RING_SIZE];
  static void hadithDailyLoadPrefs();
  static void hadithDailyMarkFired(uint8_t slot);
  static void hadithDailyTick();
+ // Part 6/7 companion device features
+ static bool featTasbih = true, featHijri = false, featFridayKahf = false;
+ static bool featFridaySalawat = false, featRamadan = false;
+ static bool featFastMonThu = false, featFastWhite = false;
+ static bool featDailyAyah = false, featDailyDua = false, featNames99 = false;
+ static int8_t hijriAdj = 0;
+ static uint32_t silentUntil = 0;
+ static uint16_t tasbihTarget = 33;
+ static bool tasbihHitToday = false;
+ static uint32_t tasbihFlashMs = 0;
+ static int tasbihDayYday = -1;
+ static char homeToast[28];
+ static uint32_t homeToastUntil = 0;
+ static int fridayKahfYday = -1;
+ static int fastingToastYday = -1;
+ static int suhoorBeepYday = -1;
+ static int16_t suhoorOffsetMin = 0;
+ static uint16_t salawatEverySave = 0;
+ static uint16_t quranSleepMin = 0;
+ static uint8_t quranMemoRepeat = 1;
+ static uint8_t quranMemoLeft = 0;
+ static uint32_t quranPlayStartMs = 0;
+ static uint8_t qrnBmN = 0;
+ static uint8_t qrnBmSurah[5];
+ static uint16_t qrnBmAyah[5];
+ static int qrnBmSel = 0;
+ static LibPhase dcPhase = LP_LOAD;
+ static int dcDayItem = 0;
+ static int dcScroll = 0, dcLines = 0;
+ static char dcKind[8] = "";              // ayah / dua / names
+ static bool dcItemWant = false;
+ static void tsbLoadPrefs();
+ static void tsbSavePrefs();
+ static void qrnLoadPrefs();
+ static void qrnSavePlace();
+ static void qrnAddBookmark(uint8_t s, uint16_t a);
+ static void featApplyMenu();
+ static void gregToHijri(int gy, int gm, int gd, int& hy, int& hm, int& hd);
+ static void hijriFmt(char* out, size_t n);
+ static bool silentPeriod();
+ static bool reminderMayStart();
+ static bool quranUserPlaying();
+ static void stopReminderPlayback();
+ static void deviceApiDocRequest(const char* apiSuffix);
+ static void dailyContentOpen(const char* kind);
+ static void stopContentAudio();
+ static void fridayTick();
+ static void ramadanTick();
+ static void fastingTick();
+ static void homeToastShow(const char* msg, uint32_t ms);
+ static void companionParseFeatures(const char* body);
+ static void companionParseQuran(const char* body);
+ // Early file-scope state used by Part 6/7 helpers (defined before UI section).
+ bool dirty = true;
+ bool session = false;
+ bool contentPlaying = false;
+ int surah = 1, ayah = 1;
+ int tasbihCount = 0;
+ const char* status = "Ready";
+ bool azkarAutoPlay = false;
+ Screen screen = SCR_HOME;
+ char hadithTitle[64] = "", hadithSource[160] = "", hadithText[1504] = "";
+ char textLines[48][26];
+ char (*const hadithLine)[26] = textLines;
+ int hadithLines = 0, hadithScroll = 0;
  static int azkarFiredYday = -1;
  static bool azkarMorningOn = true, azkarAfternoonOn = true, azkarNightOn = true;
  static bool azkarAfterPrayerOn = false, azkarWakingOn = false, azkarSpeak = true;
@@ -837,6 +904,19 @@ static bool headerIs(const char* line, const char* name, const char** value) {
    sh.docBuf[0] = 0;
    unlockSh();
  }
+
+ static void deviceApiDocRequest(const char* apiSuffix) {
+   lockSh();
+   sh.docGen++;
+   snprintf(sh.docReq, sizeof(sh.docReq), "@api/%s", apiSuffix);
+   sh.docWant = true;
+   sh.docDone = false;
+   sh.docOk = false;
+   sh.docAuth = true;
+   sh.docErr = DOC_BAD;
+   sh.docBuf[0] = 0;
+   unlockSh();
+ }
  
  static void docCancel() {
    lockSh();
@@ -877,7 +957,9 @@ static bool headerIs(const char* line, const char* name, const char** value) {
        return;
      }
      char api[120];
-     if (strncmp(rel, "azkar/", 6) == 0)
+     if (strncmp(rel, "@api/", 5) == 0)
+       snprintf(api, sizeof(api), "/api/device/%s", rel + 5);
+     else if (strncmp(rel, "azkar/", 6) == 0)
        snprintf(api, sizeof(api), "/api/device/%s", rel);
      else
        snprintf(api, sizeof(api), "/api/device/content/%s", rel);
@@ -1913,7 +1995,8 @@ static int jsonInt(const char* json, const char* key, int fallback) {
  };
 
  static const char* const MENU_LABELS[MK_COUNT] = {
-   "Quran", "Ustaz", "Adhan", "Huruf", "Hadith", "Q&A", "Songs", "Azkar", "Settings", "Tasbih"
+   "Quran", "Ustaz", "Adhan", "Huruf", "Hadith", "Q&A", "Songs", "Azkar", "Settings", "Tasbih",
+   "Ayah", "Dua", "99 Names"
  };
 
  static int uiKeyFromName(const char* s, size_t len) {
@@ -1928,6 +2011,9 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    if (eq("azkar")) return MK_AZKAR;
    if (eq("settings")) return MK_SETTINGS;
    if (eq("tasbih")) return MK_TASBIH;
+   if (eq("ayah")) return MK_AYAH;
+   if (eq("dua")) return MK_DUA;
+   if (eq("names") || eq("names99")) return MK_NAMES;
    return -1;
  }
 
@@ -1981,6 +2067,9 @@ static int jsonInt(const char* json, const char* key, int fallback) {
        case MK_AZKAR: menu += "azkar"; break;
        case MK_SETTINGS: menu += "settings"; break;
        case MK_TASBIH: menu += "tasbih"; break;
+       case MK_AYAH: menu += "ayah"; break;
+       case MK_DUA: menu += "dua"; break;
+       case MK_NAMES: menu += "names"; break;
        default: break;
      }
    }
@@ -2000,6 +2089,9 @@ static int jsonInt(const char* json, const char* key, int fallback) {
          case MK_AZKAR: hid += "azkar"; break;
          case MK_SETTINGS: hid += "settings"; break;
          case MK_TASBIH: hid += "tasbih"; break;
+         case MK_AYAH: hid += "ayah"; break;
+         case MK_DUA: hid += "dua"; break;
+         case MK_NAMES: hid += "names"; break;
          default: break;
        }
      }
@@ -2143,6 +2235,8 @@ static int jsonInt(const char* json, const char* key, int fallback) {
      uiTime24 = jsonInt(ui, "\"time24\"", uiTime24 ? 1 : 0) ? 1 : 0;
      char lg[12];
      if (jsonFind(ui, "lang", lg, sizeof(lg)) && lg[0]) snprintf(uiLang, sizeof(uiLang), "%s", lg);
+     int ha = jsonInt(ui, "\"hijri_adj\"", (int)hijriAdj);
+     if (ha >= -2 && ha <= 2) hijriAdj = (int8_t)ha;
    }
    uiRebuildVisible();
    uiApplyBrightness();
@@ -2155,6 +2249,307 @@ static int jsonInt(const char* json, const char* key, int fallback) {
 
  static void homeOpenMenuKey(uint8_t key);
  static void uiGoStartScreen();
+ static bool adhanAiBusy();
+ void goScreen(Screen s);
+
+ static void homeToastShow(const char* msg, uint32_t ms) {
+   if (!msg || !msg[0]) { homeToast[0] = 0; homeToastUntil = 0; return; }
+   snprintf(homeToast, sizeof(homeToast), "%s", msg);
+   homeToastUntil = millis() + ms;
+   dirty = true;
+ }
+
+ static bool silentPeriod() {
+   if (!timeSynced || silentUntil == 0) return false;
+   time_t now = time(nullptr);
+   return (uint32_t)now < silentUntil;
+ }
+
+ static bool quranUserPlaying() {
+   if (!session || salawatPlaying || contentPlaying) return false;
+   lockSh();
+   bool q = sh.active && sh.first.surah >= 1 && sh.first.surah <= 114;
+   unlockSh();
+   return q;
+ }
+
+ static bool reminderMayStart() {
+   if (!timeSynced) return false;
+   if (adhanAiBusy()) return false;
+   if (adhanRun == AR_PLAYING || adhanRun == AR_BEEP || adhanRun == AR_WAIT_AI) return false;
+   if (quranUserPlaying()) return false;
+   if (session && !contentPlaying && !salawatPlaying) return false;
+   if (session && contentPlaying) return false;
+   if (silentPeriod()) return false;
+   return true;
+ }
+
+ static void stopReminderPlayback() {
+   if (salawatPlaying) {
+     stopContentAudio();
+     salawatPlaying = false;
+     lastSalawatMs = millis();
+     dirty = true;
+   }
+   if (contentPlaying && (screen == SCR_AZKAR || screen == SCR_HADITH)) {
+     stopContentAudio();
+     azkarAutoPlay = false;
+     dirty = true;
+   }
+ }
+
+ static void gregToHijri(int gy, int gm, int gd, int& hy, int& hm, int& hd) {
+   if (gm < 3) { gy--; gm += 12; }
+   int a = gy / 100;
+   int b = a / 4;
+   int c = 2 - a + b;
+   int jd = (int)(365.25 * (gy + 4716)) + (int)(30.6001 * (gm + 1)) + gd + c - 1524;
+   jd += (int)hijriAdj;
+   int l = jd - 1948440 + 10632;
+   int n = l / 10631;
+   int r = l - n * 10631;
+   int j = ((10985 - r) / 5316) * ((50 * r) / 17719) + ((r / 5670) * ((43 * r) / 15238));
+   r = r - ((30 - j) / 15) * ((17719 * j) / 50) - ((j / 16) * ((15238 * j) / 43)) + 29;
+   hm = (24 * r) / 709;
+   hd = r - (709 * hm) / 24;
+   hy = 30 * n + j - 30;
+   if (hd < 1) hd = 1;
+   if (hm < 1) hm = 1;
+   if (hm > 12) hm = 12;
+ }
+
+ static void hijriFmt(char* out, size_t n) {
+   if (!timeSynced || !out || n == 0) { if (out && n) snprintf(out, n, ""); return; }
+   time_t now = time(nullptr);
+   struct tm lt; localtime_r(&now, &lt);
+   int hy, hm, hd;
+   gregToHijri(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, hy, hm, hd);
+   snprintf(out, n, "%d/%02d", hy, hm);
+ }
+
+ static void tsbLoadPrefs() {
+   Preferences p;
+   p.begin("tsb", true);
+   tasbihCount = p.getInt("cnt", 0);
+   tasbihDayYday = p.getInt("yday", -1);
+   tasbihHitToday = p.getBool("hit", false);
+   tasbihTarget = p.getUShort("tgt", 33);
+   if (tasbihTarget != 33 && tasbihTarget != 99 && tasbihTarget != 100) tasbihTarget = 33;
+   p.end();
+   if (timeSynced) {
+     time_t now = time(nullptr);
+     struct tm lt; localtime_r(&now, &lt);
+     if (tasbihDayYday != lt.tm_yday) {
+       tasbihCount = 0;
+       tasbihHitToday = false;
+       tasbihDayYday = lt.tm_yday;
+     }
+   }
+ }
+
+ static void tsbSavePrefs() {
+   Preferences p;
+   p.begin("tsb", false);
+   p.putInt("cnt", tasbihCount);
+   p.putInt("yday", tasbihDayYday);
+   p.putBool("hit", tasbihHitToday);
+   p.putUShort("tgt", tasbihTarget);
+   p.end();
+ }
+
+ static void qrnLoadPrefs() {
+   Preferences p;
+   p.begin("qrn", true);
+   int ls = p.getUChar("s", 1), la = p.getUShort("a", 1);
+   if (ls >= 1 && ls <= 114) surah = ls;
+   if (la >= 1) ayah = la;
+   qrnBmN = p.getUChar("bn", 0);
+   if (qrnBmN > 5) qrnBmN = 5;
+   for (int i = 0; i < 5; i++) {
+     char ks[4], ka[4];
+     snprintf(ks, sizeof(ks), "b%ds", i);
+     snprintf(ka, sizeof(ka), "b%da", i);
+     qrnBmSurah[i] = p.getUChar(ks, 0);
+     qrnBmAyah[i] = p.getUShort(ka, 0);
+   }
+   p.end();
+ }
+
+ static void qrnSavePlace() {
+   Preferences p;
+   p.begin("qrn", false);
+   p.putUChar("s", (uint8_t)surah);
+   p.putUShort("a", (uint16_t)ayah);
+   p.putUChar("bn", qrnBmN);
+   for (int i = 0; i < 5; i++) {
+     char ks[4], ka[4];
+     snprintf(ks, sizeof(ks), "b%ds", i);
+     snprintf(ka, sizeof(ka), "b%da", i);
+     p.putUChar(ks, qrnBmSurah[i]);
+     p.putUShort(ka, qrnBmAyah[i]);
+   }
+   p.end();
+ }
+
+ static void qrnAddBookmark(uint8_t s, uint16_t a) {
+   if (s < 1 || s > 114 || a < 1) return;
+   if (qrnBmN >= 5) {
+     for (int i = 0; i < 4; i++) {
+       qrnBmSurah[i] = qrnBmSurah[i + 1];
+       qrnBmAyah[i] = qrnBmAyah[i + 1];
+     }
+     qrnBmN = 5;
+   } else {
+     qrnBmN++;
+   }
+   qrnBmSurah[qrnBmN - 1] = s;
+   qrnBmAyah[qrnBmN - 1] = a;
+   qrnSavePlace();
+   homeToastShow("Bookmark saved", 2500);
+ }
+
+ static void featApplyMenu() {
+   auto setHide = [&](uint8_t mk, bool show) {
+     if (show) uiHiddenMask &= ~(uint16_t)(1u << mk);
+     else uiHiddenMask |= (uint16_t)(1u << mk);
+   };
+   setHide(MK_TASBIH, featTasbih);
+   setHide(MK_AYAH, featDailyAyah);
+   setHide(MK_DUA, featDailyDua);
+   setHide(MK_NAMES, featNames99);
+   uiRebuildVisible();
+   uiSavePrefs();
+ }
+
+ static void companionParseFeatures(const char* body) {
+   const char* ft = strstr(body, "\"features\"");
+   if (!ft) return;
+   featTasbih = jsonInt(ft, "\"tasbih\"", featTasbih ? 1 : 0) != 0;
+   featHijri = jsonInt(ft, "\"hijri\"", 0) != 0;
+   featFridayKahf = jsonInt(ft, "\"friday_kahf\"", 0) != 0;
+   featFridaySalawat = jsonInt(ft, "\"friday_salawat\"", 0) != 0;
+   featRamadan = jsonInt(ft, "\"ramadan\"", 0) != 0;
+   int fmt = jsonInt(ft, "\"fast_mon_thu\"", -1);
+   if (fmt < 0) {
+     int fm = jsonInt(ft, "\"fast_mon\"", 0);
+     int fth = jsonInt(ft, "\"fast_thu\"", 0);
+     featFastMonThu = (fm != 0 || fth != 0);
+   } else {
+     featFastMonThu = fmt != 0;
+   }
+   featFastWhite = jsonInt(ft, "\"fast_white\"", 0) != 0;
+   featDailyAyah = jsonInt(ft, "\"daily_ayah\"", 0) != 0;
+   featDailyDua = jsonInt(ft, "\"daily_dua\"", 0) != 0;
+   featNames99 = jsonInt(ft, "\"names99\"", 0) != 0;
+   int tt = jsonInt(ft, "\"tasbih_target\"", (int)tasbihTarget);
+   if (tt == 33 || tt == 99 || tt == 100) tasbihTarget = (uint16_t)tt;
+   int so = jsonInt(ft, "\"suhoor_offset\"", (int)suhoorOffsetMin);
+   if (so < 0) so = -so;  // app may send negative = minutes before Fajr
+   if (so >= 0 && so <= 120) suhoorOffsetMin = (int16_t)so;
+   featApplyMenu();
+ }
+
+ static void companionParseQuran(const char* body) {
+   const char* qr = strstr(body, "\"quran\"");
+   if (!qr) return;
+   int sm = jsonInt(qr, "\"sleep_min\"", (int)quranSleepMin);
+   if (sm >= 0 && sm <= 600) quranSleepMin = (uint16_t)sm;
+   int mr = jsonInt(qr, "\"memo_repeat\"", (int)quranMemoRepeat);
+   if (mr >= 1 && mr <= 99) quranMemoRepeat = (uint8_t)mr;
+ }
+
+ static void dailyContentOpen(const char* kind) {
+   snprintf(dcKind, sizeof(dcKind), "%s", kind);
+   dcPhase = LP_LOAD;
+   dcItemWant = false;
+   dcScroll = dcLines = 0;
+   hadithTitle[0] = hadithText[0] = hadithSource[0] = 0;
+   itemAudioUrl[0] = 0;
+   time_t now = time(nullptr);
+   struct tm lt; localtime_r(&now, &lt);
+   dcDayItem = lt.tm_yday;
+   if (!strcmp(kind, "dua")) {
+     deviceApiDocRequest("dua/index");
+     goScreen(SCR_DUA);
+   } else if (!strcmp(kind, "names")) {
+     deviceApiDocRequest("names99/index");
+     goScreen(SCR_NAMES);
+   } else {
+     deviceApiDocRequest("content/ayah/index");
+     goScreen(SCR_AYAH);
+   }
+   dirty = true;
+ }
+
+ static void fridayTick() {
+   if (!featFridayKahf || !timeSynced || !reminderMayStart()) return;
+   time_t now = time(nullptr);
+   struct tm lt; localtime_r(&now, &lt);
+   if (lt.tm_wday != 5) return;
+   if (fridayKahfYday == lt.tm_yday) return;
+   if (!prayerEnsureToday()) return;
+   int nowMin = lt.tm_hour * 60 + lt.tm_min;
+   int dh = prayerMin[PT_DHUHR];
+   if (nowMin < dh || nowMin >= dh + 90) return;
+   fridayKahfYday = lt.tm_yday;
+   homeToastShow("Read Kahf", 60000);
+ }
+
+ static void ramadanTick() {
+   if (!featRamadan || !timeSynced) return;
+   time_t now = time(nullptr);
+   struct tm lt; localtime_r(&now, &lt);
+   int hy, hm, hd;
+   gregToHijri(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, hy, hm, hd);
+   if (hm != 9) return;
+   if (!prayerEnsureToday()) return;
+   int nowMin = lt.tm_hour * 60 + lt.tm_min;
+   int fajr = prayerMin[PT_FAJR], magh = prayerMin[PT_MAGHRIB];
+   if (suhoorOffsetMin > 0 && suhoorBeepYday != lt.tm_yday) {
+     int alarmAt = fajr - suhoorOffsetMin;
+     if (nowMin >= alarmAt && nowMin < fajr && reminderMayStart()) {
+       suhoorBeepYday = lt.tm_yday;
+       lockSh(); sh.beepLeft = 2; unlockSh();
+       dirty = true;
+     }
+   }
+ }
+
+ static void fastingTick() {
+   if (!timeSynced || (!featFastMonThu && !featFastWhite)) return;
+   if (!reminderMayStart()) return;
+   time_t now = time(nullptr);
+   struct tm lt; localtime_r(&now, &lt);
+   if (fastingToastYday == lt.tm_yday) return;
+   if (lt.tm_hour > 10) return;
+   bool fastingDay = false;
+   if (featFastMonThu && (lt.tm_wday == 1 || lt.tm_wday == 4)) fastingDay = true;
+   if (featFastWhite) {
+     int hy, hm, hd;
+     gregToHijri(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, hy, hm, hd);
+     if (hd >= 13 && hd <= 15) fastingDay = true;
+   }
+   if (!fastingDay) return;
+   fastingToastYday = lt.tm_yday;
+   homeToastShow("Fasting day", 45000);
+ }
+
+ static void drawDailyContent(const char* title) {
+   drawStatusBar();
+   u8g2.setFont(u8g2_font_6x10_tr);
+   if (dcPhase == LP_LOAD) { txtC(28, "Loading..."); drawFooter("<Back", nullptr, "5 AI"); return; }
+   if (dcPhase == LP_EMPTY) { txtC(28, "Add in Admin"); drawFooter("<Back", nullptr, "5 AI"); return; }
+   if (dcPhase == LP_ERR) { txtC(28, status); drawFooter("<Back", nullptr, "5 AI"); return; }
+   txtC(10, title);
+   if (hadithTitle[0]) u8g2.drawStr(0, 22, hadithTitle);
+   u8g2.setFont(u8g2_font_5x7_tr);
+   for (int i = 0; i < 3; i++) {
+     int li = dcScroll + i;
+     if (li >= dcLines) break;
+     u8g2.drawStr(0, 32 + i * 8, hadithLine[li]);
+   }
+   drawFooter("1/2 Scroll", itemAudioUrl[0] ? (contentPlaying ? "Stop" : "Play") : nullptr, "5 AI");
+ }
 
  static void fmtPrayerClock(int mins, char* out, size_t n) {
    if (mins < 0) { snprintf(out, n, "--:--"); return; }
@@ -2542,6 +2937,20 @@ static int jsonInt(const char* json, const char* key, int fallback) {
        }
      }
    }
+   silentUntil = (uint32_t)jsonInt(aiBody, "\"silent_until\"", (int)silentUntil);
+   companionParseFeatures(aiBody);
+   companionParseQuran(aiBody);
+   {
+     const char* tb = strstr(aiBody, "\"tasbih\"");
+     if (tb && tb - aiBody < 2200) {
+       int tt = jsonInt(tb, "\"target\"", (int)tasbihTarget);
+       if (tt == 33 || tt == 99 || tt == 100) tasbihTarget = (uint16_t)tt;
+     }
+     Preferences tp;
+     tp.begin("tsb", false);
+     tp.putUShort("tgt", tasbihTarget);
+     tp.end();
+   }
    companionVer = companionWantVer ? companionWantVer
                                   : (uint32_t)jsonInt(aiBody, "\"companion_version\"", (int)companionVer);
    Preferences cp;
@@ -2549,6 +2958,7 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    cp.putUInt("ver", companionVer);
    cp.end();
    uiApplyCompanionBlock(aiBody);
+   featApplyMenu();
    uiGoStartScreen();
    companionNeedFetch = false;
    LOGF("companion v%u applied, heap=%u min=%u\n",
@@ -3208,33 +3618,27 @@ static void audioTask(void*) {
 // =====================================================================
 //                            UI STATE
 // =====================================================================
-Screen screen = SCR_HOME;
+// screen declared earlier for Part 6/7 helpers
 Screen prevScreen = SCR_HOME;
  int homeSel = 0;   // 0 Quran .. 7 Settings
  int homeTop = 0;   // first visible home row
 int setSel = 0;    // 0 Reciter, 1 Volume, 2 Device Info
  static const int HOME_VISIBLE = 4;
- static int tasbihCount = 0;
 
 PlayMode playMode = MODE_SURAH;
 
 int reciterIdx = 0;
-int surah = 1;
-int ayah = 1;
 float volLevel = 0.70f;  // 0.05 .. 1.00
 
-bool session = false;        // a track is loading, playing or paused
 bool paused = false;
 bool stepPending = false;    // Next/Prev pressed, waiting before loading
 uint32_t stepAt = 0;
 uint32_t playGen = 0;
 Status ui = {};              // latest player status
-const char* status = "Ready";
 const char* bootReason = "?";
 
 BootPhase bootPhase = BOOT_WIFI;
 uint32_t bootStart = 0;
-bool dirty = true;
 
 // AI page
 Screen aiReturn = SCR_HOME, aiReturnPrev = SCR_HOME;
@@ -3394,7 +3798,12 @@ void drawStatusBar() {
    } else {
      snprintf(tb, sizeof(tb), "--:--");
    }
-  u8g2.drawStr(0, 0, tb);
+   u8g2.drawStr(0, 0, tb);
+   if (featHijri && timeSynced) {
+     char hj[12];
+     hijriFmt(hj, sizeof(hj));
+     if (hj[0]) u8g2.drawStr(42, 0, hj);
+   }
 
   // wifi bars
   int bars = 0;
@@ -3457,16 +3866,47 @@ void drawBootSplash() {
      u8g2.drawStr(6, y + 1, MENU_LABELS[mk]);
      if (idx == homeSel) drawArrow(y);
    }
+   if (homeToast[0] && millis() < homeToastUntil) {
+     u8g2.setFont(u8g2_font_5x7_tr);
+     txtC(56, homeToast);
+   } else if (homeToast[0] && millis() >= homeToastUntil) {
+     homeToast[0] = 0;
+   }
+   if (featRamadan && timeSynced && prayerEnsureToday()) {
+     time_t now = time(nullptr);
+     struct tm lt; localtime_r(&now, &lt);
+     int hy, hm, hd;
+     gregToHijri(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, hy, hm, hd);
+     if (hm == 9) {
+       int nowM = lt.tm_hour * 60 + lt.tm_min;
+       int fajr = prayerMin[PT_FAJR], magh = prayerMin[PT_MAGHRIB];
+       char rf[28];
+       if (nowM < fajr && fajr - nowM <= 120) snprintf(rf, sizeof(rf), "Suhoor %dm", fajr - nowM);
+       else if (nowM < magh && magh - nowM <= 120) snprintf(rf, sizeof(rf), "Iftar %dm", magh - nowM);
+       else rf[0] = 0;
+       if (rf[0] && !homeToast[0]) {
+         u8g2.setFont(u8g2_font_5x7_tr);
+         u8g2.drawStr(0, 56, rf);
+       }
+     }
+   }
    drawFooter("1/2 Move", "5 AI", "OK Select");
  }
 
  static void drawTasbih() {
    drawStatusBar();
    u8g2.setFont(u8g2_font_6x10_tr);
-   txtC(16, "Tasbih");
+   txtC(14, "Tasbih");
+   char tgt[20];
+   snprintf(tgt, sizeof(tgt), "Target %u", (unsigned)tasbihTarget);
+   u8g2.setFont(u8g2_font_5x7_tr);
+   txtC(24, tgt);
    char cnt[16];
    snprintf(cnt, sizeof(cnt), "%d", tasbihCount);
-   txtC(34, cnt);
+   u8g2.setFont(u8g2_font_10x20_tf);
+   if (tasbihFlashMs > millis()) u8g2.setDrawColor(2);
+   txtC(36, cnt);
+   if (tasbihFlashMs > millis()) u8g2.setDrawColor(1);
    drawFooter("<Back", "1/2 +/-", "OK Reset");
  }
  
@@ -3515,17 +3955,11 @@ void drawBootSplash() {
  
  // ---- content library UI (Huruf / Hadith / Q&A) ----
  static int hurufIdx = 0;
- static bool contentPlaying = false;
  
- enum LibPhase : uint8_t { LP_LOAD = 0, LP_READY = 1, LP_EMPTY = 2, LP_ERR = 3 };
  static LibPhase hadithPhase = LP_LOAD;
- static int hadithCount = 0, hadithIdx = 0, hadithScroll = 0;
+ static int hadithCount = 0, hadithIdx = 0;
  static uint16_t hadithNums[64];
- static char hadithTitle[64], hadithSource[160];
- static char hadithText[1504];
- static int hadithLines = 0;
- static char textLines[48][26];          // shared by Hadith and Q&A
-static char (*const hadithLine)[26] = textLines;
+ // hadithTitle/Text/Source/Lines/textLines/hadithLine declared earlier
  
  enum QaMode : uint8_t { QA_TOPICS = 0, QA_ITEM = 1 };
  static QaMode qaMode = QA_TOPICS;
@@ -3543,7 +3977,6 @@ static uint32_t azkarIds[32];
 static int azkarRepeat = 1, azkarLines = 0;
 static char azkarBody[1504];
 static bool azkarTriedPublic = false;
-static bool azkarAutoPlay = false;
  static int qaLines = 0;
  static char (*const qaLine)[26] = textLines;
  
@@ -3664,8 +4097,7 @@ static bool azkarAutoPlay = false;
 
  static void azkarTrigger(const char* session, uint8_t firedBit) {
    azkarMarkFired(firedBit);
-   if (adhanRun != AR_IDLE || adhanAiBusy()) return;
-   if (screen == SCR_AI && (aiPhase == AI_RECORDING || aiPhase == AI_LISTENED || aiPhase == AI_THINKING)) return;
+   if (!reminderMayStart()) return;
    if (session && session[0]) snprintf(azkarActiveSession, sizeof(azkarActiveSession), "%s", session);
    azkarAutoPlay = azkarSpeak;
    azkarOpen(azkarActiveSession);
@@ -3676,12 +4108,8 @@ static bool azkarAutoPlay = false;
  static void azkarTick() {
    if (bootPhase != BOOT_DONE) return;
    if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT || screen == SCR_LINKED) return;
-   if (!timeSynced) return;
-   if (adhanRun != AR_IDLE || adhanAiBusy()) return;
-   if (screen == SCR_AI && (aiPhase == AI_RECORDING || aiPhase == AI_LISTENED || aiPhase == AI_THINKING)) return;
+   if (!reminderMayStart()) return;
    if (salawatPlaying) return;
-   if (session && !contentPlaying) return;
-   if (contentPlaying) return;
    time_t nowt = time(nullptr);
    struct tm lt; localtime_r(&nowt, &lt);
    if (azkarFiredYday != lt.tm_yday) {
@@ -3795,13 +4223,10 @@ static bool azkarAutoPlay = false;
  static void hadithDailyTick() {
    if (bootPhase != BOOT_DONE) return;
    if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT || screen == SCR_LINKED) return;
-   if (!timeSynced || !deviceLinked) return;
+   if (!deviceLinked) return;
    if (hadithDailyCount <= 0) return;
-   if (adhanRun != AR_IDLE || adhanAiBusy()) return;
-   if (screen == SCR_AI && (aiPhase == AI_RECORDING || aiPhase == AI_LISTENED || aiPhase == AI_THINKING)) return;
+   if (!reminderMayStart()) return;
    if (salawatPlaying) return;
-   if (session && !contentPlaying) return;
-   if (contentPlaying) return;
    if (!proCacheValid()) return;
 
    time_t nowt = time(nullptr);
@@ -4103,6 +4528,52 @@ static bool azkarAutoPlay = false;
      }
    }
 
+   if (screen == SCR_AYAH || screen == SCR_DUA || screen == SCR_NAMES || dcItemWant) {
+     if (!ok) {
+       dcItemWant = false;
+       if (err == DOC_NOTFOUND && screen == SCR_AYAH) {
+         docRequest("ayah/today.json");
+         return;
+       }
+       dcPhase = (err == DOC_WIFI) ? LP_ERR : LP_EMPTY;
+       status = (err == DOC_WIFI) ? "No Wi-Fi" : "Add in Admin";
+       dirty = true;
+       return;
+     }
+     if ((strstr(buf, "\"count\"") || strstr(buf, "\"items\"")) && !strstr(buf, "\"text\"") &&
+         !strstr(buf, "\"meaning\"") && !dcItemWant) {
+       int count = jsonInt(buf, "\"count\"", 0);
+       if (count <= 0) {
+         const char* p = buf;
+         while (count < 512 && (p = strstr(p, "\"id\"")) != nullptr) { count++; p += 4; }
+       }
+       int pick = count > 0 ? (dcDayItem % count) : 0;
+       char path[48];
+       if (!strcmp(dcKind, "dua")) snprintf(path, sizeof(path), "dua/%03d", pick + 1);
+       else if (!strcmp(dcKind, "names")) snprintf(path, sizeof(path), "names99/%03d", pick + 1);
+       else snprintf(path, sizeof(path), "content/ayah/%03d", pick + 1);
+       dcItemWant = true;
+       if (count <= 0) {
+         dcPhase = LP_EMPTY;
+         status = "Add in Admin";
+         dirty = true;
+         return;
+       }
+       deviceApiDocRequest(path);
+       return;
+     }
+     jsonFind(buf, "title", hadithTitle, sizeof(hadithTitle));
+     jsonFind(buf, "text", hadithText, sizeof(hadithText));
+     if (!hadithText[0]) jsonFind(buf, "meaning", hadithText, sizeof(hadithText));
+     jsonFind(buf, "source", hadithSource, sizeof(hadithSource));
+     jsonFind(buf, "url", itemAudioUrl, sizeof(itemAudioUrl));
+     wrapLines(hadithText, hadithLine, 40, &dcLines);
+     dcPhase = LP_READY;
+     dcItemWant = false;
+     dirty = true;
+     return;
+   }
+
    if (screen == SCR_HADITH || hadithDailyIndexWant || hadithDailyItemWant) {
      if (!ok) {
        if (err == DOC_PRO && !hadithDailyIndexWant && !hadithDailyItemWant) { openProGate(PF_HADITH); return; }
@@ -4330,9 +4801,27 @@ static bool azkarAutoPlay = false;
    u8g2.drawStr(0, 22, line);
    snprintf(line, sizeof(line), "Link %s", deviceLinked ? "yes" : "no");
    u8g2.drawStr(0, 32, line);
-   snprintf(line, sizeof(line), "Plan %s", planName[0] ? planName : (proCached ? "pro" : "free"));
-   u8g2.drawStr(0, 42, line);
-   drawFooter("<Back", "OK Show QR", nullptr);
+   int slotMax = qrnBmN + (qrnBmN < 5 ? 1 : 0);
+   if (slotMax > 0 && qrnBmSel >= 0 && qrnBmSel < qrnBmN) {
+     snprintf(line, sizeof(line), "Bm %d %s:%u", qrnBmSel + 1,
+              NAMES[qrnBmSurah[qrnBmSel] - 1], (unsigned)qrnBmAyah[qrnBmSel]);
+     u8g2.drawStr(0, 42, line);
+   } else if (qrnBmN < 5) {
+     snprintf(line, sizeof(line), "Bm + save place");
+     u8g2.drawStr(0, 42, line);
+   } else {
+     snprintf(line, sizeof(line), "Bm full (5)");
+     u8g2.drawStr(0, 42, line);
+   }
+   if (featHijri) {
+     char hj[24];
+     hijriFmt(hj, sizeof(hj));
+     if (hj[0]) {
+       snprintf(line, sizeof(line), "Hijri %s", hj);
+       u8g2.drawStr(0, 52, line);
+     }
+   }
+   drawFooter("1/2 Bm", "OK Go/Save", "5 QR");
  }
  
  void drawDevQr() {
@@ -4728,6 +5217,9 @@ void drawUI() {
       case SCR_SONGS:    drawSongs();  break;
        case SCR_AZKAR:    drawAzkar();  break;
        case SCR_TASBIH:   drawTasbih(); break;
+       case SCR_AYAH:     drawDailyContent("Daily Ayah"); break;
+       case SCR_DUA:      drawDailyContent("Daily Dua"); break;
+       case SCR_NAMES:    drawDailyContent("99 Names"); break;
        case SCR_PRO:      drawPro();    break;
       case SCR_CLAIM:    drawClaim();  break;
       case SCR_CLAIM_WAIT: drawClaimWait(); break;
@@ -4755,11 +5247,15 @@ void startPlayback() {
   stepPending = false;
   paused = false;
   if (!audioOk) { status = "No audio mem"; dirty = true; return; }
+  if (playMode == MODE_AYAH && quranMemoRepeat > 1) quranMemoLeft = quranMemoRepeat;
+  else quranMemoLeft = 0;
+  quranPlayStartMs = millis();
   Clip c = {(uint8_t)surah, (uint16_t)ayah, (uint8_t)reciterIdx};
   playGen = playerStart(c, playMode == MODE_SURAH);
   session = true;
   status = "Loading...";
   dirty = true;
+  qrnSavePlace();
 }
 
 void togglePlay() {
@@ -4776,6 +5272,7 @@ void changeSurah(int delta) {
   while (surah < 1) surah += 114;
   while (surah > 114) surah -= 114;
   ayah = 1;
+  qrnSavePlace();
   dirty = true;
 }
 
@@ -4791,6 +5288,7 @@ void changeAyah(int delta) {
       ayah = 1;
     }
   }
+  qrnSavePlace();
   dirty = true;
 }
 
@@ -4813,7 +5311,8 @@ void stepTrack(int d) {
 void goScreen(Screen s) {
   if (screen == SCR_AI && s != SCR_AI) { playerStop(); aiSetOpen(false); }
    if (screen != s && (screen == SCR_HURUF || screen == SCR_HADITH || screen == SCR_QA ||
-                       screen == SCR_SONGS || screen == SCR_AZKAR || screen == SCR_TASBIH)) {
+                       screen == SCR_SONGS || screen == SCR_AZKAR || screen == SCR_TASBIH ||
+                       screen == SCR_AYAH || screen == SCR_DUA || screen == SCR_NAMES)) {
      docCancel();
      stopContentAudio();
    }
@@ -5088,7 +5587,16 @@ static void homeOpenMenuKey(uint8_t key) {
       goScreen(SCR_SETTINGS);
       break;
     case MK_TASBIH:
-      goScreen(SCR_TASBIH);
+      if (featTasbih) goScreen(SCR_TASBIH);
+      break;
+    case MK_AYAH:
+      if (featDailyAyah) dailyContentOpen("ayah");
+      break;
+    case MK_DUA:
+      if (featDailyDua) dailyContentOpen("dua");
+      break;
+    case MK_NAMES:
+      if (featNames99) dailyContentOpen("names");
       break;
     default:
       break;
@@ -5225,7 +5733,9 @@ void finishBoot() {
          adhanResumeScreen == SCR_PRO || adhanResumeScreen == SCR_CLAIM ||
          adhanResumeScreen == SCR_CLAIM_WAIT || adhanResumeScreen == SCR_LINKED ||
          adhanResumeScreen == SCR_DEVINFO || adhanResumeScreen == SCR_DEVQR ||
-         adhanResumeScreen == SCR_AZKAR || adhanResumeScreen == SCR_TASBIH)
+         adhanResumeScreen == SCR_AZKAR || adhanResumeScreen == SCR_TASBIH ||
+         adhanResumeScreen == SCR_AYAH || adhanResumeScreen == SCR_DUA ||
+         adhanResumeScreen == SCR_NAMES)
        adhanResumeScreen = SCR_PLAYER;
      adhanResumeWantPlay = session && !paused && surah >= 1 && surah <= 114;
    } else {
@@ -5323,7 +5833,7 @@ void finishBoot() {
      int id = order[i];
      if (!prayerEnabled(id)) continue;
      int t = prayerMin[id];
-     if (now >= t && now < t + ADHAN_WINDOW_MIN) return true;
+     if (now >= t - ADHAN_WINDOW_MIN && now < t + ADHAN_WINDOW_MIN) return true;
    }
    return false;
  }
@@ -5445,6 +5955,7 @@ void finishBoot() {
  static void salawatTick() {
    if (bootPhase != BOOT_DONE) return;
    if (!salawatOn || !timeSynced) return;
+   if (silentPeriod()) return;
    if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT || screen == SCR_LINKED) return;
 
    if (salawatPlaying && session) {
@@ -5458,10 +5969,8 @@ void finishBoot() {
    salawatCacheStep();
 
    if (salawatPlaying) return;
+   if (!reminderMayStart()) return;
    if (adhanRun != AR_IDLE) return;
-   if (adhanAiBusy()) return;
-   if (session && !contentPlaying) return;
-   if (contentPlaying) return;
 
    time_t nowt = time(nullptr);
    struct tm lt; localtime_r(&nowt, &lt);
@@ -5470,7 +5979,16 @@ void finishBoot() {
    if (salawatInAdhanWindow()) return;
    if (!salawatUrl[0] && !LittleFS.exists(SALAWAT_FS_PATH)) return;
 
-   uint32_t need = (uint32_t)salawatEveryMin * 60000UL;
+   uint16_t every = salawatEveryMin;
+   if (featFridaySalawat && lt.tm_wday == 5) {
+     if (salawatEverySave == 0) salawatEverySave = salawatEveryMin;
+     every = 5;
+   } else if (salawatEverySave > 0) {
+     salawatEveryMin = salawatEverySave;
+     salawatEverySave = 0;
+     every = salawatEveryMin;
+   }
+   uint32_t need = (uint32_t)every * 60000UL;
    if (lastSalawatMs == 0) lastSalawatMs = millis();
    if (millis() - lastSalawatMs < need) return;
 
@@ -5553,6 +6071,11 @@ void pollPlayer() {
 
   const char* msg = status;
   if (s.state == PS_FINISHED) {
+     if (s.clip.surah >= 1 && s.clip.surah <= 114 && playMode == MODE_AYAH && quranMemoLeft > 1) {
+       quranMemoLeft--;
+       startPlayback();
+       return;
+     }
     session = false;
     paused = false;
      if (s.clip.surah == CONTENT_SURAH) contentPlaying = false;
@@ -5583,6 +6106,12 @@ void pollPlayer() {
     else if (s.state == PS_PLAYING) msg = "Playing";
     else if (s.state == PS_BUFFERING) msg = (s.elapsedMs > 0) ? "Buffering..." : "Loading...";
     if (bootPhase == BOOT_BISMILLAH) msg = "Bismillah...";
+  }
+  if (quranSleepMin > 0 && session && quranUserPlaying() && quranPlayStartMs > 0 &&
+      millis() - quranPlayStartMs >= (uint32_t)quranSleepMin * 60000UL) {
+    stopPlayback("Sleep");
+    quranPlayStartMs = 0;
+    return;
   }
   if (msg != status && strcmp(msg, status) != 0) dirty = true;
   status = msg;
@@ -5646,6 +6175,9 @@ void handleKey(const KeyEvent& ev) {
      return;                                   // menu locked
    }
    if (screen == SCR_LINKED) return;
+
+   if (salawatPlaying || (contentPlaying && (screen == SCR_AZKAR || screen == SCR_HADITH)))
+     stopReminderPlayback();
  
    if (screen == SCR_PRO) {
      if (k == KEY4) { goBack(); return; }
@@ -5655,7 +6187,33 @@ void handleKey(const KeyEvent& ev) {
  
    if (screen == SCR_DEVINFO) {
      if (k == KEY4) { goBack(); return; }
-     if (k == KEY3) { goScreen(SCR_DEVQR); return; }
+     if (k == KEY5) { goScreen(SCR_DEVQR); return; }
+     {
+       int slotMax = qrnBmN + (qrnBmN < 5 ? 1 : 0);
+       if (slotMax < 1) slotMax = 1;
+       if (k == KEY1) {
+         qrnBmSel = (qrnBmSel + slotMax - 1) % slotMax;
+         dirty = true;
+         return;
+       }
+       if (k == KEY2) {
+         qrnBmSel = (qrnBmSel + 1) % slotMax;
+         dirty = true;
+         return;
+       }
+     }
+     if (k == KEY3) {
+       if (qrnBmN > 0 && qrnBmSel < qrnBmN) {
+         surah = qrnBmSurah[qrnBmSel];
+         ayah = qrnBmAyah[qrnBmSel];
+         playMode = MODE_AYAH;
+         goScreen(SCR_PLAYER);
+       } else if (qrnBmN < 5) {
+         qrnAddBookmark((uint8_t)surah, (uint16_t)ayah);
+       }
+       dirty = true;
+       return;
+     }
      return;
    }
    if (screen == SCR_DEVQR) {
@@ -5715,9 +6273,43 @@ void handleKey(const KeyEvent& ev) {
     }
 
     case SCR_TASBIH:
-      if (k == KEY1) { tasbihCount++; dirty = true; }
-      if (k == KEY2 && tasbihCount > 0) { tasbihCount--; dirty = true; }
-      if (k == KEY3) { tasbihCount = 0; dirty = true; }
+      if (timeSynced) {
+        time_t now = time(nullptr);
+        struct tm lt; localtime_r(&now, &lt);
+        if (tasbihDayYday != lt.tm_yday) {
+          tasbihCount = 0;
+          tasbihHitToday = false;
+          tasbihDayYday = lt.tm_yday;
+        }
+      }
+      if (k == KEY1) {
+        tasbihCount++;
+        if (tasbihCount >= (int)tasbihTarget && !tasbihHitToday) {
+          tasbihHitToday = true;
+          tasbihFlashMs = millis() + 800;
+          lockSh(); sh.beepLeft = 2; unlockSh();
+        }
+        tsbSavePrefs();
+        dirty = true;
+      }
+      if (k == KEY2 && tasbihCount > 0) { tasbihCount--; tsbSavePrefs(); dirty = true; }
+      if (k == KEY3) { tasbihCount = 0; tasbihHitToday = false; tsbSavePrefs(); dirty = true; }
+      break;
+
+    case SCR_AYAH:
+    case SCR_DUA:
+    case SCR_NAMES:
+      if (dcPhase != LP_READY) break;
+      if (k == KEY3 && itemAudioUrl[0]) {
+        if (contentPlaying) stopContentAudio();
+        else if (reminderMayStart() || !session) startContentMp3(itemAudioUrl);
+      } else {
+        int maxScroll = dcLines - 3;
+        if (maxScroll < 0) maxScroll = 0;
+        if (k == KEY1 && dcScroll > 0) dcScroll--;
+        else if (k == KEY2 && dcScroll < maxScroll) dcScroll++;
+        dirty = true;
+      }
       break;
 
      case SCR_ADHAN:
@@ -5973,6 +6565,8 @@ void setup() {
    adhanLoadFired();
    azkarLoadFired();
    hadithDailyLoadPrefs();
+   tsbLoadPrefs();
+   qrnLoadPrefs();
    mediaLoadAdhanPrefs();
    {
      Preferences cp;
@@ -6064,6 +6658,9 @@ void loop() {
    salawatTick();
    azkarTick();
    hadithDailyTick();
+   fridayTick();
+   ramadanTick();
+   fastingTick();
    contentPollDocs();
 
    static bool mediaBootRefreshDone = false;

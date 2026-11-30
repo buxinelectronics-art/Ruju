@@ -133,7 +133,7 @@ On first boot with `DATABASE_URL`, schema is created and existing devices from t
 - **Adhan (FW 7.6+):** open Adhan → scroll → **OK** play/stop anytime; auto window 5 min; audio from `docs/adhan/*.mp3` on Pages
 - **Companion settings:** device GETs `/api/device/companion` only when `companion_version` changes (~2 KB). App: Worship → Adhan.
 
-## Islamic Companion (in progress)
+## Islamic Companion
 
 | Part | Status |
 |------|--------|
@@ -142,12 +142,16 @@ On first boot with `DATABASE_URL`, schema is created and existing devices from t
 | 2 Salawat | Done (admin voices, app settings, FW 7.7 timer + LittleFS ≤150 KB) |
 | 3 Daily Azkar | Done (admin CRUD/Excel, app reader, FW 7.8 menu + reminders) |
 | 4 Daily Hadith (Pro) | Done (0–5/day + times, cycle, favs/history, FW 7.9) |
-| 5 Device personalisation | Done (start screen, menu order, brightness, copy, FW 8.0 + Tasbih stub) |
-| 6–9 More features, sound rules, design polish | Pending |
+| 5 Device personalisation | Done (start screen, menu order, brightness, copy, FW 8.0) |
+| 6 Extra features | Done (Tasbih/Hijri/Friday/Ramadan/fasting/Ayah/Dua/99 Names/Quran tools; FW 8.1) |
+| 7 Sound rules | Done (priority AI→Adhan→user→Azkar→Salawat; silent 1h; ±5 min Adhan window) |
+| 8 App redesign | Done (Home/Worship/Quran/Device/Account bottom nav) |
+| 9 Authentic content | Done (empty until Admin; Dua / 99 Names / daily Ayah APIs — no AI text) |
 
 Upload in Admin → Adhan: `adhan.mp3` and `fajr.mp3` (Fajr currently copies Adhan until you upload a Fajr voice).  
 Upload in Admin → Salawat: short human MP3 ≤150 KB, set default. Empty until you upload.  
-No new Render secrets for Parts 0–2.
+Upload in Admin → Dua / 99 Names (and set daily Ayah meta) before device/app readers show text.  
+Flash **FW 8.1**. Redeploy Render after pull so Neon creates new tables. No new secrets for Parts 6–9.
 
 ## Test checklist (keep `PAYMENT_MODE=test`)
 
