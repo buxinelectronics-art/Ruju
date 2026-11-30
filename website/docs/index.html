@@ -217,6 +217,9 @@
           <input type="number" name="salawat_quiet_start" min="0" max="23" value="22"></label>
         <label class="row"><span>Quiet end (hour)</span>
           <input type="number" name="salawat_quiet_end" min="0" max="23" value="6"></label>
+        <label class="row"><span>Daily Hadith count (0–5)</span>
+          <input type="number" name="daily_hadith_count" min="0" max="5" value="1"></label>
+        <p class="hint">Hadith reminder times are set per device in the app (Pro). Count 0 disables daily Hadith.</p>
         <button type="submit">Save defaults</button>
       </form>
     </div>
@@ -935,6 +938,7 @@ async function loadSalawat() {
     if (f.elements.salawat_every_min) f.elements.salawat_every_min.value = row.salawat_every_min ?? 10;
     if (f.elements.salawat_quiet_start) f.elements.salawat_quiet_start.value = row.salawat_quiet_start ?? 22;
     if (f.elements.salawat_quiet_end) f.elements.salawat_quiet_end.value = row.salawat_quiet_end ?? 6;
+    if (f.elements.daily_hadith_count) f.elements.daily_hadith_count.value = row.daily_hadith_count ?? 1;
   } catch (e) { /* ignore */ }
 }
 $("salawatDefaults").onsubmit = e => {
@@ -946,6 +950,7 @@ $("salawatDefaults").onsubmit = e => {
       salawat_every_min: Number(fd.get("salawat_every_min")) || 10,
       salawat_quiet_start: Number(fd.get("salawat_quiet_start")),
       salawat_quiet_end: Number(fd.get("salawat_quiet_end")),
+      daily_hadith_count: Math.max(0, Math.min(5, Number(fd.get("daily_hadith_count")) || 0)),
     });
     setMsg("Companion defaults saved.", true);
   });

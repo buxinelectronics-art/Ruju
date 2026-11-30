@@ -321,6 +321,8 @@ def companion_defaults_patch():
     for hk in ("salawat_quiet_start", "salawat_quiet_end", "daily_hadith_count"):
         if hk in cur:
             cur[hk] = int(cur[hk])
+    if "daily_hadith_count" in cur:
+        cur["daily_hadith_count"] = max(0, min(5, int(cur["daily_hadith_count"] or 0)))
     if "salawat_on" in cur:
         cur["salawat_on"] = bool(cur["salawat_on"])
     raw = json.dumps(cur, separators=(",", ":"), ensure_ascii=True)

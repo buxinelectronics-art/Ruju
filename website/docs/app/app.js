@@ -19,6 +19,8 @@
     salawat: "Salawat",
     azkar: "Azkar",
     "azkar-read": "Azkar",
+    hadith: "Daily Hadith",
+    "hadith-read": "Hadith",
     subscribe: "Subscribe",
     payments: "Payments",
     profile: "Account",
@@ -1020,6 +1022,8 @@
       case "salawat": await renderSalawatSettings(params); break;
       case "azkar": await renderAzkarSettings(params); break;
       case "azkar-read": await renderAzkarReader(params); break;
+      case "hadith": await renderHadithSettings(params); break;
+      case "hadith-read": await renderHadithReader(params); break;
       case "subscribe": await renderSubscribe(params); break;
       case "payments": await renderPayments(); break;
       case "profile": renderProfile(); break;
@@ -1053,6 +1057,7 @@
               <button type="button" class="btn btn-primary" data-adhan="${esc(d.id)}">Adhan</button>
               <button type="button" class="btn btn-secondary" data-salawat="${esc(d.id)}">Salawat</button>
               <button type="button" class="btn btn-secondary" data-azkar="${esc(d.id)}">Azkar</button>
+              <button type="button" class="btn btn-secondary" data-hadith="${esc(d.id)}">Hadith</button>
             </div>
           </article>`).join("")}
         <p class="lead" style="font-size:0.8rem;margin-top:16px">Salawat reminders are free. The device plays automatically when a voice is uploaded in Admin.</p>
@@ -1065,6 +1070,9 @@
     });
     app.querySelectorAll("[data-azkar]").forEach((btn) => {
       btn.onclick = () => setRoute("azkar", new URLSearchParams({ pid: btn.dataset.azkar }));
+    });
+    app.querySelectorAll("[data-hadith]").forEach((btn) => {
+      btn.onclick = () => setRoute("hadith", new URLSearchParams({ pid: btn.dataset.hadith }));
     });
   }
 
@@ -1386,6 +1394,204 @@
           </article>`).join("")}
         <a class="link link-block" href="#/worship">Back to Worship</a>
       </div>`;
+  }
+
+  function normHmInput(val) {
+    const m = String(val || "").trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return "";
+    const h = Math.max(0, Math.min(23, Number(m[1])));
+    const mn = Math.max(0, Math.min(59, Number(m[2])));
+    return String(h).padStart(2, "0") + ":" + String(mn).padStart(2, "0");
+  }
+
+  async function renderHadithSettings(params) {
+    screenTitle.textContent = MAIN_TITLES.hadith;
+    const pid = (params && params.get("pid")) || (state.devices[0] && state.devices[0].id) || "";
+    if (!pid) {
+      app.innerHTML = `<div class="screen empty">Pick a device first.</div>`;
+      return;
+    }
+    app.innerHTML = `<div class="screen empty">Loading Hadith settings…</div>`;
+    let companion;
+    try {
+      const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion");
+      companion = data.companion || {};
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    const hd = companion.hadith_daily || { count: 1, times: [] };
+    const times = Array.isArray(hd.times) ? hd.times.slice(0, 5) : [];
+    const timeRows = times.map((t, i) => `
+      <div class="field row" data-hd-time="${i}">
+        <input type="time" value="${esc(normHmInput(t) || "08:00")}">
+        <button type="button" class="btn btn-sm btn-secondary" data-rm-time>Remove</button>
+      </div>`).join("");
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Device ${esc(pid)}. Daily Hadith is Pro — uses admin-published Hadith only.</p>
+        <div class="field"><label>How many per day (0–5)</label>
+          <input type="number" id="hd-count" min="0" max="5" value="${esc(String(hd.count ?? 1))}">
+        </div>
+        <div class="field"><label>Reminder times (HH:MM, up to 5)</label>
+          <div id="hd-times">${timeRows}</div>
+          <button type="button" class="btn btn-sm btn-secondary" id="hd-add-time">Add time</button>
+        </div>
+        <button type="button" class="btn btn-primary" id="hd-save">Save</button>
+        <a class="link link-block" href="#/hadith-read?pid=${encodeURIComponent(pid)}">Read today</a>
+        <a class="link link-block" href="#/hadith-read?pid=${encodeURIComponent(pid)}&section=favourites">Favourites</a>
+        <a class="link link-block" href="#/hadith-read?pid=${encodeURIComponent(pid)}&section=history">History</a>
+        <p class="lead" id="hd-status" style="font-size:0.85rem;margin-top:8px"></p>
+        <a class="link link-block" href="#/worship">Back to Worship</a>
+      </div>`;
+    const timesWrap = $("#hd-times");
+    $("#hd-add-time").onclick = () => {
+      const n = timesWrap.querySelectorAll("[data-hd-time]").length;
+      if (n >= 5) return;
+      const div = document.createElement("div");
+      div.className = "field row";
+      div.dataset.hdTime = String(n);
+      div.innerHTML = `<input type="time" value="12:00"><button type="button" class="btn btn-sm btn-secondary" data-rm-time>Remove</button>`;
+      timesWrap.appendChild(div);
+    };
+    timesWrap.addEventListener("click", (e) => {
+      if (e.target && e.target.matches("[data-rm-time]")) e.target.closest("[data-hd-time]").remove();
+    });
+    $("#hd-save").onclick = async () => {
+      const btn = $("#hd-save");
+      setBusy(btn, true, "Saving…");
+      const cnt = Math.max(0, Math.min(5, Number($("#hd-count").value) || 0));
+      const tlist = [];
+      timesWrap.querySelectorAll("input[type=time]").forEach((inp) => {
+        const nt = normHmInput(inp.value);
+        if (nt && !tlist.includes(nt)) tlist.push(nt);
+      });
+      tlist.sort();
+      try {
+        const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion", {
+          method: "PATCH",
+          body: { companion: { hadith_daily: { count: cnt, times: tlist.slice(0, 5) } } },
+        });
+        setBusy(btn, false);
+        $("#hd-status").textContent = data.sent_to_device ? "Saved. Device updates on next check-in." : "Saved.";
+        toast("Hadith settings saved.", "ok");
+      } catch (err) {
+        setBusy(btn, false);
+        toast(err.message, "error");
+      }
+    };
+  }
+
+  async function renderHadithReader(params) {
+    const pid = (params && params.get("pid")) || (state.devices[0] && state.devices[0].id) || "";
+    const section = (params && params.get("section")) || "today";
+    screenTitle.textContent = MAIN_TITLES["hadith-read"];
+    app.innerHTML = `<div class="screen empty">Loading…</div>`;
+  const nav = `<p class="lead">
+      <a class="link" href="#/hadith-read?pid=${encodeURIComponent(pid)}">Today</a> ·
+      <a class="link" href="#/hadith-read?pid=${encodeURIComponent(pid)}&section=favourites">Favourites</a> ·
+      <a class="link" href="#/hadith-read?pid=${encodeURIComponent(pid)}&section=history">History</a>
+    </p>`;
+    if (section === "favourites") {
+      try {
+        const fav = await api("/api/user/hadith/favourites");
+        const nums = fav.numbers || [];
+        if (!nums.length) {
+          app.innerHTML = `<div class="screen">${nav}<p class="empty">No favourites yet.</p>
+            <a class="link link-block" href="#/hadith?pid=${encodeURIComponent(pid)}">Settings</a></div>`;
+          return;
+        }
+        const cards = await Promise.all(nums.map(async (n) => {
+          try {
+            const it = await api("/api/user/hadith/item/" + n);
+            return { n, it };
+          } catch (_) {
+            return { n, it: null };
+          }
+        }));
+        app.innerHTML = `<div class="screen">${nav}
+          ${cards.map(({ n, it }) => it ? `
+            <article class="card"><h2>#${esc(String(n))} ${esc(it.title || "")}</h2>
+              <p>${esc(it.text || "")}</p>
+              <p class="hint">${esc(it.source || "")}</p>
+              <button type="button" class="btn btn-sm btn-secondary" data-unfav="${n}">Unfavourite</button>
+            </article>` : `<article class="card"><p>Hadith #${esc(String(n))} — unavailable</p></article>`).join("")}
+          <a class="link link-block" href="#/worship">Back</a></div>`;
+        app.querySelectorAll("[data-unfav]").forEach((btn) => {
+          btn.onclick = async () => {
+            await api("/api/user/hadith/favourites", { method: "POST", body: { number: Number(btn.dataset.unfav) } });
+            toast("Updated.", "ok");
+            setRoute("hadith-read", new URLSearchParams({ pid, section: "favourites" }));
+          };
+        });
+      } catch (err) {
+        app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      }
+      return;
+    }
+    if (section === "history") {
+      try {
+        const hist = await api("/api/user/hadith/history");
+        const rows = hist.history || [];
+        app.innerHTML = `<div class="screen">${nav}
+          ${rows.length ? rows.map((r) => `
+            <p class="hint">${esc(r.created_at || "")} · #${esc(String(r.number))}${r.product_id ? " · " + esc(r.product_id) : ""}</p>`).join("")
+            : `<p class="empty">No history yet.</p>`}
+          <a class="link link-block" href="#/worship">Back</a></div>`;
+      } catch (err) {
+        app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      }
+      return;
+    }
+    try {
+      const daily = await api("/api/user/hadith/daily?pid=" + encodeURIComponent(pid));
+      if (daily.pro_required) {
+        app.innerHTML = `<div class="screen">${nav}
+          <p class="lead">Pro is required for Daily Hadith on this device.</p>
+          <a class="link link-block" href="#/subscribe?pid=${encodeURIComponent(pid)}">Go Pro</a>
+          <a class="link link-block" href="#/hadith?pid=${encodeURIComponent(pid)}">Settings</a></div>`;
+        return;
+      }
+      const items = daily.items || [];
+      if (!items.length) {
+        app.innerHTML = `<div class="screen">${nav}
+          <p class="empty">No Hadith scheduled today (count is 0 or nothing published yet).</p>
+          <a class="link link-block" href="#/hadith?pid=${encodeURIComponent(pid)}">Settings</a></div>`;
+        return;
+      }
+      const full = await Promise.all(items.map(async (row) => {
+        const it = await api("/api/user/hadith/item/" + row.number);
+        await api("/api/user/hadith/history", { method: "POST", body: { number: row.number, product_id: pid } });
+        return { row, it };
+      }));
+      const favSet = new Set((await api("/api/user/hadith/favourites")).numbers || []);
+      app.innerHTML = `<div class="screen">${nav}
+        <p class="hint">${esc(daily.date || "")} · ${items.length} item(s)</p>
+        ${full.map(({ row, it }) => `
+          <article class="card">
+            <h2>#${esc(String(row.number))} ${esc(it.title || row.title || "")}</h2>
+            <p>${esc(it.text || "")}</p>
+            <p class="hint">${esc(it.source || "")}</p>
+            <button type="button" class="btn btn-sm btn-secondary" data-fav="${row.number}">
+              ${favSet.has(row.number) ? "Unfavourite" : "Favourite"}
+            </button>
+          </article>`).join("")}
+        <a class="link link-block" href="#/worship">Back</a></div>`;
+      app.querySelectorAll("[data-fav]").forEach((btn) => {
+        btn.onclick = async () => {
+          await api("/api/user/hadith/favourites", { method: "POST", body: { number: Number(btn.dataset.fav) } });
+          toast("Updated.", "ok");
+          setRoute("hadith-read", new URLSearchParams({ pid }));
+        };
+      });
+    } catch (err) {
+      if (err.status === 402 || (err.message || "").toLowerCase().includes("pro")) {
+        app.innerHTML = `<div class="screen">${nav}<p class="lead">Pro required.</p>
+          <a class="link link-block" href="#/subscribe?pid=${encodeURIComponent(pid)}">Subscribe</a></div>`;
+        return;
+      }
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+    }
   }
 
   function renderHelp() {

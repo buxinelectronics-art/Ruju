@@ -208,6 +208,29 @@ CREATE TABLE IF NOT EXISTS azkar_meta (
 
 CREATE INDEX IF NOT EXISTS idx_azkar_session ON azkar_items(session, sort_order);
 
+CREATE TABLE IF NOT EXISTS hadith_favourites (
+  user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+  number INT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, number)
+);
+
+CREATE TABLE IF NOT EXISTS hadith_history (
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+  number INT NOT NULL,
+  product_id TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS device_hadith_state (
+  product_id TEXT PRIMARY KEY REFERENCES devices_meta(product_id) ON DELETE CASCADE,
+  seen_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_hadith_history_user ON hadith_history(user_id, created_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_devices_owner ON devices_meta(owner_user_id);
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);

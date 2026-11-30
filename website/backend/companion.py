@@ -77,11 +77,23 @@ def _normalize_admin_defaults(raw: dict) -> dict:
     sal["quiet"] = qs
     out["salawat"] = sal
     if "daily_hadith_count" in raw:
+        cnt = max(0, min(5, int(raw["daily_hadith_count"] or 1)))
         out["hadith_daily"] = _merge(
             dict(out.get("hadith_daily") or DEFAULT_COMPANION["hadith_daily"]),
-            {"count": int(raw["daily_hadith_count"] or 1)},
+            {"count": cnt},
         )
     return out
+
+
+def _normalize_hadith_daily(hd: dict | None) -> dict:
+    try:
+        import hadith_daily_ext as hd_ext
+        return hd_ext.normalize_hadith_daily(hd if isinstance(hd, dict) else None)
+    except Exception:
+        if not isinstance(hd, dict):
+            return dict(DEFAULT_COMPANION["hadith_daily"])
+        cnt = max(0, min(5, int(hd.get("count", 1) or 0)))
+        return {"count": cnt, "times": hd.get("times") or []}
 
 
 def _salawat_play_url(voice: str) -> str:
@@ -149,7 +161,7 @@ def build_payload(pid: str, *, include_days: bool = True) -> dict[str, Any]:
         "adhan_vol": int(c.get("adhan_vol") or 80),
         "salawat": dict(c.get("salawat") or DEFAULT_COMPANION["salawat"]),
         "azkar": c.get("azkar") or DEFAULT_COMPANION["azkar"],
-        "hadith_daily": c.get("hadith_daily") or DEFAULT_COMPANION["hadith_daily"],
+        "hadith_daily": _normalize_hadith_daily(c.get("hadith_daily")),
         "silent_until": int(c.get("silent_until") or 0),
         "start_screen": str(c.get("start_screen") or "home")[:16],
     }
@@ -214,7 +226,18 @@ def build_payload(pid: str, *, include_days: bool = True) -> dict[str, Any]:
         raw = json.dumps(out, separators=(",", ":"), ensure_ascii=True)
     if len(raw.encode()) > MAX_COMPANION_BYTES:
         out.pop("days", None)
+        raw = json.dumps(out, separators=(",", ":"), ensure_ascii=True)
+    if len(raw.encode()) > MAX_COMPANION_BYTES:
         out.pop("azkar", None)
+        raw = json.dumps(out, separators=(",", ":"), ensure_ascii=True)
+    if len(raw.encode()) > MAX_COMPANION_BYTES:
+        sw = out.get("salawat")
+        if isinstance(sw, dict) and "url" in sw:
+            sw = dict(sw)
+            sw.pop("url", None)
+            out["salawat"] = sw
+            raw = json.dumps(out, separators=(",", ":"), ensure_ascii=True)
+    if len(raw.encode()) > MAX_COMPANION_BYTES:
         out.pop("hadith_daily", None)
     return out
 
@@ -228,6 +251,8 @@ def save_companion(pid: str, patch: dict[str, Any], *, actor: str = "user") -> d
     patch = {k: v for k, v in (patch or {}).items()
              if k not in ("companion_version", "updated", "days")}
     merged = _merge(cur, patch)
+    if "hadith_daily" in patch or "hadith_daily" in merged:
+        merged["hadith_daily"] = _normalize_hadith_daily(merged.get("hadith_daily"))
     merged["v"] = 1
     raw = json.dumps(merged, separators=(",", ":"), ensure_ascii=True)
     if len(raw.encode()) > 8000:

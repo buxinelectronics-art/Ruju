@@ -81,7 +81,7 @@
  #define BACKEND_HOST "ruju-zxb0.onrender.com"   // no https://, no slash
  #define PRODUCT_ID   "QP-F25ABFFA"
  #define DEVICE_TOKEN "owDMt4bJ-o9EkX7l37tgMX8nd_7kMt_s8UCP8GDNm80"
- #define FW_VERSION   "7.8"
+ #define FW_VERSION   "7.9"
  #define SALAWAT_FS_PATH "/salawat.mp3"
  #define SALAWAT_MAX_BYTES (150U * 1024U)
  // Default content site (dashboard can override per device). No trailing slash.
@@ -397,6 +397,19 @@ static uint8_t ringBuf[RING_SIZE];
  static uint8_t adhanFiredMask = 0;   // bits 0..4 = Fajr,Dhuhr,Asr,Maghrib,Isha
  static int adhanFiredYday = -1;
  static uint8_t azkarFiredMask = 0;   // bits 0..2 morning, afternoon, night
+ // Daily Hadith (companion Part 4, Pro)
+ static uint8_t hadithDailyCount = 0;
+ static char hadithDailyTimes[5][6];
+ static uint8_t hadithDailyTimeCount = 0;
+ static int hadithDailyFiredYday = -1;
+ static uint8_t hadithDailyFiredMask = 0;
+ static uint64_t hadithDailySeen = 0;
+ static bool hadithDailyIndexWant = false;
+ static bool hadithDailyItemWant = false;
+ static bool hadithDailyGoProOnce = false;
+ static void hadithDailyLoadPrefs();
+ static void hadithDailyMarkFired(uint8_t slot);
+ static void hadithDailyTick();
  static int azkarFiredYday = -1;
  static bool azkarMorningOn = true, azkarAfternoonOn = true, azkarNightOn = true;
  static bool azkarAfterPrayerOn = false, azkarWakingOn = false, azkarSpeak = true;
@@ -2227,6 +2240,35 @@ static int jsonInt(const char* json, const char* key, int fallback) {
      int ac = jsonInt(az, "\"count\"", (int)azkarItemLimit);
      if (ac >= 1 && ac <= 32) azkarItemLimit = (uint8_t)ac;
    }
+   const char* hd = strstr(aiBody, "\"hadith_daily\"");
+   if (hd && hd - aiBody < 2200) {
+     int dc = jsonInt(hd, "\"count\"", (int)hadithDailyCount);
+     if (dc < 0) dc = 0;
+     if (dc > 5) dc = 5;
+     hadithDailyCount = (uint8_t)dc;
+     hadithDailyTimeCount = 0;
+     const char* tarr = strstr(hd, "\"times\"");
+     if (tarr && tarr - hd < 220) {
+       const char* lb = strchr(tarr, '[');
+       if (lb) {
+         const char* p = lb;
+         while (hadithDailyTimeCount < 5) {
+           const char* q1 = strchr(p, '"');
+           if (!q1) break;
+           const char* q2 = strchr(q1 + 1, '"');
+           if (!q2) break;
+           size_t len = (size_t)(q2 - q1 - 1);
+           if (len >= 4 && len < 6) {
+             snprintf(hadithDailyTimes[hadithDailyTimeCount], sizeof(hadithDailyTimes[0]),
+                      "%.*s", (int)len, q1 + 1);
+             hadithDailyTimeCount++;
+           }
+           p = q2 + 1;
+           if (*p == ']') break;
+         }
+       }
+     }
+   }
    companionVer = companionWantVer ? companionWantVer
                                   : (uint32_t)jsonInt(aiBody, "\"companion_version\"", (int)companionVer);
    Preferences cp;
@@ -3374,8 +3416,129 @@ static bool azkarAutoPlay = false;
    hadithCount = hadithIdx = hadithScroll = 0;
    hadithTitle[0] = hadithText[0] = hadithSource[0] = 0;
    hadithLines = 0;
+   hadithDailyIndexWant = false;
+   hadithDailyItemWant = false;
    stopContentAudio();
    proDocRequest("hadith/index.json");
+ }
+
+ static int hadithDailyPickIdx() {
+   if (hadithCount <= 0) return -1;
+   for (int pass = 0; pass < 2; pass++) {
+     for (int i = 0; i < hadithCount; i++) {
+       uint16_t num = hadithNums[i];
+       if (num > 0 && num <= 64) {
+         if (!(hadithDailySeen & (1ULL << (num - 1)))) return i;
+       } else {
+         return i;
+       }
+     }
+     hadithDailySeen = 0;
+   }
+   return 0;
+ }
+
+ static void hadithDailySaveSeen() {
+   Preferences p;
+   p.begin("hd", false);
+   p.putULong64("seen", hadithDailySeen);
+   p.end();
+ }
+
+ static void hadithDailyLoadPrefs() {
+   Preferences p;
+   p.begin("hd", true);
+   hadithDailyFiredYday = p.getInt("fday", -1);
+   hadithDailyFiredMask = p.getUChar("fmask", 0);
+   hadithDailySeen = p.getULong64("seen", 0);
+   p.end();
+ }
+
+ static void hadithDailyMarkFired(uint8_t slot) {
+   time_t nowt = time(nullptr);
+   struct tm lt; localtime_r(&nowt, &lt);
+   if (hadithDailyFiredYday != lt.tm_yday) {
+     hadithDailyFiredYday = lt.tm_yday;
+     hadithDailyFiredMask = 0;
+   }
+   if (slot < 8) hadithDailyFiredMask |= (uint8_t)(1u << slot);
+   Preferences p;
+   p.begin("hd", false);
+   p.putInt("fday", hadithDailyFiredYday);
+   p.putUChar("fmask", hadithDailyFiredMask);
+   p.end();
+ }
+
+ static void hadithDailyOpenIdx(int idx) {
+   if (idx < 0 || idx >= hadithCount) return;
+   hadithIdx = idx;
+   hadithScroll = 0;
+   hadithPhase = LP_LOAD;
+   uint16_t num = hadithNums[idx];
+   if (num > 0 && num <= 64) {
+     hadithDailySeen |= (1ULL << (num - 1));
+     hadithDailySaveSeen();
+   }
+   hadithDailyItemWant = true;
+   hadithLoadItem();
+   if (screen != SCR_HADITH) goScreen(SCR_HADITH);
+   dirty = true;
+ }
+
+ static void hadithDailyBegin() {
+   if (!proCacheValid()) {
+     if (!hadithDailyGoProOnce) {
+       hadithDailyGoProOnce = true;
+       openProGate(PF_HADITH);
+     }
+     return;
+   }
+   if (hadithCount <= 0) {
+     hadithDailyIndexWant = true;
+     proDocRequest("hadith/index.json");
+     return;
+   }
+   int idx = hadithDailyPickIdx();
+   if (idx >= 0) hadithDailyOpenIdx(idx);
+ }
+
+ static void hadithDailyTick() {
+   if (bootPhase != BOOT_DONE) return;
+   if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT || screen == SCR_LINKED) return;
+   if (!timeSynced || !deviceLinked) return;
+   if (hadithDailyCount <= 0) return;
+   if (adhanRun != AR_IDLE || adhanAiBusy()) return;
+   if (screen == SCR_AI && (aiPhase == AI_RECORDING || aiPhase == AI_LISTENED || aiPhase == AI_THINKING)) return;
+   if (salawatPlaying) return;
+   if (session && !contentPlaying) return;
+   if (contentPlaying) return;
+   if (!proCacheValid()) return;
+
+   time_t nowt = time(nullptr);
+   struct tm lt; localtime_r(&nowt, &lt);
+   if (hadithDailyFiredYday != lt.tm_yday) {
+     hadithDailyFiredYday = lt.tm_yday;
+     hadithDailyFiredMask = 0;
+     hadithDailyGoProOnce = false;
+     Preferences p;
+     p.begin("hd", false);
+     p.putInt("fday", hadithDailyFiredYday);
+     p.putUChar("fmask", 0);
+     p.end();
+   }
+   if (hadithDailyTimeCount <= 0) return;
+
+   char nowHm[6];
+   snprintf(nowHm, sizeof(nowHm), "%02d:%02d", lt.tm_hour, lt.tm_min);
+   int maxSlots = hadithDailyTimeCount;
+   if (maxSlots > (int)hadithDailyCount) maxSlots = hadithDailyCount;
+   for (int i = 0; i < maxSlots; i++) {
+     if (hadithDailyFiredMask & (uint8_t)(1u << i)) continue;
+     if (strcmp(nowHm, hadithDailyTimes[i]) != 0) continue;
+     hadithDailyMarkFired((uint8_t)i);
+     hadithDailyBegin();
+     break;
+   }
  }
  
  static void hadithLoadItem() {
@@ -3650,12 +3813,15 @@ static bool azkarAutoPlay = false;
      }
    }
 
-   if (screen == SCR_HADITH) {
+   if (screen == SCR_HADITH || hadithDailyIndexWant || hadithDailyItemWant) {
      if (!ok) {
-       if (err == DOC_PRO) { openProGate(PF_HADITH); return; }
-       hadithPhase = (err == DOC_WIFI) ? LP_ERR : (err == DOC_NOTFOUND ? LP_EMPTY : LP_ERR);
-       status = (err == DOC_WIFI) ? "No Wi-Fi" : (err == DOC_NOTFOUND) ? "Not found" : "Error";
-       dirty = true;
+       if (err == DOC_PRO && !hadithDailyIndexWant && !hadithDailyItemWant) { openProGate(PF_HADITH); return; }
+       hadithDailyIndexWant = hadithDailyItemWant = false;
+       if (screen == SCR_HADITH) {
+         hadithPhase = (err == DOC_WIFI) ? LP_ERR : (err == DOC_NOTFOUND ? LP_EMPTY : LP_ERR);
+         status = (err == DOC_WIFI) ? "No Wi-Fi" : (err == DOC_NOTFOUND) ? "Not found" : "Error";
+         dirty = true;
+       }
        return;
      }
      if (strstr(buf, "\"count\"") && strstr(buf, "\"items\"")) {
@@ -3667,6 +3833,13 @@ static bool azkarAutoPlay = false;
          int num = jsonInt(p, "\"number\"", 0);
          if (num > 0) hadithNums[hadithCount++] = (uint16_t)num;
          p += 8;
+       }
+       if (hadithDailyIndexWant) {
+         hadithDailyIndexWant = false;
+         if (hadithCount <= 0) return;
+         int idx = hadithDailyPickIdx();
+         if (idx >= 0) hadithDailyOpenIdx(idx);
+         return;
        }
        if (hadithCount <= 0) { hadithPhase = LP_EMPTY; dirty = true; return; }
        hadithIdx = 0;
@@ -3681,6 +3854,10 @@ static bool azkarAutoPlay = false;
      jsonFind(buf, "url", itemAudioUrl, sizeof(itemAudioUrl));
      wrapLines(hadithText, hadithLine, 40, &hadithLines);
      hadithPhase = LP_READY;
+     if (hadithDailyItemWant && itemAudioUrl[0] && !contentPlaying && adhanRun == AR_IDLE) {
+       startContentMp3(itemAudioUrl);
+     }
+     hadithDailyItemWant = false;
      dirty = true;
      return;
    }
@@ -5412,6 +5589,7 @@ void setup() {
    timeApplyZone();
    adhanLoadFired();
    azkarLoadFired();
+   hadithDailyLoadPrefs();
    mediaLoadAdhanPrefs();
    {
      Preferences cp;
@@ -5502,6 +5680,7 @@ void loop() {
    adhanTick();
    salawatTick();
    azkarTick();
+   hadithDailyTick();
    contentPollDocs();
 
    static bool mediaBootRefreshDone = false;

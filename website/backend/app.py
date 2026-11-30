@@ -49,9 +49,11 @@ try:
     import user_app
     import admin_ext
     import azkar_ext
+    import hadith_daily_ext
     app.register_blueprint(user_app.bp)
     app.register_blueprint(admin_ext.bp)
     app.register_blueprint(azkar_ext.bp)
+    app.register_blueprint(hadith_daily_ext.bp)
 except Exception as _ext_err:
     import logging as _logging
     _logging.getLogger("ruju").exception("user_app/admin_ext not loaded: %s", _ext_err)
