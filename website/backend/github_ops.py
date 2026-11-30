@@ -180,13 +180,8 @@ def website_docs_stats() -> dict[str, int]:
     return {"docs_bytes": total, "docs_files": files, "songs_bytes": songs}
 
 
-def atomic_update(changes: dict[str, bytes | str | None], message: str) -> str:
-    """One commit: path -> bytes (new), existing blob sha (str), or None (delete)."""
-    if not changes:
-        raise ValueError("no changes")
-    for path in changes:
-        assert_path(path)
-
+def _head_commit_and_tree() -> tuple[str, str, set[str]]:
+    """Return (commit_sha, tree_sha, set of blob paths in that tree)."""
     ref = api("GET", f"git/ref/heads/{GITHUB_BRANCH}")
     if not ref.ok:
         raise RuntimeError("Cannot read branch ref")
@@ -195,18 +190,23 @@ def atomic_update(changes: dict[str, bytes | str | None], message: str) -> str:
     if not commit.ok:
         raise RuntimeError("Cannot read commit")
     base_tree = commit.json()["tree"]["sha"]
+    tree = api("GET", f"git/trees/{base_tree}", params={"recursive": "1"})
+    if not tree.ok:
+        raise RuntimeError("Cannot read tree")
+    # Truncated trees still list top-level only — treat as empty path set for deletes
+    # so we never sha:null a path we did not confirm.
+    paths: set[str] = set()
+    body = tree.json()
+    if not body.get("truncated"):
+        for item in body.get("tree", []) or []:
+            if item.get("type") == "blob" and item.get("path"):
+                paths.add(item["path"])
+    return old_commit, base_tree, paths
 
-    tree_items = []
-    for path, val in changes.items():
-        if val is None:
-            tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
-        elif isinstance(val, str):
-            tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": val})
-        else:
-            sha = create_blob(val)
-            tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": sha})
-            time.sleep(0.05)
 
+def _commit_tree(old_commit: str, base_tree: str, tree_items: list[dict], message: str) -> str:
+    if not tree_items:
+        return old_commit
     tree = api("POST", "git/trees", json={"base_tree": base_tree, "tree": tree_items})
     if not tree.ok:
         raise RuntimeError(f"tree failed ({tree.status_code}): {tree.text[:240]}")
@@ -225,6 +225,43 @@ def atomic_update(changes: dict[str, bytes | str | None], message: str) -> str:
     return sha
 
 
+def atomic_update(changes: dict[str, bytes | str | None], message: str) -> str:
+    """One commit: path -> bytes (new), existing blob sha (str), or None (delete).
+
+    Deleting a path that is not in the base tree causes GitHub 422
+    GitRPC::BadObjectState — skips those deletes. Retries once on that error.
+    """
+    if not changes:
+        raise ValueError("no changes")
+    for path in changes:
+        assert_path(path)
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            old_commit, base_tree, existing = _head_commit_and_tree()
+            tree_items: list[dict] = []
+            for path, val in changes.items():
+                if val is None:
+                    # Only delete blobs that exist in THIS base tree.
+                    if path in existing:
+                        tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
+                elif isinstance(val, str):
+                    tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": val})
+                else:
+                    sha = create_blob(val)
+                    tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": sha})
+                    time.sleep(0.05)
+            return _commit_tree(old_commit, base_tree, tree_items, message)
+        except RuntimeError as ex:
+            last_err = ex
+            if "BadObjectState" in str(ex) and attempt == 0:
+                time.sleep(0.4)
+                continue
+            raise
+    raise last_err or RuntimeError("tree failed")
+
+
 def atomic_replace(prefix: str, files: dict[str, bytes], message: str) -> str:
     """Replace all blobs under prefix with `files` (path -> bytes) in one commit."""
     prefix = assert_path(prefix if prefix.endswith("/") else prefix + "/")
@@ -233,45 +270,31 @@ def atomic_replace(prefix: str, files: dict[str, bytes], message: str) -> str:
         if not path.startswith(prefix):
             raise ValueError("file outside prefix: " + path)
 
-    ref = api("GET", f"git/ref/heads/{GITHUB_BRANCH}")
-    if not ref.ok:
-        raise RuntimeError("Cannot read branch ref")
-    old_commit = ref.json()["object"]["sha"]
-    commit = api("GET", f"git/commits/{old_commit}")
-    if not commit.ok:
-        raise RuntimeError("Cannot read commit")
-    base_tree = commit.json()["tree"]["sha"]
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            old_commit, base_tree, existing = _head_commit_and_tree()
+            old_paths = {p for p in existing if p.startswith(prefix)}
+            new_paths = set(files)
+            tree_items: list[dict] = []
 
-    old_paths = set(list_prefix(prefix))
-    new_paths = set(files)
-    tree_items = []
+            for path, data in files.items():
+                sha = create_blob(data)
+                tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": sha})
+                time.sleep(0.05)
 
-    for path, data in files.items():
-        sha = create_blob(data)
-        tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": sha})
-        time.sleep(0.05)
+            for path in sorted(old_paths - new_paths):
+                # sha:null only for paths confirmed in base_tree (avoids BadObjectState).
+                tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
 
-    for path in sorted(old_paths - new_paths):
-        tree_items.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
-
-    tree = api("POST", "git/trees", json={"base_tree": base_tree, "tree": tree_items})
-    if not tree.ok:
-        raise RuntimeError(f"tree failed ({tree.status_code}): {tree.text[:240]}")
-    new_tree = tree.json()["sha"]
-
-    new_commit = api("POST", "git/commits", json={
-        "message": message,
-        "tree": new_tree,
-        "parents": [old_commit],
-    })
-    if not new_commit.ok:
-        raise RuntimeError(f"commit failed ({new_commit.status_code}): {new_commit.text[:240]}")
-    sha = new_commit.json()["sha"]
-
-    upd = api("PATCH", f"git/refs/heads/{GITHUB_BRANCH}", json={"sha": sha, "force": False})
-    if not upd.ok:
-        raise RuntimeError(f"ref update failed ({upd.status_code}): {upd.text[:240]}")
-    return sha
+            return _commit_tree(old_commit, base_tree, tree_items, message)
+        except RuntimeError as ex:
+            last_err = ex
+            if "BadObjectState" in str(ex) and attempt == 0:
+                time.sleep(0.4)
+                continue
+            raise
+    raise last_err or RuntimeError("tree failed")
 
 
 def looks_like_mp3(data: bytes) -> bool:
