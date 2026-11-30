@@ -888,15 +888,16 @@ def salawat_status():
 
 @app.post("/api/admin/content/salawat")
 def salawat_upload():
+    """Single Salawat clip — fixed id \"salawat\". No Voice ID needed from admin."""
     if (e := need_github()):
         return e
-    vid = str(request.form.get("id") or request.form.get("kind") or "").strip().lower()
-    if not gh.salawat_id_ok(vid):
-        return error("id must be 1-32 chars: a-z, 0-9, _ or -", 400)
+    # Keep one audio only. Accept legacy id/kind but always store as "salawat".
+    vid = "salawat"
     try:
         provider = _audio_provider(request.form)
         idx = gh.load_salawat_index()
-        old_entry = (idx.get("voices") or {}).get(vid)
+        old_voices = dict(idx.get("voices") or {})
+        old_entry = old_voices.get(vid)
         stored = _ingest_audio(
             file_storage=request.files.get("file"),
             link=str(request.form.get("link", "")),
@@ -906,10 +907,27 @@ def salawat_upload():
             max_bytes=SALAWAT_MP3_MAX,
             max_kbps=None,
         )
-        voices = dict(idx.get("voices") or {})
-        voices[vid] = storage.entry_from_stored(stored)
-        idx["voices"] = voices
-        gh.save_salawat_index(idx, f"Add salawat voice {vid}")
+        # Drop any older multi-voice entries so the index stays one clip.
+        removed_others = []
+        for oid, oentry in list(old_voices.items()):
+            if oid == vid:
+                continue
+            removed_others.append((oid, oentry))
+        idx["voices"] = {vid: storage.entry_from_stored(stored)}
+        idx["default"] = vid
+        gh.save_salawat_index(idx, "Set salawat audio")
+        # Best-effort: remove old MP3 blobs from the repo for retired voice ids.
+        if removed_others:
+            changes = {f"website/docs/salawat/{oid}.mp3": None for oid, _ in removed_others}
+            try:
+                gh.atomic_update(changes, "Remove old salawat voices")
+            except Exception:
+                app.logger.exception("salawat old voice file cleanup failed")
+            for _, oentry in removed_others:
+                try:
+                    storage.delete_stored(oentry)
+                except Exception:
+                    app.logger.exception("salawat old voice storage cleanup failed")
     except (StorageError, ValueError) as ex:
         return error(str(ex), 400)
     except Exception as ex:
@@ -983,9 +1001,13 @@ def device_salawat_audio():
     except Exception:
         return error("Salawat unavailable", 503)
     req_id = str(request.args.get("id") or "").strip().lower()
+    voices = idx.get("voices") or {}
     default_id = str(idx.get("default") or "")
-    vid = req_id if req_id and req_id != "default" else default_id
-    if not vid or vid not in (idx.get("voices") or {}):
+    # One clip: prefer explicit id, else default, else fixed "salawat".
+    vid = req_id if req_id and req_id not in ("default",) else default_id
+    if not vid or vid not in voices:
+        vid = "salawat" if "salawat" in voices else (next(iter(voices), "") if voices else "")
+    if not vid or vid not in voices:
         return error("Not found", 404)
     entry = idx["voices"][vid]
     url = _salawat_voice_url(idx, vid)

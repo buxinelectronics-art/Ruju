@@ -199,13 +199,9 @@
 
   <section id="tab-salawat" hidden>
     <div class="box">
-      <b>Salawat voices</b>
-      <p class="hint">Short MP3 clips only (max 150 KB). Nothing is pre-loaded — upload voices here before devices can play Salawat.</p>
+      <b>Salawat</b>
+      <p class="hint">One short MP3 only (max 150 KB). Upload or paste a link — devices play this clip for Salawat reminders.</p>
       <div id="salawatList"></div>
-      <hr>
-      <b>Upload new voice</b>
-      <label class="row"><span>Voice ID</span>
-        <input id="salawatNewId" type="text" maxlength="32" pattern="[a-z][a-z0-9_-]*" placeholder="e.g. short1"></label>
       <div id="salawatUploadBox"></div>
     </div>
     <div class="box">
@@ -970,56 +966,48 @@ async function loadSalawat() {
   const d = await call("/content/salawat");
   const root = $("salawatList");
   root.replaceChildren();
-  if (!d.voices || !d.voices.length) {
-    root.appendChild(el("p", { class: "hint", text: "No voices yet. Upload a short MP3 below." }));
-  }
-  (d.voices || []).forEach(v => {
-    const box = el("div", { class: "box" });
-    box.appendChild(el("b", { text: v.id + (v.default ? " (default)" : "") }));
-    box.appendChild(el("p", { class: "hint", text: v.present
-      ? `${v.source || "?"} · ${fmtBytes(v.size)}`
-      : "Missing file" }));
+  // One clip only — prefer default, else first present voice.
+  const voices = d.voices || [];
+  const v = voices.find((x) => x.default && x.present)
+    || voices.find((x) => x.present)
+    || voices[0]
+    || null;
+  if (!v || !v.present) {
+    root.appendChild(el("p", { class: "hint", text: "No Salawat audio yet. Upload a short MP3 below." }));
+  } else {
+    root.appendChild(el("p", {
+      class: "hint",
+      text: `Current: ${v.source || "?"} · ${fmtBytes(v.size)}`,
+    }));
     if (v.url) {
       const a = el("audio", { controls: "controls", preload: "none" });
       a.src = v.url;
-      box.appendChild(a);
+      root.appendChild(a);
     }
-    if (!v.default && v.present) {
-      const setDef = el("button", { type: "button", text: "Set default" });
-      setDef.onclick = () => run(async () => {
-        await call("/content/salawat/default", "POST", { id: v.id });
-        setMsg("Default salawat: " + v.id, true);
-        await loadSalawat();
-      });
-      box.appendChild(setDef);
-    }
-    const delBtn = el("button", { type: "button", text: "Delete" });
-    delBtn.onclick = () => confirm("Delete voice " + v.id + "?") && run(async () => {
+    const delBtn = el("button", { type: "button", text: "Remove audio" });
+    delBtn.onclick = () => confirm("Remove the Salawat audio?") && run(async () => {
       await call("/content/salawat/" + encodeURIComponent(v.id), "DELETE");
-      setMsg("Deleted " + v.id, true);
+      setMsg("Salawat audio removed.", true);
       await loadSalawat();
     });
-    box.appendChild(delBtn);
-    root.appendChild(box);
-  });
+    root.appendChild(delBtn);
+  }
   const up = $("salawatUploadBox");
   up.replaceChildren();
   const prov = providerSelect();
   const link = el("input", { type: "url", maxlength: "250", placeholder: "Or paste https://…mp3 link" });
   const input = el("input", { type: "file", accept: "audio/mpeg,.mp3" });
-  const btn = el("button", { type: "button", text: "Upload voice" });
+  const btn = el("button", { type: "button", text: "Upload / replace" });
   btn.onclick = () => run(async () => {
-    const id = ($("salawatNewId").value || "").trim().toLowerCase();
-    if (!/^[a-z][a-z0-9_-]{0,31}$/.test(id)) throw new Error("Voice ID: lowercase a-z, then a-z 0-9 _ -");
     const fd = new FormData();
-    fd.append("id", id);
+    fd.append("id", "salawat");
     fd.append("provider", prov.value);
     if (link.value.trim()) fd.append("link", link.value.trim());
     else if (input.files[0]) fd.append("file", input.files[0], input.files[0].name);
     else throw new Error("Choose an MP3 or paste a link");
     await upload("/content/salawat", fd);
-    input.value = ""; link.value = ""; $("salawatNewId").value = "";
-    setMsg("Uploaded " + id, true);
+    input.value = ""; link.value = "";
+    setMsg("Salawat audio saved.", true);
     await loadSalawat();
   });
   up.append(labeled("Storage", prov), labeled("Paste link", link), input, btn);

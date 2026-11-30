@@ -1683,33 +1683,23 @@
     }
     app.innerHTML = `<div class="screen empty">Loading Salawat settings…</div>`;
     let companion;
-    let voices = [];
-    let defaultVoice = "";
     try {
-      const [cData, vData] = await Promise.all([
-        api("/api/user/devices/" + encodeURIComponent(pid) + "/companion"),
-        api("/api/user/salawat/voices"),
-      ]);
+      const cData = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion");
       companion = cData.companion || {};
-      voices = vData.voices || [];
-      defaultVoice = vData.default || "";
     } catch (err) {
       app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
       return;
     }
-    const sw = companion.salawat || { on: 1, every: 10, voice: "default", vol: 70, quiet: [22, 6], days: [1, 1, 1, 1, 1, 1, 1] };
+    const sw = companion.salawat || { on: 1, every: 10, voice: "salawat", vol: 70, quiet: [22, 6], days: [1, 1, 1, 1, 1, 1, 1] };
     const every = Number(sw.every) || 10;
     const preset = SALAWAT_EVERY.includes(every) ? String(every) : "custom";
     const quiet = sw.quiet || [22, 6];
     const days = Array.isArray(sw.days) && sw.days.length >= 7 ? sw.days : [1, 1, 1, 1, 1, 1, 1];
-    const voiceOpts = voices.length
-      ? voices.map((v) => `<option value="${esc(v.id)}" ${(sw.voice === v.id || (!sw.voice && v.default)) ? "selected" : ""}>${esc(v.id)}${v.default ? " (default)" : ""}</option>`).join("")
-      : `<option value="default">Default (upload in Admin)</option>`;
     const dayBoxes = SALAWAT_DAYS.map((label, i) =>
       `<label class="field row"><input type="checkbox" name="day" data-day="${i}" ${days[i] ? "checked" : ""}> ${label}</label>`).join("");
     app.innerHTML = `
       <div class="screen">
-        <p class="lead">Device ${esc(pid)}. Salawat is a free reminder — short clip on a schedule.</p>
+        <p class="lead">Device ${esc(pid)}. Salawat is a free reminder — one short clip on a schedule (upload in Admin).</p>
         <label class="field row"><input type="checkbox" id="sw-on" ${sw.on ? "checked" : ""}> Salawat on</label>
         <div class="field"><label>Interval</label>
           <select id="sw-every-preset">
@@ -1720,9 +1710,6 @@
         <div class="field" id="sw-custom-wrap" style="${preset === "custom" ? "" : "display:none"}">
           <label>Custom minutes (1–180)</label>
           <input type="number" id="sw-every-custom" min="1" max="180" value="${esc(String(every))}">
-        </div>
-        <div class="field"><label>Voice</label>
-          <select id="sw-voice">${voiceOpts}</select>
         </div>
         <div class="field"><label>Volume</label>
           <input type="range" id="sw-vol" min="5" max="100" value="${esc(String(sw.vol || 70))}">
@@ -1755,12 +1742,11 @@
       app.querySelectorAll("[data-day]").forEach((cb) => {
         dayArr.push(cb.checked ? 1 : 0);
       });
-      const voiceVal = $("#sw-voice").value || "default";
       const patch = {
         salawat: {
           on: $("#sw-on").checked ? 1 : 0,
           every: everyMin,
-          voice: voiceVal,
+          voice: "salawat",
           vol: Number(vol.value) || 70,
           quiet: [Number($("#sw-qstart").value), Number($("#sw-qend").value)],
           days: dayArr,
