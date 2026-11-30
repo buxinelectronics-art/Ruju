@@ -524,15 +524,22 @@ def openai(path, **kw):
         return r
     raise AIError(last_err)
 
+def _limit_words(text: str, n: int = 60) -> str:
+    words = (text or "").split()
+    if len(words) <= n:
+        return (text or "").strip()
+    return " ".join(words[:n]).rstrip(".,;:") + "."
+
+
 def chat(text):
     s = data["settings"]
     body = openai("/responses", json={"model": s["chat_model"], "instructions": s["instructions"],
-                                      "input": text, "max_output_tokens": 1200, "store": False}).json()
+                                      "input": text, "max_output_tokens": 120, "store": False}).json()
     answer = "".join(p.get("text", "") for item in body.get("output", []) if item.get("type") == "message"
                      for p in item.get("content", []) if p.get("type") == "output_text").strip()
     if not answer:
         raise AIError("No answer")
-    return answer[:900]
+    return _limit_words(answer, 60)
 
 def tts(text):
     s = data["settings"]
@@ -1156,15 +1163,161 @@ def job_status(jid):
         return error("Unknown job", 404)
     return jsonify(job)
 
+def _pro_content_counts(kind: str) -> dict:
+    out = {"db_items": 0, "db_with_mp3": 0, "pages_items": 0}
+    if app_db and app_db.available():
+        try:
+            row = app_db.execute(
+                "SELECT COUNT(*), COUNT(mp3) FROM pro_content WHERE kind=%s", (kind,), fetch="one",
+            )
+            if row:
+                out["db_items"] = int(row[0] or 0)
+                out["db_with_mp3"] = int(row[1] or 0)
+        except Exception:
+            pass
+    try:
+        if kind == "hadith":
+            idx = gh.load_hadith_index() if gh else {}
+            out["pages_items"] = int((idx or {}).get("count") or 0)
+        elif kind == "qa":
+            idx = gh.load_qa_index() if gh else {}
+            topics = (idx or {}).get("topics") or []
+            out["pages_items"] = sum(int(t.get("count") or 0) for t in topics)
+    except Exception:
+        pass
+    return out
+
+
+def _import_hadith_existing_job(jid):
+    """Copy website/docs/hadith JSON+MP3 into pro_content — no TTS."""
+    try:
+        if not app_db or not app_db.available():
+            raise RuntimeError("DATABASE_URL required")
+        if not gh.configured():
+            raise RuntimeError("Set GITHUB_TOKEN, GITHUB_REPO and GITHUB_BRANCH on Render")
+        raw_idx = gh.get_file_bytes("website/docs/hadith/index.json")
+        if not raw_idx:
+            raise RuntimeError("website/docs/hadith/index.json missing")
+        idx = json.loads(raw_idx.decode("utf-8"))
+        items = idx.get("items") or []
+        total = len(items)
+        _job_set(jid, progress="importing hadith", total=total, done=0)
+        meta = []
+        for i, it in enumerate(items):
+            num = int(it.get("number") or 0)
+            if num <= 0:
+                continue
+            stem = f"{num:03d}"
+            jpath = f"website/docs/hadith/{stem}.json"
+            mpath = f"website/docs/hadith/{stem}.mp3"
+            jraw = gh.get_file_bytes(jpath)
+            if not jraw:
+                continue
+            obj = json.loads(jraw.decode("utf-8"))
+            obj["url"] = f"/api/device/content/hadith/{stem}.mp3"
+            mp3 = gh.get_file_bytes(mpath)
+            body = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
+            app_db.execute(
+                """INSERT INTO pro_content (kind, item_key, json_body, mp3, updated_at)
+                   VALUES ('hadith', %s, %s, %s, NOW())
+                   ON CONFLICT (kind, item_key) DO UPDATE
+                   SET json_body=EXCLUDED.json_body,
+                       mp3=COALESCE(EXCLUDED.mp3, pro_content.mp3),
+                       updated_at=NOW()""",
+                (f"{stem}.json", body, mp3),
+            )
+            meta.append({"number": num, "title": obj.get("title") or it.get("title") or "", "file": stem})
+            _job_set(jid, progress=f"imported {i + 1}/{total}", done=i + 1)
+        version = int(time.time())
+        index = {"version": version, "count": len(meta), "items": meta, "pro": True, "imported": True}
+        app_db.execute(
+            """INSERT INTO pro_content_index (kind, index_json, version, updated_at)
+               VALUES ('hadith', %s, %s, NOW())
+               ON CONFLICT (kind) DO UPDATE
+               SET index_json=EXCLUDED.index_json, version=EXCLUDED.version, updated_at=NOW()""",
+            (json.dumps(index), version),
+        )
+        _job_set(jid, status="done", ok=True, progress="done", done=len(meta),
+                 version=version, imported=len(meta), note="Public Pages files kept — remove only after you verify")
+    except Exception as ex:
+        app.logger.exception("hadith import failed")
+        _job_set(jid, status="error", error=str(ex), progress="failed")
+
+
+def _import_qa_existing_job(jid):
+    """Copy website/docs/qa JSON+MP3 into pro_content — no TTS."""
+    try:
+        if not app_db or not app_db.available():
+            raise RuntimeError("DATABASE_URL required")
+        if not gh.configured():
+            raise RuntimeError("Set GITHUB_TOKEN, GITHUB_REPO and GITHUB_BRANCH on Render")
+        raw_idx = gh.get_file_bytes("website/docs/qa/index.json")
+        if not raw_idx:
+            raise RuntimeError("website/docs/qa/index.json missing")
+        idx = json.loads(raw_idx.decode("utf-8"))
+        topics = idx.get("topics") or []
+        total = sum(int(t.get("count") or 0) for t in topics)
+        _job_set(jid, progress="importing qa", total=max(total, 1), done=0)
+        done = 0
+        out_topics = []
+        for t in topics:
+            tid = str(t.get("id") or "").strip()
+            if not tid:
+                continue
+            count = int(t.get("count") or 0)
+            kept = 0
+            for n in range(1, count + 1):
+                stem = f"{n:03d}"
+                jpath = f"website/docs/qa/{tid}/{stem}.json"
+                mpath = f"website/docs/qa/{tid}/{stem}.mp3"
+                jraw = gh.get_file_bytes(jpath)
+                if not jraw:
+                    continue
+                obj = json.loads(jraw.decode("utf-8"))
+                obj["url"] = f"/api/device/content/qa/{tid}/{stem}.mp3"
+                mp3 = gh.get_file_bytes(mpath)
+                body = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
+                key = f"{tid}/{stem}.json"
+                app_db.execute(
+                    """INSERT INTO pro_content (kind, item_key, json_body, mp3, updated_at)
+                       VALUES ('qa', %s, %s, %s, NOW())
+                       ON CONFLICT (kind, item_key) DO UPDATE
+                       SET json_body=EXCLUDED.json_body,
+                           mp3=COALESCE(EXCLUDED.mp3, pro_content.mp3),
+                           updated_at=NOW()""",
+                    (key, body, mp3),
+                )
+                kept += 1
+                done += 1
+                _job_set(jid, progress=f"imported {done}/{total}", done=done)
+            if kept:
+                out_topics.append({"id": tid, "name": t.get("name") or tid, "count": kept})
+        version = int(time.time())
+        index = {"version": version, "topics": out_topics, "pro": True, "imported": True}
+        app_db.execute(
+            """INSERT INTO pro_content_index (kind, index_json, version, updated_at)
+               VALUES ('qa', %s, %s, NOW())
+               ON CONFLICT (kind) DO UPDATE
+               SET index_json=EXCLUDED.index_json, version=EXCLUDED.version, updated_at=NOW()""",
+            (json.dumps(index), version),
+        )
+        _job_set(jid, status="done", ok=True, progress="done", done=done,
+                 version=version, imported=done, note="Public Pages files kept — remove only after you verify")
+    except Exception as ex:
+        app.logger.exception("qa import failed")
+        _job_set(jid, status="error", error=str(ex), progress="failed")
+
+
 @app.get("/api/admin/hadith")
 def hadith_list():
+    counts = _pro_content_counts("hadith")
     if app_db and app_db.available():
         try:
             row = app_db.execute(
                 "SELECT index_json FROM pro_content_index WHERE kind='hadith'", fetch="one",
             )
             if row:
-                return jsonify(index=json.loads(row[0]))
+                return jsonify(index=json.loads(row[0]), counts=counts)
         except Exception:
             app.logger.exception("hadith index load failed")
     if (e := need_github()):
@@ -1173,7 +1326,19 @@ def hadith_list():
         idx = gh.load_hadith_index()
     except Exception as ex:
         return error(str(ex), 502)
-    return jsonify(index=idx)
+    return jsonify(index=idx, counts=counts)
+
+
+@app.post("/api/admin/hadith/import-existing")
+def hadith_import_existing():
+    """Import existing docs/hadith JSON+MP3 into Neon. No TTS. Does not delete Pages files."""
+    if not app_db or not app_db.available():
+        return error("DATABASE_URL required", 503)
+    if (e := need_github()):
+        return e
+    jid = _job_new("hadith-import")
+    threading.Thread(target=_import_hadith_existing_job, args=(jid,), daemon=True).start()
+    return jsonify(job_id=jid)
 
 @app.post("/api/admin/hadith/preview")
 def hadith_preview():
@@ -1388,13 +1553,14 @@ def hadith_delete():
 
 @app.get("/api/admin/qa")
 def qa_list():
+    counts = _pro_content_counts("qa")
     if app_db and app_db.available():
         try:
             row = app_db.execute(
                 "SELECT index_json FROM pro_content_index WHERE kind='qa'", fetch="one",
             )
             if row:
-                return jsonify(index=json.loads(row[0]))
+                return jsonify(index=json.loads(row[0]), counts=counts)
         except Exception:
             app.logger.exception("qa index load failed")
     if (e := need_github()):
@@ -1403,7 +1569,20 @@ def qa_list():
         idx = gh.load_qa_index()
     except Exception as ex:
         return error(str(ex), 502)
-    return jsonify(index=idx)
+    return jsonify(index=idx, counts=counts)
+
+
+@app.post("/api/admin/qa/import-existing")
+def qa_import_existing():
+    """Import existing docs/qa JSON+MP3 into Neon. No TTS. Does not delete Pages files."""
+    if not app_db or not app_db.available():
+        return error("DATABASE_URL required", 503)
+    if (e := need_github()):
+        return e
+    jid = _job_new("qa-import")
+    threading.Thread(target=_import_qa_existing_job, args=(jid,), daemon=True).start()
+    return jsonify(job_id=jid)
+
 
 @app.post("/api/admin/qa/preview")
 def qa_preview():

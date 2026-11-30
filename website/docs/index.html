@@ -350,9 +350,10 @@
       <input id="hadithFile" type="file" accept=".xlsx">
       <button type="button" id="hadithPreview">Check file</button>
       <button type="button" id="hadithPublish" disabled>Publish</button>
+      <button type="button" id="hadithImportExisting">Import existing content</button>
       <button type="button" id="hadithDelete">Delete live list</button>
       <p id="hadithProg" class="hint"></p>
-      <p class="hint">No row limit — large files save in batches; TTS may take several minutes.</p>
+      <p class="hint">Import copies docs/hadith JSON+MP3 into the DB (no new TTS). Keep Pages files until you verify counts. Publish regenerates TTS.</p>
       <div id="hadithPreviewOut"></div>
     </div>
     <div class="box"><b>Live list</b><div id="hadithLive"></div></div>
@@ -364,9 +365,10 @@
       <input id="qaFile" type="file" accept=".xlsx">
       <button type="button" id="qaPreview">Check file</button>
       <button type="button" id="qaPublish" disabled>Publish</button>
+      <button type="button" id="qaImportExisting">Import existing content</button>
       <button type="button" id="qaDelete">Delete live list</button>
       <p id="qaProg" class="hint"></p>
-      <p class="hint">No row/topic limit — large files save in batches; TTS may take several minutes.</p>
+      <p class="hint">Import copies docs/qa JSON+MP3 into the DB (no new TTS). Keep Pages files until you verify counts.</p>
       <div id="qaPreviewOut"></div>
     </div>
     <div class="box"><b>Live list</b><div id="qaLive"></div></div>
@@ -1285,12 +1287,20 @@ $("hadithDelete").onclick = () => confirm("Delete live Hadith list?") && run(asy
   setMsg("Hadith list cleared.", true);
   await loadHadithLive();
 });
+$("hadithImportExisting").onclick = () => run(async () => {
+  if (!confirm("Import existing docs/hadith JSON+MP3 into the database? No new TTS. Pages files stay until you delete them.")) return;
+  const r = await call("/hadith/import-existing", "POST", {});
+  await pollJob(r.job_id, $("hadithProg"));
+  setMsg("Hadith import finished. Check counts below before removing Pages files.", true);
+  await loadHadithLive();
+});
 async function loadHadithLive() {
   const d = await call("/hadith");
   const box = $("hadithLive");
   box.replaceChildren();
   const idx = d.index || {};
-  box.appendChild(el("p", { text: `version ${idx.version || 0}, count ${idx.count || 0}` }));
+  const c = d.counts || {};
+  box.appendChild(el("p", { text: `DB index count ${idx.count || 0} (v${idx.version || 0}) · DB rows ${c.db_items || 0} · with MP3 ${c.db_with_mp3 || 0} · Pages files ${c.pages_items || 0}` }));
   (idx.items || []).forEach(it => box.appendChild(el("p", { class: "hint", text: `${it.number}. ${it.title || ""}` })));
 }
 
@@ -1322,12 +1332,20 @@ $("qaDelete").onclick = () => confirm("Delete live Q&A list?") && run(async () =
   setMsg("Q&A list cleared.", true);
   await loadQaLive();
 });
+$("qaImportExisting").onclick = () => run(async () => {
+  if (!confirm("Import existing docs/qa JSON+MP3 into the database? No new TTS. Pages files stay until you delete them.")) return;
+  const r = await call("/qa/import-existing", "POST", {});
+  await pollJob(r.job_id, $("qaProg"));
+  setMsg("Q&A import finished. Check counts below before removing Pages files.", true);
+  await loadQaLive();
+});
 async function loadQaLive() {
   const d = await call("/qa");
   const box = $("qaLive");
   box.replaceChildren();
   const idx = d.index || {};
-  box.appendChild(el("p", { text: `version ${idx.version || 0}` }));
+  const c = d.counts || {};
+  box.appendChild(el("p", { text: `DB v${idx.version || 0} · DB rows ${c.db_items || 0} · with MP3 ${c.db_with_mp3 || 0} · Pages items ${c.pages_items || 0}` }));
   (idx.topics || []).forEach(t => box.appendChild(el("p", { class: "hint", text: `${t.name} (${t.id}) — ${t.count}` })));
 }
 

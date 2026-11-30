@@ -79,9 +79,10 @@
 
  // ---- your backend (copy ID and token from the dashboard; do not commit real secrets) ----
  #define BACKEND_HOST "ruju-zxb0.onrender.com"   // no https://, no slash
- #define PRODUCT_ID   "QP-F25ABFFA"
- #define DEVICE_TOKEN "owDMt4bJ-o9EkX7l37tgMX8nd_7kMt_s8UCP8GDNm80"
- #define FW_VERSION   "8.2"
+ // Set from Admin for THIS board — never commit real values to GitHub.
+ #define PRODUCT_ID   "QP-XXXXXXXX"
+ #define DEVICE_TOKEN "PASTE_DEVICE_TOKEN_HERE"
+ #define FW_VERSION   "8.4"
  #define SALAWAT_FS_PATH "/salawat.mp3"
  #define SALAWAT_MAX_BYTES (150U * 1024U)
  // Default content site (dashboard can override per device). No trailing slash.
@@ -141,7 +142,10 @@ static const uint32_t REC_HEAP_KEEP  = 60000;               // leave this much f
 static const size_t   FLAC_BLOCK     = 1024;
 static const uint32_t AI_REPLY_MS    = 60000;              // a sleeping server is slow
 static const uint32_t HELLO_MS       = 300000;             // check in every 5 minutes
- static const uint32_t TLS_HEAP_MIN   = 55000;              // free heap before a TLS handshake
+ // Was 55000 (blocked valid downloads). Gate on free + largest block; Serial logs
+ // host/free/maxblk before each connect — retune from device measurements.
+ static const uint32_t TLS_HEAP_MIN       = 16000;
+ static const uint32_t TLS_HEAP_BLOCK_MIN = 8192;
  static const uint32_t PRO_MAX_AGE_S  = 3UL * 86400UL;      // cached Pro max age (3 days)
  static const uint32_t PRO_POLL_MS    = 15000;              // Pro lock screen re-check
  static const uint32_t CLAIM_POLL_MS  = 5000;               // claim / link check-in
@@ -201,7 +205,7 @@ const uint16_t AYAHS[114] = {
 struct Clip { uint8_t surah; uint16_t ayah; uint8_t reciter; };
 
 enum PState : uint8_t { PS_IDLE, PS_BUFFERING, PS_PLAYING, PS_PAUSED, PS_FINISHED, PS_ERROR };
-enum PError : uint8_t { PE_NONE, PE_NETWORK, PE_WIFI, PE_NOTFOUND };
+enum PError : uint8_t { PE_NONE, PE_NETWORK, PE_WIFI, PE_NOTFOUND, PE_LOWMEM, PE_SERVER };
 
 struct ClipEntry {
   Clip     clip;
@@ -283,7 +287,7 @@ struct Shared {
 };
 
 // ---- other types (kept up here: the Arduino IDE needs them before any function) ----
-enum FetchResult : uint8_t { FR_OK, FR_ABORT, FR_RETRY, FR_NOTFOUND };
+enum FetchResult : uint8_t { FR_OK, FR_ABORT, FR_RETRY, FR_NOTFOUND, FR_LOWMEM, FR_SERVER };
 
 struct Download {
   uint32_t received = 0;     // raw file bytes already taken from the server
@@ -315,12 +319,17 @@ enum BootPhase : uint8_t { BOOT_WIFI, BOOT_BISMILLAH, BOOT_DONE };
  enum MethodId : uint8_t { METH_MWL = 0, METH_ISNA = 1, METH_EGYPT = 2, METH_UMM = 3, METH_KARACHI = 4 };
  enum AsrId : uint8_t { ASR_SHAFI = 0, ASR_HANAFI = 1 };
  enum HighLatId : uint8_t { HL_NONE = 0, HL_MIDNIGHT = 1, HL_ONESEVENTH = 2, HL_ANGLE = 3 };
- enum DocErr : uint8_t { DOC_OK = 0, DOC_WIFI = 1, DOC_NOTFOUND = 2, DOC_BAD = 3, DOC_PRO = 4 };
+ enum DocErr : uint8_t {
+   DOC_OK = 0, DOC_WIFI = 1, DOC_NOTFOUND = 2, DOC_BAD = 3, DOC_PRO = 4,
+   DOC_LOWMEM = 5, DOC_SERVER = 6, DOC_NOCONTENT = 7
+ };
  enum LibPhase : uint8_t { LP_LOAD = 0, LP_READY = 1, LP_EMPTY = 2, LP_ERR = 3 };
 struct KeyEvent { uint8_t key; uint8_t repeat; };   // repeat 0 = fresh press
  enum ProFeat : uint8_t { PF_NONE = 0, PF_AI = 1, PF_HADITH = 2, PF_QA = 3 };
  
  // Cloud / Preferences settings used by Adhan and (later) content screens.
+ // Types must appear before ANY function — Arduino inserts prototypes before the
+ // first function body, so DeviceSettings/KeyEvent/ProFeat must already exist.
  struct DeviceSettings {
    char     contentUrl[96];
    char     timezone[40];
@@ -331,6 +340,17 @@ struct KeyEvent { uint8_t key; uint8_t repeat; };   // repeat 0 = fresh press
    int      volume, reciter; // -1 = leave local value
    uint32_t configVersion;
  };
+ static const char* docErrLabel(uint8_t err) {
+   switch (err) {
+     case DOC_WIFI: return "No Wi-Fi";
+     case DOC_NOTFOUND: return "Not found";
+     case DOC_LOWMEM: return "Low memory";
+     case DOC_SERVER: return "Server error";
+     case DOC_NOCONTENT: return "No content";
+     case DOC_PRO: return "Go Pro";
+     default: return "Error";
+   }
+ }
 
 static Shared sh;
  static DeviceSettings ds;
@@ -387,6 +407,8 @@ static uint8_t ringBuf[RING_SIZE];
  static volatile bool proRequiredFlag = false; // AI/content 402 -> UI lock screen
  static volatile bool claimNeedNow = false;
  static volatile int8_t claimHelloResult = 0; // 0 idle, 1 linked, -1 unlinked, -2 error
+ static uint8_t claimFailReason = 0; // 0 connecting, 1 low mem, 2 no internet, 3 server wake, 4 bad auth
+ static uint8_t netFailReason = 0;   // last TLS/connect fail (same codes 1–3)
  static uint32_t claimLinkedAt = 0;
  static uint32_t claimLastPollMs = 0;
  static void openProGate(ProFeat f);
@@ -485,9 +507,8 @@ static uint8_t ringBuf[RING_SIZE];
  static uint8_t setTop = 0;             // settings scroll
  static uint8_t wifiCmdOp = 0;          // 0 none, 1 switch, 2 add, 3 disconnect
  static char wifiCmdSsid[WIFI_SSID_MAX + 1] = "";
- static char wifiCmdPass[WIFI_PASS_MAX + 1] = "";
  static char wifiPrevSsid[WIFI_SSID_MAX + 1] = "";
- static char wifiPrevPass[WIFI_PASS_MAX + 1] = "";
+ // passwords kept in NVS only (not BSS) — loaded into stack when connecting
  static uint8_t wifiCmdPhase = 0;       // 0 idle, 1 connecting, 2 testing, 3 fallback
  static uint32_t wifiCmdDeadline = 0;
  static uint32_t wifiLastHelloOk = 0;
@@ -606,20 +627,20 @@ static void aiSetOpen(bool open) {
   unlockSh();
 }
 
-// KEY5 pressed on the AI page. false = still busy with the last question.
+// KEY5 pressed on the AI page. Cancels in-flight ask so a new question can start.
 static bool aiTalk() {
   lockSh();
   AiShared& a = sh.ai;
-  bool ok = a.open && !a.busy && !a.recReady &&
-            (a.phase == AI_IDLE || a.phase == AI_ANSWER || a.phase == AI_ERROR);
-  if (ok) {
-    a.gen++;
-    a.phase = AI_RECORDING;
-    a.level = 0;
-    a.recMs = 0;
-  }
+  if (!a.open || a.recReady) { unlockSh(); return false; }
+  // Invalidate network/audio waiters (thinking / speaking) without holding lock long.
+  a.gen++;
+  a.busy = false;
+  a.recReady = false;
+  a.phase = AI_RECORDING;
+  a.level = 0;
+  a.recMs = 0;
   unlockSh();
-  return ok;
+  return true;
 }
 
 static void aiFail(uint32_t gen, const char* msg) {
@@ -768,6 +789,7 @@ static const char* const HOST = "everyayah.com";
 static WiFiClientSecure client;
 static WiFiClientSecure aiClient;        // our backend (certificate verified)
  static bool tlsHeapOk();                 // >= TLS_HEAP_MIN free (stops idle TLS)
+ static void logTlsFail(const char* host, WiFiClientSecure& cl);
 
 // Reserve a slot for a new clip. Waits while all slots are full.
 static bool openClip(uint32_t gen, const Clip& c, uint32_t len) {
@@ -990,7 +1012,7 @@ static bool headerIs(const char* line, const char* name, const char** value) {
      client.stop();
      if (!tlsHeapOk()) {
        lockSh();
-       if (gen == sh.docGen) { sh.docDone = true; sh.docOk = false; sh.docErr = DOC_WIFI; sh.docWant = false; }
+       if (gen == sh.docGen) { sh.docDone = true; sh.docOk = false; sh.docErr = DOC_LOWMEM; sh.docWant = false; }
        unlockSh();
        return;
      }
@@ -1022,8 +1044,10 @@ static bool headerIs(const char* line, const char* name, const char** value) {
        sh.docDone = true;
        sh.docWant = false;
        if (code == 402) { sh.docOk = false; sh.docErr = DOC_PRO; }
-       else if (code == 404) { sh.docOk = false; sh.docErr = DOC_NOTFOUND; }
-       else if (code != 200 || got == 0) { sh.docOk = false; sh.docErr = DOC_BAD; }
+       else if (code == 404) { sh.docOk = false; sh.docErr = DOC_NOCONTENT; }
+       else if (code == 0 && netFailReason == 1) { sh.docOk = false; sh.docErr = DOC_LOWMEM; }
+       else if (code == 0 && WiFi.status() != WL_CONNECTED) { sh.docOk = false; sh.docErr = DOC_WIFI; }
+       else if (code != 200 || got == 0) { sh.docOk = false; sh.docErr = DOC_SERVER; }
        else { sh.docOk = true; sh.docErr = DOC_OK; }
      }
      unlockSh();
@@ -1036,15 +1060,20 @@ static bool headerIs(const char* line, const char* name, const char** value) {
    client.stop();
    if (!tlsHeapOk()) {
      lockSh();
-     if (gen == sh.docGen) { sh.docDone = true; sh.docOk = false; sh.docErr = DOC_WIFI; sh.docWant = false; }
+     if (gen == sh.docGen) { sh.docDone = true; sh.docOk = false; sh.docErr = DOC_LOWMEM; sh.docWant = false; }
      unlockSh();
      return;
    }
    client.useBuiltinCACertBundle();
    client.setHandshakeTimeout(12);
+   LOGF("TLS connect host=%s free=%u maxblk=%u path=%.40s\n", contentHost,
+        (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), reqPath);
    if (!client.connect(contentHost, 443, 8000)) {
+     logTlsFail(contentHost, client);
+     uint8_t derr = (WiFi.status() != WL_CONNECTED) ? DOC_WIFI
+                  : (netFailReason == 1 ? DOC_LOWMEM : DOC_SERVER);
      lockSh();
-     if (gen == sh.docGen) { sh.docDone = true; sh.docOk = false; sh.docErr = DOC_WIFI; sh.docWant = false; }
+     if (gen == sh.docGen) { sh.docDone = true; sh.docOk = false; sh.docErr = derr; sh.docWant = false; }
      unlockSh();
      return;
    }
@@ -1099,8 +1128,8 @@ static bool headerIs(const char* line, const char* name, const char** value) {
    if (gen == sh.docGen) {
      sh.docDone = true;
      sh.docWant = false;
-     if (code == 404) { sh.docOk = false; sh.docErr = DOC_NOTFOUND; }
-     else if (code != 200 || got == 0) { sh.docOk = false; sh.docErr = DOC_BAD; }
+     if (code == 404) { sh.docOk = false; sh.docErr = DOC_NOCONTENT; }
+     else if (code != 200 || got == 0) { sh.docOk = false; sh.docErr = DOC_SERVER; }
      else { sh.docOk = true; sh.docErr = DOC_OK; }
    }
    unlockSh();
@@ -1218,12 +1247,16 @@ static FetchResult fetchOnce(uint32_t gen, const Clip& c, Download& dl) {
      if (absContent) needNew = true;
      if (needNew) {
        cl.stop();
-       if (!tlsHeapOk()) return FR_RETRY;
+       if (!tlsHeapOk()) return FR_LOWMEM;
        if (voice || content || backendContent) cl.useBuiltinCACertBundle(); else cl.setInsecure();
        cl.setHandshakeTimeout(12);
+       LOGF("TLS connect host=%s free=%u maxblk=%u\n", hostBuf,
+            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
        if (!cl.connect(hostBuf, 443, 8000)) {
-         LOGF("connect failed, heap=%u\n", (unsigned)ESP.getFreeHeap());
-         return FR_RETRY;
+         logTlsFail(hostBuf, cl);
+         if (WiFi.status() != WL_CONNECTED) return FR_RETRY;
+         if (netFailReason == 1) return FR_LOWMEM;
+         return FR_SERVER;
        }
      }
      if (stale(gen)) return FR_ABORT;
@@ -1380,6 +1413,8 @@ static PError fetchClip(uint32_t gen, const Clip& c, bool& aborted) {
 
     if (r == FR_ABORT) { aborted = true; return PE_NONE; }
     if (r == FR_NOTFOUND) { closeClip(gen); return PE_NOTFOUND; }
+    if (r == FR_LOWMEM) { closeClip(gen); return PE_LOWMEM; }
+    if (r == FR_SERVER) { closeClip(gen); return PE_SERVER; }
     if (r == FR_OK) {
       if (!dl.headDone && dl.headLen > 0 && !ringPush(gen, dl.head, dl.headLen)) { aborted = true; return PE_NONE; }
       closeClip(gen);
@@ -1520,16 +1555,31 @@ static bool aiSend(uint32_t gen, const void* data, size_t len) {
 
  static bool tlsHeapOk() {
    uint32_t h = ESP.getFreeHeap();
+   uint32_t blk = ESP.getMaxAllocHeap();
    if (h < heapMinEver) heapMinEver = h;
-   if (h >= TLS_HEAP_MIN) return true;
+   LOGF("TLS check: free=%u maxblk=%u minEver=%u need=%u/%u\n",
+        (unsigned)h, (unsigned)blk, (unsigned)heapMinEver,
+        (unsigned)TLS_HEAP_MIN, (unsigned)TLS_HEAP_BLOCK_MIN);
+   if (h >= TLS_HEAP_MIN && blk >= TLS_HEAP_BLOCK_MIN) return true;
    client.stop();
    aiClient.stop();
-   vTaskDelay(pdMS_TO_TICKS(20));
+   vTaskDelay(pdMS_TO_TICKS(30));
    h = ESP.getFreeHeap();
+   blk = ESP.getMaxAllocHeap();
    if (h < heapMinEver) heapMinEver = h;
-   if (h >= TLS_HEAP_MIN) return true;
-   LOGF("TLS heap low: %u\n", (unsigned)h);
+   LOGF("TLS check retry: free=%u maxblk=%u\n", (unsigned)h, (unsigned)blk);
+   if (h >= TLS_HEAP_MIN && blk >= TLS_HEAP_BLOCK_MIN) return true;
+   netFailReason = 1;  // Low memory
+   LOGF("TLS heap blocked: free=%u maxblk=%u\n", (unsigned)h, (unsigned)blk);
    return false;
+ }
+
+ static void logTlsFail(const char* host, WiFiClientSecure& cl) {
+   char errBuf[96] = "";
+   int err = cl.lastError(errBuf, sizeof(errBuf));
+   LOGF("TLS fail host=%s free=%u maxblk=%u wifi=%d err=%d %s\n",
+        host ? host : "?", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+        (int)WiFi.status(), err, errBuf);
  }
  
  static bool aiConnect(uint32_t gen) {
@@ -1538,11 +1588,16 @@ static bool aiSend(uint32_t gen, const void* data, size_t len) {
     aiClient.stop();
     aiClient.useBuiltinCACertBundle();
    aiClient.setHandshakeTimeout(20);          // Render free tier can be slow to wake
+   LOGF("TLS connect host=%s free=%u maxblk=%u\n", BACKEND_HOST,
+        (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
    if (!aiClient.connect(BACKEND_HOST, 443, 20000)) {
-      LOGF("backend connect failed, heap=%u\n", (unsigned)ESP.getFreeHeap());
+      logTlsFail(BACKEND_HOST, aiClient);
+      if (WiFi.status() != WL_CONNECTED) netFailReason = 2;
+      else netFailReason = 3;  // likely cold start / wake
       return false;
     }
    if (aiStale(gen)) { aiClient.stop(); return false; }
+   netFailReason = 0;
    return true;
   }
  
@@ -1672,17 +1727,20 @@ static void aiAnswerQuestion(uint32_t gen) {
   client.stop();                               // free the player's connection memory
   aiClient.stop();
   lockSh();
-  if (gen == sh.ai.gen) { sh.ai.question[0] = 0; sh.ai.phase = AI_THINKING; }
+  if (gen == sh.ai.gen) { sh.ai.question[0] = 0; sh.ai.phase = AI_THINKING; sh.ai.busy = true; }
   unlockSh();
+  vTaskDelay(pdMS_TO_TICKS(10));               // let UI/button task run
 
   int code = aiAskOnce(gen);
+  if (aiStale(gen)) { lockSh(); if (gen == sh.ai.gen) sh.ai.busy = false; unlockSh(); return; }
   if (code < 0 && !aiStale(gen)) {             // never reached the server: try once more
     aiClient.stop();
     vTaskDelay(pdMS_TO_TICKS(600));
     code = aiAskOnce(gen);
   }
-  if (aiStale(gen)) return;
+  if (aiStale(gen)) { lockSh(); if (gen == sh.ai.gen) sh.ai.busy = false; unlockSh(); return; }
   recFree();                                   // the player needs this memory next
+  lockSh(); if (gen == sh.ai.gen) sh.ai.busy = false; unlockSh();
   if (code != 200) { aiHttpError(gen, code < 0 ? 0 : code); return; }
 
   static char raw[1600], question[240], answer[1200];
@@ -3046,12 +3104,30 @@ static void helloStep() {
   aiClient.stop();
   last = millis();
   if (code != 200) {
-    LOGF("hello failed: %d\n", code);
-    if (WiFi.status() == WL_CONNECTED) wifiNetStatus = 1;
+    LOGF("hello failed: %d netFail=%u wifi=%d free=%u maxblk=%u\n",
+         code, (unsigned)netFailReason, (int)WiFi.status(),
+         (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+    if (code == 401 || code == 403) {
+      claimFailReason = 4;                     // Wrong device ID/token
+    } else if (netFailReason == 1) {
+      claimFailReason = 1;                     // Low memory
+    } else if (WiFi.status() != WL_CONNECTED || netFailReason == 2) {
+      claimFailReason = 2;                     // No internet
+      wifiNetStatus = 0;
+    } else if (netFailReason == 3 || code == 0 || code == 502 || code == 503 || code == 504) {
+      claimFailReason = 3;                     // Server waking up (Render cold start)
+      wifiNetStatus = 1;
+    } else {
+      claimFailReason = 3;
+      wifiNetStatus = 1;
+    }
     if (!deviceLinked) claimHelloResult = -2;
     wait = deviceLinked ? 60000UL : CLAIM_POLL_MS;
+    dirty = true;
     return;
   }
+  claimFailReason = 0;
+  netFailReason = 0;
   wifiNetStatus = 2;
   wifiLastHelloOk = millis();
   wifiFailMsg[0] = 0;
@@ -3969,9 +4045,13 @@ static void wifiCmdTick() {
     return;
   }
   if (wifiCmdPhase == 3) {
-    // Restore previous working network if any.
+    // Restore previous working network if any (password from NVS stash, not BSS).
     if (wifiPrevSsid[0]) {
-      wifiConnectCreds(wifiPrevSsid, wifiPrevPass, 15000);
+      char prevPass[WIFI_PASS_MAX + 1] = "";
+      Preferences p; p.begin("wifi", true);
+      snprintf(prevPass, sizeof(prevPass), "%s", p.getString("prevp", "").c_str());
+      p.end();
+      wifiConnectCreds(wifiPrevSsid, prevPass, 15000);
       wifiProbeInternet();
       snprintf(wifiFailMsg, sizeof(wifiFailMsg), "Reverted Wi-Fi");
     } else {
@@ -3986,25 +4066,26 @@ static void wifiCmdTick() {
 static void wifiStartCmd(uint8_t op, const char* ssid, const char* pass) {
   if (op == 3) { wifiDisconnectKeepLink(); return; }
   wifiCmdOp = op;
-  wifiPrevSsid[0] = wifiPrevPass[0] = 0;
+  wifiPrevSsid[0] = 0;
+  char usePass[WIFI_PASS_MAX + 1] = "";
+  if (pass && pass[0]) snprintf(usePass, sizeof(usePass), "%s", pass);
   if (WiFi.status() == WL_CONNECTED) {
     String cur = WiFi.SSID();
     if (cur.length()) {
       snprintf(wifiPrevSsid, sizeof(wifiPrevSsid), "%s", cur.c_str());
-      Preferences p; p.begin("wifi", true);
-      snprintf(wifiPrevPass, sizeof(wifiPrevPass), "%s", p.getString("pass", "").c_str());
+      Preferences p; p.begin("wifi", false);
+      String curPass = p.getString("pass", "");
+      p.putString("prevp", curPass);
       p.end();
     }
   }
   snprintf(wifiCmdSsid, sizeof(wifiCmdSsid), "%s", ssid ? ssid : "");
-  snprintf(wifiCmdPass, sizeof(wifiCmdPass), "%s", pass ? pass : "");
-  if (op == 1 && !wifiCmdPass[0]) {
-    // switch to saved: look up password
+  if (op == 1 && !usePass[0]) {
     char ss[WIFI_SSID_MAX + 1], pw[WIFI_PASS_MAX + 1];
     uint8_t n = wifiSavedCount();
     for (uint8_t i = 0; i < n; i++) {
       if (wifiSavedGet(i, ss, sizeof(ss), pw, sizeof(pw)) && !strcmp(ss, wifiCmdSsid)) {
-        snprintf(wifiCmdPass, sizeof(wifiCmdPass), "%s", pw);
+        snprintf(usePass, sizeof(usePass), "%s", pw);
         break;
       }
     }
@@ -4014,7 +4095,7 @@ static void wifiStartCmd(uint8_t op, const char* ssid, const char* pass) {
   WiFi.setAutoReconnect(true);
   WiFi.disconnect(false, false);
   delay(40);
-  WiFi.begin(wifiCmdSsid, wifiCmdPass);
+  WiFi.begin(wifiCmdSsid, usePass);
   wifiCmdPhase = 1;
   wifiCmdDeadline = millis() + 20000UL;
   dirty = true;
@@ -4866,8 +4947,8 @@ static bool azkarTriedPublic = false;
  
    if (screen == SCR_AZKAR) {
      if (!ok) {
-       azkarPhase = (err == DOC_WIFI) ? LP_ERR : (err == DOC_NOTFOUND ? LP_EMPTY : LP_ERR);
-       status = (err == DOC_WIFI) ? "No Wi-Fi" : (err == DOC_NOTFOUND) ? "Empty" : "Error";
+       azkarPhase = (err == DOC_NOCONTENT || err == DOC_NOTFOUND) ? LP_EMPTY : LP_ERR;
+       status = docErrLabel(err);
        dirty = true;
        return;
      }
@@ -4924,8 +5005,8 @@ static bool azkarTriedPublic = false;
          docRequest("ayah/today.json");
          return;
        }
-       dcPhase = (err == DOC_WIFI) ? LP_ERR : LP_EMPTY;
-       status = (err == DOC_WIFI) ? "No Wi-Fi" : "Add in Admin";
+       dcPhase = (err == DOC_NOCONTENT || err == DOC_NOTFOUND) ? LP_EMPTY : LP_ERR;
+       status = docErrLabel(err);
        dirty = true;
        return;
      }
@@ -4968,8 +5049,8 @@ static bool azkarTriedPublic = false;
        if (err == DOC_PRO && !hadithDailyIndexWant && !hadithDailyItemWant) { openProGate(PF_HADITH); return; }
        hadithDailyIndexWant = hadithDailyItemWant = false;
        if (screen == SCR_HADITH) {
-         hadithPhase = (err == DOC_WIFI) ? LP_ERR : (err == DOC_NOTFOUND ? LP_EMPTY : LP_ERR);
-         status = (err == DOC_WIFI) ? "No Wi-Fi" : (err == DOC_NOTFOUND) ? "Not found" : "Error";
+         hadithPhase = (err == DOC_NOCONTENT || err == DOC_NOTFOUND) ? LP_EMPTY : LP_ERR;
+         status = docErrLabel(err);
          dirty = true;
        }
        return;
@@ -5015,8 +5096,8 @@ static bool azkarTriedPublic = false;
    if (screen == SCR_QA) {
      if (!ok) {
        if (err == DOC_PRO) { openProGate(PF_QA); return; }
-       qaPhase = (err == DOC_WIFI) ? LP_ERR : (err == DOC_NOTFOUND ? LP_EMPTY : LP_ERR);
-       status = (err == DOC_WIFI) ? "No Wi-Fi" : (err == DOC_NOTFOUND) ? "Not found" : "Error";
+       qaPhase = (err == DOC_NOCONTENT || err == DOC_NOTFOUND) ? LP_EMPTY : LP_ERR;
+       status = docErrLabel(err);
        dirty = true;
        return;
      }
@@ -5055,8 +5136,8 @@ static bool azkarTriedPublic = false;
  
    if (screen == SCR_SONGS) {
      if (!ok) {
-       songPhase = (err == DOC_WIFI) ? LP_ERR : (err == DOC_NOTFOUND ? LP_EMPTY : LP_ERR);
-       status = (err == DOC_WIFI) ? "No Wi-Fi" : (err == DOC_NOTFOUND) ? "Not found" : "Error";
+       songPhase = (err == DOC_NOCONTENT || err == DOC_NOTFOUND) ? LP_EMPTY : LP_ERR;
+       status = docErrLabel(err);
        dirty = true;
        return;
      }
@@ -5149,6 +5230,16 @@ static bool azkarTriedPublic = false;
    drawFooter("<Back", "OK Check", nullptr);
  }
  
+ static const char* claimFailLabel() {
+   switch (claimFailReason) {
+     case 1: return "Low memory";
+     case 2: return "No internet";
+     case 3: return "Server waking up";
+     case 4: return "Wrong ID/token";
+     default: return "Connecting...";
+   }
+ }
+
  void drawClaim() {
    u8g2.setFont(u8g2_font_6x10_tr);
    txtC(0, "Scan to connect");
@@ -5161,17 +5252,21 @@ static bool azkarTriedPublic = false;
      char line[20];
      snprintf(line, sizeof(line), "Code %s", claimCode);
      txtC(46, line);
+   } else if (claimFailReason) {
+     txtC(46, claimFailLabel());
    } else {
      txtC(46, "Waiting...");
    }
-   drawFooter(nullptr, "OK Check", nullptr);
+   drawFooter("4 Wi-Fi", "OK Check", nullptr);
  }
  
  void drawClaimWait() {
    u8g2.setFont(u8g2_font_6x10_tr);
-   txtC(22, "Please wait");
-   txtC(36, "Connecting...");
-   drawFooter(nullptr, "OK Retry", nullptr);
+   txtC(16, "Please wait");
+   txtC(30, claimFailLabel());
+   u8g2.setFont(u8g2_font_5x7_tr);
+   txtC(42, "4 = Wi-Fi setup");
+   drawFooter("4 Wi-Fi", "OK Retry", nullptr);
  }
  
  void drawLinked() {
@@ -5221,7 +5316,7 @@ static bool azkarTriedPublic = false;
    drawProQr(url);
    u8g2.setFont(u8g2_font_5x7_tr);
    txtC(46, deviceLinked ? "Subscribe" : (claimCode[0] ? claimCode : ""));
-   drawFooter("<Back", nullptr, nullptr);
+   drawFooter("4 Wi-Fi", "OK Back", nullptr);
  }
  
  void drawAzkar() {
@@ -6541,7 +6636,11 @@ void pollPlayer() {
     surah = s.clip.surah;                 // OK retries from the ayah that failed
     ayah = s.clip.ayah;
      }
-     msg = (s.error == PE_WIFI) ? "No Wi-Fi" : (s.error == PE_NOTFOUND) ? "Not found" : "Network error";
+     if (s.error == PE_WIFI) msg = "No Wi-Fi";
+     else if (s.error == PE_NOTFOUND) msg = "Not found";
+     else if (s.error == PE_LOWMEM) msg = "Low memory";
+     else if (s.error == PE_SERVER) msg = "Server error";
+     else msg = "Network error";
     dirty = true;
   } else {
      if (s.clip.surah >= 1 && s.clip.surah <= 114 &&
@@ -6615,13 +6714,17 @@ void handleKey(const KeyEvent& ev) {
   }
  
    if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT) {
+     if (k == KEY4) {
+       runWifiSetup(wifiSavedCount() > 0);     // never returns — escape hatch
+     }
      if (k == KEY3) {
+       claimFailReason = 0;
        claimNeedNow = true;
        claimLastPollMs = millis();
        if (screen == SCR_CLAIM_WAIT) goScreen(SCR_CLAIM);
        dirty = true;
      }
-     return;                                   // menu locked
+     return;                                   // menu locked except KEY4 Wi-Fi
    }
    if (screen == SCR_LINKED) return;
 
@@ -6634,6 +6737,12 @@ void handleKey(const KeyEvent& ev) {
      return;                                   // ignore KEY5 / nav on lock screen
    }
  
+   if (screen == SCR_DEVQR) {
+     if (k == KEY4) runWifiSetup(wifiSavedCount() > 0);  // never returns
+     if (k == KEY3) { goBack(); return; }
+     return;
+   }
+
    if (screen == SCR_DEVINFO) {
      if (k == KEY4) { goBack(); return; }
      if (k == KEY5) { goScreen(SCR_DEVQR); return; }
@@ -6665,12 +6774,22 @@ void handleKey(const KeyEvent& ev) {
      }
      return;
    }
-   if (screen == SCR_DEVQR) {
-     if (k == KEY4) { goBack(); return; }
-     return;
-   }
-
-  if (k == KEY4) { goBack(); return; }
+  if (k == KEY4) {
+    // Always responsive: stop voice and leave AI immediately (even while thinking).
+    if (screen == SCR_AI) {
+      playerStop();
+      lockSh();
+      sh.ai.gen++;
+      sh.ai.busy = false;
+      sh.ai.recReady = false;
+      sh.ai.phase = AI_IDLE;
+      sh.ai.open = false;
+      unlockSh();
+      aiClient.stop();
+    }
+    goBack();
+    return;
+  }
   if (k == KEY5) {
      if (!requireLinkedOrClaim()) return;
      if (adhanAlert) {                         // clear Adhan so AI does not overlap
@@ -6680,8 +6799,9 @@ void handleKey(const KeyEvent& ev) {
        adhanWhich = -1;
      }
     if (screen != SCR_AI) openAI();            // 1st press: open the page
-    else {                                     // on the page: hold to speak
-      playerStop();                            // silence a spoken answer
+    else {                                     // on the page: new question (cancels thinking/speaking)
+      playerStop();
+      aiClient.stop();                         // free TLS so cancel is fast
       if (aiTalk()) pollAI();
     }
     dirty = true;
