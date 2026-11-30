@@ -56,6 +56,8 @@ DEFAULT_COMPANION: dict[str, Any] = {
         "silent_until": 0,
     },
     "quran": {"sleep_min": 0, "goal_ayahs": 0, "memo_repeat": 1},
+    "light": 1,
+    "light_ts": 0,
     "ui": {
         "start": "home",
         "menu": ["quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar", "settings"],
@@ -328,6 +330,8 @@ def build_payload(pid: str, *, include_days: bool = True) -> dict[str, Any]:
         "quran": _normalize_quran_block(
             c.get("quran") if isinstance(c.get("quran"), dict) else None,
         ),
+        "light": 1 if int(c.get("light") if c.get("light") is not None else 1) else 0,
+        "light_ts": int(c.get("light_ts") or 0),
         "ui": _normalize_ui_block(
             c.get("ui") if isinstance(c.get("ui"), dict) else None,
             legacy_start=str(c.get("start_screen") or "home"),
@@ -431,6 +435,8 @@ def enrich_app_payload(pid: str, payload: dict[str, Any]) -> dict[str, Any]:
         out["ui"] = _merge(out["ui"], ui)
     else:
         out["ui"] = ui
+    out["light"] = 1 if int(raw.get("light") if raw.get("light") is not None else out.get("light", 1)) else 0
+    out["light_ts"] = int(raw.get("light_ts") or out.get("light_ts") or 0)
     return out
 
 
@@ -442,6 +448,10 @@ def save_companion(pid: str, patch: dict[str, Any], *, actor: str = "user") -> d
     # Strip server-only fields from client patch
     patch = {k: v for k, v in (patch or {}).items()
              if k not in ("companion_version", "updated", "days")}
+    if "light" in patch:
+        patch["light"] = 1 if patch.get("light") else 0
+        if "light_ts" not in patch:
+            patch["light_ts"] = int(time.time())
     merged = _merge(cur, patch)
     if "hadith_daily" in patch or "hadith_daily" in merged:
         merged["hadith_daily"] = _normalize_hadith_daily(merged.get("hadith_daily"))

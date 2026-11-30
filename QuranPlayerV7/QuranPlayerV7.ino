@@ -81,7 +81,7 @@
  #define BACKEND_HOST "ruju-zxb0.onrender.com"   // no https://, no slash
  #define PRODUCT_ID   "QP-F25ABFFA"
  #define DEVICE_TOKEN "owDMt4bJ-o9EkX7l37tgMX8nd_7kMt_s8UCP8GDNm80"
- #define FW_VERSION   "8.1"
+ #define FW_VERSION   "8.2"
  #define SALAWAT_FS_PATH "/salawat.mp3"
  #define SALAWAT_MAX_BYTES (150U * 1024U)
  // Default content site (dashboard can override per device). No trailing slash.
@@ -95,9 +95,12 @@
 #define I2S_DOUT 21
 #define MIC_DIN  10            // INMP441 SD
 #define MIC_SHIFT 13           // mic loudness: 12 = louder, 14 = quieter
-#define LED_PIN  9             // status LED: solid ON idle, slow breathe while playing
+#define LED_PIN  9             // status LED (active-HIGH): solid ON idle, breathe while playing
 #define LED_PWM_FREQ 5000
-#define LED_PWM_RES  8         // 0..255
+#define LED_PWM_RES  8         // 0..255; GPIO9 is a boot strap — configure after delay
+#define WIFI_SAVED_MAX 5
+#define WIFI_SSID_MAX  32
+#define WIFI_PASS_MAX  64
 
 #if ARDUINO_USB_CDC_ON_BOOT
   #define LOGF(...) Serial.printf(__VA_ARGS__)
@@ -302,8 +305,8 @@ struct Download {
    SCR_ADHAN = 5, SCR_HURUF = 6, SCR_HADITH = 7, SCR_QA = 8, SCR_SONGS = 9,
    SCR_PRO = 10, SCR_CLAIM = 11, SCR_CLAIM_WAIT = 12, SCR_LINKED = 13,
    SCR_DEVINFO = 14, SCR_DEVQR = 15, SCR_AZKAR = 16, SCR_TASBIH = 17,
-   SCR_AYAH = 18, SCR_DUA = 19, SCR_NAMES = 20
- };
+   SCR_AYAH = 18, SCR_DUA = 19, SCR_NAMES = 20, SCR_WIFI = 21, SCR_WIFI_SAVED = 22
+};
 enum PlayMode : uint8_t { MODE_SURAH = 0, MODE_AYAH = 1 };
 enum BootPhase : uint8_t { BOOT_WIFI, BOOT_BISMILLAH, BOOT_DONE };
  enum PrayerId : uint8_t {
@@ -470,6 +473,41 @@ static uint8_t ringBuf[RING_SIZE];
  static void homeToastShow(const char* msg, uint32_t ms);
  static void companionParseFeatures(const char* body);
  static void companionParseQuran(const char* body);
+ // Wi-Fi control + status LED (GPIO9 active-HIGH)
+ static bool lightOn = true;
+ static uint32_t lightTs = 0;
+ static bool ledReady = false;
+ static bool wifiHold = false;          // disconnected: do not auto-rejoin
+ static uint8_t wifiNetStatus = 0;      // 0 not connected, 1 no internet, 2 online
+ static char wifiFailMsg[28] = "";
+ static uint8_t wifiMenuSel = 0;
+ static uint8_t wifiSavedSel = 0;
+ static uint8_t setTop = 0;             // settings scroll
+ static uint8_t wifiCmdOp = 0;          // 0 none, 1 switch, 2 add, 3 disconnect
+ static char wifiCmdSsid[WIFI_SSID_MAX + 1] = "";
+ static char wifiCmdPass[WIFI_PASS_MAX + 1] = "";
+ static char wifiPrevSsid[WIFI_SSID_MAX + 1] = "";
+ static char wifiPrevPass[WIFI_PASS_MAX + 1] = "";
+ static uint8_t wifiCmdPhase = 0;       // 0 idle, 1 connecting, 2 testing, 3 fallback
+ static uint32_t wifiCmdDeadline = 0;
+ static uint32_t wifiLastHelloOk = 0;
+ static void lightLoadPrefs();
+ static void lightSavePrefs();
+ static void lightApply();
+ static void wifiLoadHold();
+ static void wifiSetHold(bool hold);
+ static void wifiUpsertSaved(const char* ssid, const char* pass);
+ static uint8_t wifiSavedCount();
+ static bool wifiSavedGet(uint8_t i, char* ssid, size_t sn, char* pass, size_t pn);
+ static void wifiSavedForget(uint8_t i);
+ static bool wifiConnectCreds(const char* ssid, const char* pass, uint32_t waitMs);
+ static bool wifiProbeInternet();
+ static void wifiDisconnectKeepLink();
+ static void wifiTrySavedFallback();
+ static void wifiCmdTick();
+ static void wifiStartCmd(uint8_t op, const char* ssid, const char* pass);
+ static void wifiApplyHelloCmd(const char* body);
+ static void lightApplyHello(const char* body);
  // Early file-scope state used by Part 6/7 helpers (defined before UI section).
  bool dirty = true;
  bool session = false;
@@ -2940,6 +2978,7 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    silentUntil = (uint32_t)jsonInt(aiBody, "\"silent_until\"", (int)silentUntil);
    companionParseFeatures(aiBody);
    companionParseQuran(aiBody);
+   lightApplyHello(aiBody);
    {
      const char* tb = strstr(aiBody, "\"tasbih\"");
      if (tb && tb - aiBody < 2200) {
@@ -2978,20 +3017,48 @@ static void helloStep() {
   if (!force && millis() - last < need) return;
   claimNeedNow = false;
   client.stop();
+  char helloBody[192];
+  {
+    char ssClean[33] = "";
+    if (WiFi.status() == WL_CONNECTED) {
+      String ss = WiFi.SSID();
+      size_t j = 0;
+      for (size_t i = 0; i < ss.length() && j + 1 < sizeof(ssClean); i++) {
+        char c = ss[i];
+        if (c == '"' || c == '\\') continue;
+        ssClean[j++] = c;
+      }
+      ssClean[j] = 0;
+    }
+    int rssi = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
+    const char* wst = (wifiNetStatus == 2) ? "online"
+                    : (WiFi.status() == WL_CONNECTED) ? "no_internet" : "offline";
+    snprintf(helloBody, sizeof(helloBody),
+             "{\"ssid\":\"%s\",\"rssi\":%d,\"wifi\":\"%s\",\"light\":%d,\"light_ts\":%lu}",
+             ssClean, rssi, wst, lightOn ? 1 : 0, (unsigned long)lightTs);
+  }
+  size_t helloLen = strlen(helloBody);
   helloRunning = true;
-  int code = aiOpenRequest(gen, "/api/device/hello", "application/json", 2) && aiSend(gen, "{}", 2)
+  int code = aiOpenRequest(gen, "/api/device/hello", "application/json", helloLen) &&
+             aiSend(gen, helloBody, helloLen)
              ? aiReadReply(gen) : 0;
   helloRunning = false;
   aiClient.stop();
   last = millis();
   if (code != 200) {
     LOGF("hello failed: %d\n", code);
+    if (WiFi.status() == WL_CONNECTED) wifiNetStatus = 1;
     if (!deviceLinked) claimHelloResult = -2;
     wait = deviceLinked ? 60000UL : CLAIM_POLL_MS;
     return;
   }
+  wifiNetStatus = 2;
+  wifiLastHelloOk = millis();
+  wifiFailMsg[0] = 0;
   wait = deviceLinked ? HELLO_MS : CLAIM_POLL_MS;
    proApplyHelloBody();                 // always refresh Pro / claim / link
+   lightApplyHello(aiBody);
+   wifiApplyHelloCmd(aiBody);
   uint32_t v = (uint32_t)jsonInt(aiBody, "\"config_version\"", 0);
    if (v == 0) v = 1;
    if (v == version && version != 0) return;     // apply only when changed
@@ -3622,7 +3689,7 @@ static void audioTask(void*) {
 Screen prevScreen = SCR_HOME;
  int homeSel = 0;   // 0 Quran .. 7 Settings
  int homeTop = 0;   // first visible home row
-int setSel = 0;    // 0 Reciter, 1 Volume, 2 Device Info
+int setSel = 0;    // 0 Reciter, 1 Volume, 2 Wi-Fi, 3 Light, 4 Device Info
  static const int HOME_VISIBLE = 4;
 
 PlayMode playMode = MODE_SURAH;
@@ -3659,6 +3726,331 @@ int aiLineCount = 0, aiScroll = 0;
 
 static void txtC(int y, const char* s) {
   u8g2.drawStr((128 - u8g2.getStrWidth(s)) / 2, y, s);
+}
+
+// ---------------- Wi-Fi + Light helpers (compact) ----------------
+static void lightLoadPrefs() {
+  Preferences p;
+  p.begin("lite", true);
+  lightOn = p.getBool("on", true);
+  lightTs = p.getUInt("ts", 0);
+  p.end();
+}
+
+static void lightSavePrefs() {
+  Preferences p;
+  p.begin("lite", false);
+  p.putBool("on", lightOn);
+  p.putUInt("ts", lightTs);
+  p.end();
+}
+
+static void lightApply() {
+  if (!ledReady) return;
+  if (!lightOn) ledcWrite(LED_PIN, 0);
+}
+
+static void wifiLoadHold() {
+  Preferences p;
+  p.begin("wifi", true);
+  wifiHold = p.getBool("hold", false);
+  p.end();
+}
+
+static void wifiSetHold(bool hold) {
+  wifiHold = hold;
+  Preferences p;
+  p.begin("wifi", false);
+  p.putBool("hold", hold);
+  p.end();
+}
+
+static void wifiUpsertSaved(const char* ssid, const char* pass) {
+  if (!ssid || !ssid[0]) return;
+  Preferences p;
+  p.begin("wifi", false);
+  p.putString("ssid", ssid);
+  p.putString("pass", pass ? pass : "");
+  uint8_t n = (uint8_t)p.getUChar("n", 0);
+  if (n > WIFI_SAVED_MAX) n = 0;
+  int found = -1;
+  char key[4], buf[WIFI_SSID_MAX + 1];
+  for (uint8_t i = 0; i < n; i++) {
+    snprintf(key, sizeof(key), "s%u", (unsigned)i);
+    String s = p.getString(key, "");
+    if (s.equals(ssid)) { found = (int)i; break; }
+  }
+  if (found < 0) {
+    if (n >= WIFI_SAVED_MAX) {
+      for (uint8_t i = 1; i < WIFI_SAVED_MAX; i++) {
+        snprintf(key, sizeof(key), "s%u", (unsigned)i);
+        String s = p.getString(key, "");
+        snprintf(buf, sizeof(buf), "s%u", (unsigned)(i - 1));
+        p.putString(buf, s);
+        snprintf(key, sizeof(key), "p%u", (unsigned)i);
+        String pw = p.getString(key, "");
+        snprintf(buf, sizeof(buf), "p%u", (unsigned)(i - 1));
+        p.putString(buf, pw);
+      }
+      found = WIFI_SAVED_MAX - 1;
+      n = WIFI_SAVED_MAX;
+    } else {
+      found = (int)n;
+      n++;
+    }
+  }
+  snprintf(key, sizeof(key), "s%u", (unsigned)found);
+  p.putString(key, ssid);
+  snprintf(key, sizeof(key), "p%u", (unsigned)found);
+  p.putString(key, pass ? pass : "");
+  p.putUChar("n", n);
+  p.end();
+}
+
+static uint8_t wifiSavedCount() {
+  Preferences p;
+  p.begin("wifi", true);
+  uint8_t n = (uint8_t)p.getUChar("n", 0);
+  if (n == 0) {
+    String s = p.getString("ssid", "");
+    if (s.length()) n = 1;
+  }
+  p.end();
+  return n > WIFI_SAVED_MAX ? WIFI_SAVED_MAX : n;
+}
+
+static bool wifiSavedGet(uint8_t i, char* ssid, size_t sn, char* pass, size_t pn) {
+  Preferences p;
+  p.begin("wifi", true);
+  uint8_t n = (uint8_t)p.getUChar("n", 0);
+  if (n == 0) {
+    String s = p.getString("ssid", "");
+    String pw = p.getString("pass", "");
+    p.end();
+    if (i != 0 || !s.length()) return false;
+    snprintf(ssid, sn, "%s", s.c_str());
+    if (pass && pn) snprintf(pass, pn, "%s", pw.c_str());
+    return true;
+  }
+  if (i >= n || i >= WIFI_SAVED_MAX) { p.end(); return false; }
+  char key[4];
+  snprintf(key, sizeof(key), "s%u", (unsigned)i);
+  String s = p.getString(key, "");
+  snprintf(key, sizeof(key), "p%u", (unsigned)i);
+  String pw = p.getString(key, "");
+  p.end();
+  if (!s.length()) return false;
+  snprintf(ssid, sn, "%s", s.c_str());
+  if (pass && pn) snprintf(pass, pn, "%s", pw.c_str());
+  return true;
+}
+
+static void wifiSavedForget(uint8_t i) {
+  Preferences p;
+  p.begin("wifi", false);
+  uint8_t n = (uint8_t)p.getUChar("n", 0);
+  if (n == 0) {
+    String cur = p.getString("ssid", "");
+    char s0[WIFI_SSID_MAX + 1];
+    if (wifiSavedGet(0, s0, sizeof(s0), nullptr, 0) && i == 0) {
+      p.putString("ssid", "");
+      p.putString("pass", "");
+      p.putUChar("n", 0);
+    }
+    p.end();
+    return;
+  }
+  if (i >= n) { p.end(); return; }
+  char key[4], buf[WIFI_SSID_MAX + 1];
+  for (uint8_t j = i; j + 1 < n; j++) {
+    snprintf(key, sizeof(key), "s%u", (unsigned)(j + 1));
+    String s = p.getString(key, "");
+    snprintf(buf, sizeof(buf), "s%u", (unsigned)j);
+    p.putString(buf, s);
+    snprintf(key, sizeof(key), "p%u", (unsigned)(j + 1));
+    String pw = p.getString(key, "");
+    snprintf(buf, sizeof(buf), "p%u", (unsigned)j);
+    p.putString(buf, pw);
+  }
+  n--;
+  p.putUChar("n", n);
+  char cur[WIFI_SSID_MAX + 1];
+  snprintf(cur, sizeof(cur), "%s", p.getString("ssid", "").c_str());
+  char gone[WIFI_SSID_MAX + 1] = "";
+  // active ssid cleared only if it matches forgotten — handled by caller if needed
+  (void)cur; (void)gone;
+  p.end();
+}
+
+static bool wifiConnectCreds(const char* ssid, const char* pass, uint32_t waitMs) {
+  if (!ssid || !ssid[0]) return false;
+  wifiSetHold(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.disconnect(false, false);
+  delay(50);
+  WiFi.begin(ssid, pass ? pass : "");
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < waitMs) {
+    delay(100);
+    yield();
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiUpsertSaved(ssid, pass ? pass : "");
+    return true;
+  }
+  return false;
+}
+
+static bool wifiProbeInternet() {
+  if (WiFi.status() != WL_CONNECTED) { wifiNetStatus = 0; return false; }
+  WiFiClientSecure c;
+  c.setInsecure();
+  c.setTimeout(4);
+  bool ok = c.connect(BACKEND_HOST, 443);
+  c.stop();
+  if (ok) {
+    wifiNetStatus = 2;
+    wifiFailMsg[0] = 0;
+    return true;
+  }
+  wifiNetStatus = 1;
+  snprintf(wifiFailMsg, sizeof(wifiFailMsg), "No internet");
+  return false;
+}
+
+static void wifiDisconnectKeepLink() {
+  wifiSetHold(true);
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(true);
+  wifiNetStatus = 0;
+  wifiFailMsg[0] = 0;
+  dirty = true;
+}
+
+static void wifiTrySavedFallback() {
+  char ss[WIFI_SSID_MAX + 1], pw[WIFI_PASS_MAX + 1];
+  uint8_t n = wifiSavedCount();
+  for (uint8_t i = 0; i < n; i++) {
+    if (!wifiSavedGet(i, ss, sizeof(ss), pw, sizeof(pw))) continue;
+    if (wifiPrevSsid[0] && !strcmp(ss, wifiPrevSsid)) continue;
+    if (wifiConnectCreds(ss, pw, 12000) && wifiProbeInternet()) {
+      snprintf(wifiFailMsg, sizeof(wifiFailMsg), "Using %.16s", ss);
+      return;
+    }
+  }
+  snprintf(wifiFailMsg, sizeof(wifiFailMsg), "No internet");
+  wifiNetStatus = (WiFi.status() == WL_CONNECTED) ? 1 : 0;
+}
+
+static void wifiCmdTick() {
+  if (wifiCmdPhase == 0) return;
+  if (wifiCmdPhase == 1) {
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiCmdPhase = 2;
+      wifiCmdDeadline = millis() + 45000UL;
+      return;
+    }
+    if ((int32_t)(millis() - wifiCmdDeadline) >= 0) {
+      wifiCmdPhase = 3;
+    }
+    return;
+  }
+  if (wifiCmdPhase == 2) {
+    if (wifiProbeInternet()) {
+      wifiCmdPhase = 0;
+      wifiCmdOp = 0;
+      wifiLastHelloOk = millis();
+      dirty = true;
+      return;
+    }
+    if ((int32_t)(millis() - wifiCmdDeadline) >= 0) wifiCmdPhase = 3;
+    return;
+  }
+  if (wifiCmdPhase == 3) {
+    // Restore previous working network if any.
+    if (wifiPrevSsid[0]) {
+      wifiConnectCreds(wifiPrevSsid, wifiPrevPass, 15000);
+      wifiProbeInternet();
+      snprintf(wifiFailMsg, sizeof(wifiFailMsg), "Reverted Wi-Fi");
+    } else {
+      wifiTrySavedFallback();
+    }
+    wifiCmdPhase = 0;
+    wifiCmdOp = 0;
+    dirty = true;
+  }
+}
+
+static void wifiStartCmd(uint8_t op, const char* ssid, const char* pass) {
+  if (op == 3) { wifiDisconnectKeepLink(); return; }
+  wifiCmdOp = op;
+  wifiPrevSsid[0] = wifiPrevPass[0] = 0;
+  if (WiFi.status() == WL_CONNECTED) {
+    String cur = WiFi.SSID();
+    if (cur.length()) {
+      snprintf(wifiPrevSsid, sizeof(wifiPrevSsid), "%s", cur.c_str());
+      Preferences p; p.begin("wifi", true);
+      snprintf(wifiPrevPass, sizeof(wifiPrevPass), "%s", p.getString("pass", "").c_str());
+      p.end();
+    }
+  }
+  snprintf(wifiCmdSsid, sizeof(wifiCmdSsid), "%s", ssid ? ssid : "");
+  snprintf(wifiCmdPass, sizeof(wifiCmdPass), "%s", pass ? pass : "");
+  if (op == 1 && !wifiCmdPass[0]) {
+    // switch to saved: look up password
+    char ss[WIFI_SSID_MAX + 1], pw[WIFI_PASS_MAX + 1];
+    uint8_t n = wifiSavedCount();
+    for (uint8_t i = 0; i < n; i++) {
+      if (wifiSavedGet(i, ss, sizeof(ss), pw, sizeof(pw)) && !strcmp(ss, wifiCmdSsid)) {
+        snprintf(wifiCmdPass, sizeof(wifiCmdPass), "%s", pw);
+        break;
+      }
+    }
+  }
+  wifiSetHold(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.disconnect(false, false);
+  delay(40);
+  WiFi.begin(wifiCmdSsid, wifiCmdPass);
+  wifiCmdPhase = 1;
+  wifiCmdDeadline = millis() + 20000UL;
+  dirty = true;
+}
+
+static void wifiApplyHelloCmd(const char* body) {
+  const char* wc = strstr(body, "\"wifi_cmd\"");
+  if (!wc) return;
+  char op[12] = "";
+  jsonFind(wc, "op", op, sizeof(op));
+  char ss[WIFI_SSID_MAX + 1] = "", pw[WIFI_PASS_MAX + 1] = "";
+  jsonFind(wc, "ssid", ss, sizeof(ss));
+  jsonFind(wc, "pass", pw, sizeof(pw));
+  if (!strcmp(op, "disconnect")) wifiStartCmd(3, nullptr, nullptr);
+  else if (!strcmp(op, "switch") && ss[0]) wifiStartCmd(1, ss, pw);
+  else if (!strcmp(op, "add") && ss[0]) wifiStartCmd(2, ss, pw);
+}
+
+static void lightApplyHello(const char* body) {
+  int lt = jsonInt(body, "\"light\"", -1);
+  uint32_t ts = (uint32_t)jsonInt(body, "\"light_ts\"", 0);
+  if (lt < 0) return;
+  if (ts && lightTs && ts < lightTs) return;  // device newer
+  if (ts == lightTs && (lt != 0) == lightOn) return;
+  lightOn = (lt != 0);
+  if (ts) lightTs = ts;
+  lightSavePrefs();
+  lightApply();
+  dirty = true;
+}
+
+static const char* wifiStatusLabel() {
+  if (WiFi.status() != WL_CONNECTED) return "Not connected";
+  if (wifiNetStatus == 2 || (wifiLastHelloOk && millis() - wifiLastHelloOk < 700000UL))
+    return "Online";
+  return "No internet";
 }
 
 // ---------------- Wi-Fi setup from a phone ----------------
@@ -3708,11 +4100,8 @@ static void runWifiSetup(bool haveSaved) {
       web.send(400, "text/plain", "Check the Wi-Fi name and password, then go back.");
       return;
     }
-    Preferences prefs;
-    prefs.begin("wifi", false);
-    prefs.putString("ssid", name);
-    prefs.putString("pass", web.arg("p"));
-    prefs.end();
+    wifiSetHold(false);
+    wifiUpsertSaved(name.c_str(), web.arg("p").c_str());
     web.send(200, "text/html", "<meta name=viewport content='width=device-width'><h3>Saved. Connecting...</h3>"
              "<p>If the password is wrong, the Quran Player Wi-Fi appears again in about 30 seconds.</p>");
     delay(1500);
@@ -5077,37 +5466,95 @@ void drawAyahs() {
 
 // ---------------- SETTINGS ----------------
 void drawSettings() {
-  char buf[24];
+  char buf[28];
   drawStatusBar();
   drawIcon(ICON_GEAR, 2, 12);
   u8g2.setFont(u8g2_font_6x10_tr);
   u8g2.drawStr(18, 12, "Settings");
 
-  int y = 22;
-  if (setSel == 0) u8g2.drawRFrame(0, y, 128, 10, 3);
-  u8g2.drawStr(5, y + 1, "Reciter");
-  snprintf(buf, sizeof(buf), "< %s >", RECITERS[reciterIdx].name);
-  u8g2.drawStr(123 - u8g2.getStrWidth(buf), y + 1, buf);
+  const int N = 5;
+  if (setSel < setTop) setTop = setSel;
+  if (setSel >= setTop + 3) setTop = setSel - 2;
+  for (int row = 0; row < 3; row++) {
+    int i = setTop + row;
+    if (i >= N) break;
+    int y = 22 + row * 11;
+    if (setSel == i) u8g2.drawRFrame(0, y, 128, 10, 3);
+    if (i == 0) {
+      u8g2.drawStr(5, y + 1, "Reciter");
+      snprintf(buf, sizeof(buf), "<%s>", RECITERS[reciterIdx].name);
+      u8g2.drawStr(123 - u8g2.getStrWidth(buf), y + 1, buf);
+    } else if (i == 1) {
+      int pct = (int)(volLevel * 100.0f + 0.5f);
+      u8g2.drawStr(5, y + 1, "Volume");
+      snprintf(buf, sizeof(buf), "%d%%", pct);
+      u8g2.drawStr(123 - u8g2.getStrWidth(buf), y + 1, buf);
+    } else if (i == 2) {
+      u8g2.drawStr(5, y + 1, "Wi-Fi");
+      const char* ws = wifiStatusLabel();
+      u8g2.setFont(u8g2_font_5x7_tr);
+      u8g2.drawStr(123 - u8g2.getStrWidth(ws), y + 2, ws);
+      u8g2.setFont(u8g2_font_6x10_tr);
+    } else if (i == 3) {
+      u8g2.drawStr(5, y + 1, "Light");
+      snprintf(buf, sizeof(buf), "%s", lightOn ? "On" : "Off");
+      u8g2.drawStr(123 - u8g2.getStrWidth(buf), y + 1, buf);
+    } else {
+      u8g2.drawStr(5, y + 1, "Device Info");
+    }
+  }
+  const char* mid = (setSel == 2 || setSel == 4) ? "OK Open" : (setSel == 3 ? "OK Toggle" : "OK Row");
+  drawFooter("<Back", "1/2 change", mid);
+}
 
-  y = 33;
-  if (setSel == 1) u8g2.drawRFrame(0, y, 128, 10, 3);
-  int pct = (int)(volLevel * 100.0f + 0.5f);
-  u8g2.drawStr(5, y + 1, "Volume");
-  u8g2.drawFrame(50, y + 2, 48, 6);
-  int w = (pct * 44) / 100;
-  if (w > 0) u8g2.drawBox(52, y + 4, w, 2);
-  snprintf(buf, sizeof(buf), "%d%%", pct);
-  u8g2.drawStr(123 - u8g2.getStrWidth(buf), y + 1, buf);
-
-  y = 44;
-  if (setSel == 2) u8g2.drawRFrame(0, y, 128, 10, 3);
-  u8g2.drawStr(5, y + 1, "Device Info");
-  const char* ws = (WiFi.status() == WL_CONNECTED) ? "Online" : "Offline";
-  u8g2.setFont(u8g2_font_5x7_tr);
-  u8g2.drawStr(123 - u8g2.getStrWidth(ws), y + 2, ws);
+void drawWifiMenu() {
+  char line[40];
+  drawStatusBar();
   u8g2.setFont(u8g2_font_6x10_tr);
+  u8g2.drawStr(0, 10, "Wi-Fi");
+  if (WiFi.status() == WL_CONNECTED) {
+    String ss = WiFi.SSID();
+    snprintf(line, sizeof(line), "%.20s", ss.c_str());
+  } else {
+    snprintf(line, sizeof(line), "-");
+  }
+  u8g2.setFont(u8g2_font_5x7_tr);
+  u8g2.drawStr(0, 20, line);
+  u8g2.drawStr(0, 28, wifiStatusLabel());
+  if (wifiFailMsg[0]) {
+    snprintf(line, sizeof(line), "%.24s", wifiFailMsg);
+    u8g2.drawStr(0, 36, line);
+  }
+  const char* items[] = { "Disconnect", "Change Wi-Fi", "Saved networks" };
+  if (wifiMenuSel > 2) wifiMenuSel = 2;
+  u8g2.setFont(u8g2_font_6x10_tr);
+  u8g2.drawRFrame(0, 42, 128, 10, 3);
+  u8g2.drawStr(4, 43, items[wifiMenuSel]);
+  drawFooter("<Back", "1/2", "OK");
+}
 
-  drawFooter("<Back", "1/2 change", setSel == 2 ? "OK Open" : "OK Row");
+void drawWifiSaved() {
+  char ss[WIFI_SSID_MAX + 1];
+  drawStatusBar();
+  u8g2.setFont(u8g2_font_6x10_tr);
+  u8g2.drawStr(0, 10, "Saved Wi-Fi");
+  uint8_t n = wifiSavedCount();
+  if (!n) {
+    txtC(30, "None saved");
+    drawFooter("<Back", nullptr, "OK Setup");
+    return;
+  }
+  if (wifiSavedSel >= n) wifiSavedSel = n - 1;
+  u8g2.setFont(u8g2_font_5x7_tr);
+  for (uint8_t i = 0; i < n && i < 4; i++) {
+    if (!wifiSavedGet(i, ss, sizeof(ss), nullptr, 0)) continue;
+    int y = 20 + i * 8;
+    if (i == wifiSavedSel) u8g2.drawHLine(0, y + 7, 128);
+    char line[28];
+    snprintf(line, sizeof(line), "%u. %.20s", (unsigned)(i + 1), ss);
+    u8g2.drawStr(0, y, line);
+  }
+  drawFooter("<Back", "OK Connect", "5 Forget");
 }
 
 // ---------------- AI ----------------
@@ -5220,6 +5667,8 @@ void drawUI() {
        case SCR_AYAH:     drawDailyContent("Daily Ayah"); break;
        case SCR_DUA:      drawDailyContent("Daily Dua"); break;
        case SCR_NAMES:    drawDailyContent("99 Names"); break;
+       case SCR_WIFI:     drawWifiMenu(); break;
+       case SCR_WIFI_SAVED: drawWifiSaved(); break;
        case SCR_PRO:      drawPro();    break;
       case SCR_CLAIM:    drawClaim();  break;
       case SCR_CLAIM_WAIT: drawClaimWait(); break;
@@ -6478,8 +6927,15 @@ void handleKey(const KeyEvent& ev) {
 
     case SCR_SETTINGS:
       if (k == KEY3) {
-        if (setSel == 2) goScreen(SCR_DEVINFO);
-        else setSel = (setSel + 1) % 3;
+        if (setSel == 2) { wifiMenuSel = 0; goScreen(SCR_WIFI); }
+        else if (setSel == 3) {
+          lightOn = !lightOn;
+          lightTs = (uint32_t)time(nullptr);
+          if (!lightTs) lightTs = millis() / 1000UL + 1700000000UL;
+          lightSavePrefs();
+          lightApply();
+        } else if (setSel == 4) goScreen(SCR_DEVINFO);
+        else setSel = (setSel + 1) % 5;
       } else if (setSel == 0) {
         reciterIdx = (reciterIdx + dir + RECITER_COUNT) % RECITER_COUNT;
       } else if (setSel == 1) {
@@ -6488,25 +6944,92 @@ void handleKey(const KeyEvent& ev) {
         if (volLevel > 1.0f) volLevel = 1.0f;
         playerVolume(volLevel);
       } else {
-        setSel = (setSel + dir + 3) % 3;       // leave Device Info row without opening
+        setSel = (setSel + dir + 5) % 5;
       }
       dirty = true;
       break;
+
+    case SCR_WIFI:
+      if (k == KEY4) { goBack(); break; }
+      if (k == KEY1 || k == KEY2) {
+        wifiMenuSel = (uint8_t)((wifiMenuSel + (k == KEY2 ? 1 : 2)) % 3);
+        dirty = true;
+        break;
+      }
+      if (k == KEY3) {
+        if (wifiMenuSel == 0) {
+          wifiDisconnectKeepLink();
+          homeToastShow("Wi-Fi off", 2500);
+        } else if (wifiMenuSel == 1) {
+          runWifiSetup(wifiSavedCount() > 0);  // never returns
+        } else {
+          wifiSavedSel = 0;
+          goScreen(SCR_WIFI_SAVED);
+        }
+        dirty = true;
+      }
+      break;
+
+    case SCR_WIFI_SAVED: {
+      uint8_t n = wifiSavedCount();
+      if (k == KEY4) { goScreen(SCR_WIFI); break; }
+      if (!n) {
+        if (k == KEY3) runWifiSetup(false);
+        break;
+      }
+      if (k == KEY1 || k == KEY2) {
+        wifiSavedSel = (uint8_t)((wifiSavedSel + (k == KEY2 ? 1 : n - 1)) % n);
+        dirty = true;
+        break;
+      }
+      if (k == KEY5) {
+        wifiSavedForget(wifiSavedSel);
+        if (wifiSavedSel >= wifiSavedCount() && wifiSavedSel) wifiSavedSel--;
+        dirty = true;
+        break;
+      }
+      if (k == KEY3) {
+        char ss[WIFI_SSID_MAX + 1], pw[WIFI_PASS_MAX + 1];
+        if (wifiSavedGet(wifiSavedSel, ss, sizeof(ss), pw, sizeof(pw))) {
+          status = "Connecting...";
+          dirty = true;
+          drawUI();
+          if (wifiConnectCreds(ss, pw, 15000)) {
+            if (wifiProbeInternet()) homeToastShow("Online", 2000);
+            else {
+              snprintf(wifiFailMsg, sizeof(wifiFailMsg), "No internet");
+              wifiTrySavedFallback();
+              homeToastShow(wifiFailMsg[0] ? wifiFailMsg : "No internet", 3000);
+            }
+          } else {
+            snprintf(wifiFailMsg, sizeof(wifiFailMsg), "Bad password?");
+            homeToastShow("Connect failed", 3000);
+          }
+          goScreen(SCR_WIFI);
+        }
+        dirty = true;
+      }
+      break;
+    }
   }
 }
 
 // =====================================================================
 //                             LED / SETUP / LOOP
 // =====================================================================
-// Idle -> solid ON. Playing -> slow triangle breathe.
+// Idle -> solid ON. Playing -> slow triangle breathe. Light Off = duty 0 always.
 void ledTick() {
+  if (!ledReady) return;
   static uint32_t lastDuty = 999;
-  uint32_t duty = 255;
-  if (screen == SCR_AI && aiPhase == AI_RECORDING) {
-    duty = (millis() / 120) & 1 ? 255 : 0;          // fast blink while listening
-  } else if (session && !paused) {
-    uint32_t t = millis() % 3200UL;
-    duty = (t < 1600UL) ? (t * 255UL / 1600UL) : ((3200UL - t) * 255UL / 1600UL);
+  uint32_t duty = 0;
+  if (lightOn) {
+    duty = 255;
+    if (screen == SCR_AI && aiPhase == AI_RECORDING) {
+      duty = (millis() / 120) & 1 ? 255 : 0;        // fast blink while listening
+    } else if (session && !paused) {
+      uint32_t t = millis() % 3200UL;
+      duty = (t < 1600UL) ? (t * 255UL / 1600UL) : ((3200UL - t) * 255UL / 1600UL);
+    }
   }
   if (duty != lastDuty) { ledcWrite(LED_PIN, duty); lastDuty = duty; }
 }
@@ -6526,15 +7049,18 @@ const char* resetReasonStr() {
 }
 
 void setup() {
-  delay(200);
+  delay(200);                     // let GPIO9 strap settle before driving LED
 #if ARDUINO_USB_CDC_ON_BOOT
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);        // never stall when no PC is listening
 #endif
 
-  ledcAttach(LED_PIN, LED_PWM_FREQ, LED_PWM_RES);
-  ledcWrite(LED_PIN, 255);
   for (int i = 0; i < 5; i++) pinMode(BTN[i], INPUT_PULLUP);
+  lightLoadPrefs();
+  // GPIO9 is a boot pin — attach PWM only after delay, then apply saved light.
+  ledcAttach(LED_PIN, LED_PWM_FREQ, LED_PWM_RES);
+  ledReady = true;
+  ledcWrite(LED_PIN, lightOn ? 255 : 0);
   u8g2.setBusClock(400000);
   u8g2.begin();
 
@@ -6548,12 +7074,13 @@ void setup() {
     delay(2500);              // leave time to read it
   }
 
+  wifiLoadHold();
   Preferences prefs;
   prefs.begin("wifi", false);
   String ssid = prefs.getString("ssid", "");
   String pass = prefs.getString("pass", "");
   prefs.end();
-  // no saved Wi-Fi, or KEY4 held at power-on -> setup
+  // no saved Wi-Fi, or KEY4 held at power-on -> setup (existing shortcut)
   if (!ssid.length() || digitalRead(BTN[3]) == LOW) runWifiSetup(ssid.length() > 0);
  
    if (!LittleFS.begin(true)) LOGF("LittleFS mount failed\n");
@@ -6588,8 +7115,13 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(ssid.c_str(), pass.c_str());
+  if (wifiHold) {
+    WiFi.setAutoReconnect(false);
+    // Stay offline until user picks a network — do not unlink or wipe settings.
+  } else {
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(ssid.c_str(), pass.c_str());
+  }
 
   // priorities: audio 5 > loop 3 > network 2
   vTaskPrioritySet(nullptr, 3);
@@ -6622,7 +7154,12 @@ void loop() {
 
   // ---- boot: WiFi -> (linked ? Bismillah -> Home : claim gate) ----
   if (bootPhase == BOOT_WIFI) {
-    if (WiFi.status() == WL_CONNECTED && audioOk) {
+    if (wifiHold && audioOk && deviceLinked && millis() - bootStart > 400) {
+      // Disconnected on purpose: keep offline features; never trap user.
+      finishBoot();
+      status = "Wi-Fi off";
+      dirty = true;
+    } else if (WiFi.status() == WL_CONNECTED && audioOk) {
       if (deviceLinked) {
         bootPhase = BOOT_BISMILLAH;
         playMode = MODE_AYAH;
@@ -6642,9 +7179,17 @@ void loop() {
       status = "No audio mem";
       dirty = true;
     } else if (millis() - bootStart > BOOT_WIFI_MS) {
-      // Stay on Wi-Fi-needed splash; KEY3 runs setup. Do not finishBoot/Home.
       static bool wifiNeedShown = false;
-      if (!wifiNeedShown) { wifiNeedShown = true; status = "No WiFi"; dirty = true; }
+      if (deviceLinked) {
+        // Offline Home — Settings > Wi-Fi still works; KEY3 on splash = setup.
+        finishBoot();
+        status = "No WiFi";
+        dirty = true;
+      } else if (!wifiNeedShown) {
+        wifiNeedShown = true;
+        status = "No WiFi";
+        dirty = true;
+      }
     }
   }
 
@@ -6661,6 +7206,7 @@ void loop() {
    fridayTick();
    ramadanTick();
    fastingTick();
+   wifiCmdTick();
    contentPollDocs();
 
    static bool mediaBootRefreshDone = false;

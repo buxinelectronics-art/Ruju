@@ -2085,18 +2085,86 @@ def device_id(persist_seen=False):
 
 @app.post("/api/device/hello")
 def hello():
+    body = request.get_json(silent=True) or {}
     with lock:
         pid = _auth_device_unlocked(persist_seen=True)
         if not pid:
             return error("Bad device login", 401)
         data["devices"][pid] = normalize_device(data["devices"][pid])
         payload = hello_payload(data["devices"][pid], pid)
-    # Mirror last_seen into devices_meta when available
+    # Mirror last_seen + optional Wi-Fi/light status from device (never log passwords).
     if app_db and app_db.available():
         try:
             app_db.execute(
                 "UPDATE devices_meta SET last_seen_at=NOW() WHERE product_id=%s", (pid,),
             )
+            meta = app_db.execute(
+                "SELECT settings_json FROM devices_meta WHERE product_id=%s", (pid,), fetch="one",
+            )
+            sj = {}
+            if meta and meta[0]:
+                try:
+                    sj = json.loads(meta[0] or "{}")
+                except Exception:
+                    sj = {}
+            if isinstance(body, dict):
+                if "ssid" in body:
+                    sj["wifi_ssid"] = str(body.get("ssid") or "")[:64]
+                if "rssi" in body:
+                    try:
+                        sj["wifi_rssi"] = int(body.get("rssi") or 0)
+                    except Exception:
+                        pass
+                if "wifi" in body:
+                    sj["wifi_status"] = str(body.get("wifi") or "")[:24]
+                sj["wifi_updated_at"] = int(time.time())
+                # Light: newest timestamp wins between device report and stored companion.
+                try:
+                    import companion as companion_mod
+                    raw = companion_mod.load_raw(pid)
+                    dev_light = body.get("light")
+                    dev_ts = int(body.get("light_ts") or 0)
+                    cur_ts = int(raw.get("light_ts") or 0)
+                    want = 1 if dev_light else 0
+                    cur_light = 1 if int(raw.get("light") if raw.get("light") is not None else 1) else 0
+                    if dev_light is not None and (dev_ts > cur_ts or (dev_ts == cur_ts and want != cur_light)):
+                        companion_mod.save_companion(
+                            pid,
+                            {"light": want, "light_ts": dev_ts or int(time.time())},
+                            actor="device",
+                        )
+                        raw = companion_mod.load_raw(pid)
+                    payload["light"] = 1 if int(raw.get("light") if raw.get("light") is not None else 1) else 0
+                    payload["light_ts"] = int(raw.get("light_ts") or 0)
+                except Exception:
+                    app.logger.exception("hello light sync failed")
+                app_db.execute(
+                    "UPDATE devices_meta SET settings_json=%s WHERE product_id=%s",
+                    (json.dumps(sj), pid),
+                )
+            # Deliver one pending Wi-Fi command (password decrypted once; then deleted).
+            try:
+                app_db.execute(
+                    "DELETE FROM device_wifi_cmd WHERE expires_at < NOW()",
+                )
+                row = app_db.execute(
+                    """SELECT op, ssid, pass_enc FROM device_wifi_cmd
+                       WHERE product_id=%s AND expires_at >= NOW()""",
+                    (pid,), fetch="one",
+                )
+                if row:
+                    cmd = {"op": row[0], "ssid": row[1] or ""}
+                    if row[2]:
+                        try:
+                            cmd["pass"] = fernet.decrypt(row[2].encode()).decode()
+                        except Exception:
+                            cmd["pass"] = ""
+                    payload["wifi_cmd"] = cmd
+                    app_db.execute(
+                        "DELETE FROM device_wifi_cmd WHERE product_id=%s", (pid,),
+                    )
+            except Exception:
+                app.logger.exception("hello wifi_cmd deliver failed")
         except Exception:
             pass
     return jsonify(payload)

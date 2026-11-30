@@ -1396,9 +1396,18 @@
     const startOpts = UI_START_OPTIONS.map((o) =>
       `<option value="${esc(o.id)}" ${start === o.id ? "selected" : ""}>${esc(o.label)}</option>`).join("");
 
+    const lightOn = companion.light != null ? Number(companion.light) : 1;
+
     app.innerHTML = `
       <div class="screen">
         <p class="lead">Personalise this device. Settings sync on the next check-in.</p>
+        <div class="card" id="wifi-card"><p class="meta">Loading Wi-Fi…</p></div>
+        <div class="card">
+          <h2>Light</h2>
+          <label class="field row"><input type="checkbox" id="dev-light" ${lightOn ? "checked" : ""}> LED On</label>
+          <p class="meta">Off means fully dark — no blink. Newest change (app or device) wins.</p>
+          <button type="button" class="btn btn-secondary" id="light-save">Save light</button>
+        </div>
         <div class="field"><label>Start screen</label>
           <select id="ui-start">${startOpts}</select></div>
         <h3 style="margin:16px 0 8px;font-size:1rem">Home menu</h3>
@@ -1419,6 +1428,92 @@
         <p id="ui-status" class="lead" style="font-size:0.8rem;margin-top:12px"></p>
         <a class="link link-block" href="#/devices">Back to Home</a>
       </div>`;
+
+    (async () => {
+      const card = $("#wifi-card");
+      if (!card) return;
+      try {
+        const w = await api("/api/user/devices/" + encodeURIComponent(pid) + "/wifi");
+        const st = String(w.status || "offline");
+        const label = st === "online" ? "Online" : st === "no_internet" ? "No internet" : "Not connected";
+        const seen = w.last_seen_at ? new Date(w.last_seen_at).toLocaleString() : "—";
+        const rssi = w.rssi != null ? (w.rssi + " dBm") : "—";
+        if (!w.can_control) {
+          card.innerHTML = `
+            <h2>Wi-Fi</h2>
+            <p><strong>${esc(w.ssid || "—")}</strong> · ${esc(label)}</p>
+            <p class="meta">Signal ${esc(rssi)} · Last seen ${esc(seen)}</p>
+            <p class="lead">Device is offline or has no internet. On the player: Settings → Wi-Fi → Change Wi-Fi or Saved networks. Hold Back (KEY4) at power-on for the phone setup portal.</p>`;
+          return;
+        }
+        card.innerHTML = `
+          <h2>Wi-Fi</h2>
+          <p><strong>${esc(w.ssid || "—")}</strong> · ${esc(label)}</p>
+          <p class="meta">Signal ${esc(rssi)} · Last seen ${esc(seen)}</p>
+          <div class="field"><label>Switch to saved / known SSID</label>
+            <input id="wifi-ssid" maxlength="32" placeholder="${esc(w.ssid || "Network name")}" value=""></div>
+          <div class="field"><label>Password (only for Add new — sent once over HTTPS)</label>
+            <input id="wifi-pass" type="password" maxlength="64" autocomplete="new-password"></div>
+          <div class="btn-row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
+            <button type="button" class="btn btn-secondary" id="wifi-switch">Switch to saved network</button>
+            <button type="button" class="btn btn-secondary" id="wifi-add">Add new network</button>
+            <button type="button" class="btn btn-secondary" id="wifi-disc">Disconnect</button>
+          </div>
+          <p id="wifi-msg" class="meta" style="margin-top:8px"></p>`;
+        const sendWifi = async (op) => {
+          const msg = $("#wifi-msg");
+          const ssid = ($("#wifi-ssid") && $("#wifi-ssid").value || "").trim();
+          const password = ($("#wifi-pass") && $("#wifi-pass").value) || "";
+          if (op === "disconnect") {
+            if (!confirm("The device will go offline. Reconnect it using the device's Wi-Fi settings.")) return;
+          }
+          if ((op === "switch" || op === "add") && !ssid) {
+            toast("Enter a network name.", "error");
+            return;
+          }
+          if (op === "add" && !password) {
+            toast("Password required to add a network.", "error");
+            return;
+          }
+          if (msg) msg.textContent = "Sending…";
+          try {
+            await api("/api/user/devices/" + encodeURIComponent(pid) + "/wifi", {
+              method: "POST",
+              body: { op, ssid, password: op === "disconnect" ? "" : password },
+            });
+            if ($("#wifi-pass")) $("#wifi-pass").value = "";
+            if (msg) {
+              msg.textContent = op === "disconnect"
+                ? "Disconnect queued. Device will go offline on next check-in."
+                : "Queued. Device tries the network on next check-in; if no internet in 45s it returns to the previous one.";
+            }
+            toast("Wi-Fi command sent.", "ok");
+          } catch (err) {
+            if (msg) msg.textContent = "";
+            toast(err.message, "error");
+          }
+        };
+        const sw = $("#wifi-switch");
+        const ad = $("#wifi-add");
+        const dc = $("#wifi-disc");
+        if (sw) sw.onclick = () => sendWifi("switch");
+        if (ad) ad.onclick = () => sendWifi("add");
+        if (dc) dc.onclick = () => sendWifi("disconnect");
+      } catch (err) {
+        card.innerHTML = `<h2>Wi-Fi</h2><p class="meta">${esc(err.message)}</p>`;
+      }
+    })();
+
+    $("#light-save").onclick = async () => {
+      try {
+        await saveCompanionPatch(pid, {
+          light: $("#dev-light").checked ? 1 : 0,
+          light_ts: Math.floor(Date.now() / 1000),
+        }, $("#light-save"), "Light saved. Sent to device on next check-in.");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
 
     paint();
     $("#ui-bright").oninput = (e) => { $("#ui-bright-lbl").textContent = e.target.value + "%"; };

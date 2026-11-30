@@ -893,6 +893,100 @@ def companion_silent_hour(pid):
     return jsonify(ok=True, companion=payload, silent_until=until, sent_to_device=True)
 
 
+def _owned_device_or_404(pid: str):
+    return db.execute(
+        "SELECT 1 FROM devices_meta WHERE product_id=%s AND owner_user_id=%s",
+        (pid, g.user["id"]), fetch="one",
+    )
+
+
+@bp.get("/api/user/devices/<pid>/wifi")
+@require_user
+def device_wifi_status(pid):
+    """Owner-only Wi-Fi status from last device hello (no passwords)."""
+    if not _owned_device_or_404(pid):
+        return _json_error("Device not found", 404)
+    row = db.execute(
+        "SELECT settings_json, last_seen_at FROM devices_meta WHERE product_id=%s",
+        (pid,), fetch="one",
+    )
+    sj = {}
+    if row and row[0]:
+        try:
+            sj = json.loads(row[0] or "{}")
+        except Exception:
+            sj = {}
+    online = _device_online(row[1] if row else None)
+    status = str(sj.get("wifi_status") or ("offline" if not online else "unknown"))
+    return jsonify(
+        online=online,
+        ssid=str(sj.get("wifi_ssid") or ""),
+        rssi=int(sj.get("wifi_rssi") or 0) if sj.get("wifi_rssi") is not None else None,
+        status=status,
+        last_seen_at=row[1].isoformat() if row and row[1] else None,
+        wifi_updated_at=sj.get("wifi_updated_at"),
+        can_control=online and status == "online",
+        saved_hint=str(sj.get("wifi_ssid") or ""),
+    )
+
+
+@bp.post("/api/user/devices/<pid>/wifi")
+@require_user
+@require_csrf
+def device_wifi_command(pid):
+    """Queue Wi-Fi op for next hello. Password encrypted at rest; never logged or returned."""
+    if not _owned_device_or_404(pid):
+        return _json_error("Device not found", 404)
+    d = request.get_json(silent=True) or {}
+    op = str(d.get("op") or "").strip().lower()
+    if op not in ("switch", "add", "disconnect"):
+        return _json_error("op must be switch, add, or disconnect")
+    row = db.execute(
+        "SELECT settings_json, last_seen_at FROM devices_meta WHERE product_id=%s",
+        (pid,), fetch="one",
+    )
+    if not _device_online(row[1] if row else None):
+        return _json_error(
+            "Device is offline. Change Wi-Fi on the device: Settings > Wi-Fi.",
+            409,
+        )
+    sj = {}
+    if row and row[0]:
+        try:
+            sj = json.loads(row[0] or "{}")
+        except Exception:
+            sj = {}
+    if str(sj.get("wifi_status") or "") != "online":
+        return _json_error(
+            "Device has no internet. Use Settings > Wi-Fi on the device.",
+            409,
+        )
+    ssid = str(d.get("ssid") or "").strip()[:32]
+    password = str(d.get("password") or "")[:64]
+    if op in ("switch", "add") and not ssid:
+        return _json_error("ssid required")
+    if op == "add" and not password:
+        return _json_error("password required for add")
+    pass_enc = None
+    if password:
+        from app import fernet
+        pass_enc = fernet.encrypt(password.encode()).decode()
+        password = ""  # drop plaintext ASAP
+    try:
+        db.execute(
+            """INSERT INTO device_wifi_cmd (product_id, op, ssid, pass_enc, expires_at)
+               VALUES (%s,%s,%s,%s,NOW()+INTERVAL '10 minutes')
+               ON CONFLICT (product_id) DO UPDATE
+               SET op=EXCLUDED.op, ssid=EXCLUDED.ssid, pass_enc=EXCLUDED.pass_enc,
+                   created_at=NOW(), expires_at=EXCLUDED.expires_at, result=''""",
+            (pid, op, ssid, pass_enc),
+        )
+    except Exception:
+        return _json_error("Could not queue Wi-Fi command", 500)
+    return jsonify(ok=True, queued=True, op=op, ssid=ssid if op != "disconnect" else "",
+                   expires_minutes=10, sent_to_device=True)
+
+
 @bp.post("/api/user/devices/<pid>/subscribe")
 @require_user
 @require_csrf

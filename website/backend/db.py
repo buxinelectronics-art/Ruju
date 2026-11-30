@@ -287,6 +287,16 @@ CREATE TABLE IF NOT EXISTS tasbih_history (
 
 CREATE INDEX IF NOT EXISTS idx_tasbih_history_user ON tasbih_history(user_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS device_wifi_cmd (
+  product_id TEXT PRIMARY KEY,
+  op TEXT NOT NULL,
+  ssid TEXT NOT NULL DEFAULT '',
+  pass_enc TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  result TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_devices_owner ON devices_meta(owner_user_id);
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
