@@ -30,7 +30,8 @@ DEFAULT_COMPANION: dict[str, Any] = {
     },
     "adhan_vol": 80,
     "salawat": {
-        "on": 1, "every": 10, "voice": "default", "vol": 70,
+        # [FIX-C1] default every 5 minutes (was 10)
+        "on": 1, "every": 5, "voice": "default", "vol": 70,
         "quiet": [22, 6], "days": [1, 1, 1, 1, 1, 1, 1],
     },
     "azkar": {
@@ -148,7 +149,7 @@ def _normalize_admin_defaults(raw: dict) -> dict:
     if "salawat_on" in raw:
         sal["on"] = 1 if raw["salawat_on"] else 0
     if "salawat_every_min" in raw:
-        sal["every"] = max(1, min(180, int(raw["salawat_every_min"] or 10)))
+        sal["every"] = max(1, min(180, int(raw["salawat_every_min"] or 5)))
     qs = sal.get("quiet") or [22, 6]
     if "salawat_quiet_start" in raw:
         qs = [int(raw["salawat_quiet_start"]), int(qs[1] if len(qs) > 1 else 6)]
@@ -284,21 +285,39 @@ def _normalize_hadith_daily(hd: dict | None) -> dict:
 
 
 def _salawat_play_url(voice: str) -> str:
-    if not gh or not storage:
-        return ""
+    """[FIX-C1] resolve a playable HTTPS URL for Salawat (storage → direct link)."""
     try:
-        if not gh.configured():
+        idx = None
+        if gh and gh.configured():
+            idx = gh.load_salawat_index()
+        if not idx:
+            # fall back to packaged Pages index when GH API unavailable
+            from pathlib import Path
+            p = Path(__file__).resolve().parents[1] / "docs" / "salawat.json"
+            if p.is_file():
+                idx = json.loads(p.read_text(encoding="utf-8"))
+        if not idx:
             return ""
-        idx = gh.load_salawat_index()
         vid = str(voice or "default").strip().lower()
         if not vid or vid == "default":
-            vid = str(idx.get("default") or "")
-        if not vid or vid not in (idx.get("voices") or {}):
+            vid = str(idx.get("default") or "salawat")
+        voices = idx.get("voices") or {}
+        if vid not in voices:
+            # first voice as last resort
+            vid = next(iter(voices), "")
+        if not vid or vid not in voices:
             return ""
-        entry = idx["voices"][vid]
+        entry = voices[vid] or {}
         ver = int(idx.get("version") or 0)
-        url = storage.public_play_url(entry, f"salawat/{vid}.mp3", ver)
-        return str(url or "")[:248]
+        if storage:
+            url = storage.public_play_url(entry, f"salawat/{vid}.mp3", ver)
+            if url:
+                return str(url)[:248]
+        # Direct link from admin (provider=link)
+        direct = str(entry.get("url") or "").strip()
+        if direct.startswith("https://"):
+            return direct[:248]
+        return ""
     except Exception:
         return ""
 

@@ -70,6 +70,7 @@
 #include "libhelix-mp3/mp3dec.h"
  #include <math.h>
  #include <time.h>
+ #include <sys/time.h>   // [FIX-B4] settimeofday phone-epoch fallback
  #include <LittleFS.h>
 #include <memory>
 #include <new>
@@ -84,7 +85,7 @@
  // Set from Admin for THIS board — never commit real values to GitHub.
  #define PRODUCT_ID   "QP-XXXXXXXX"
  #define DEVICE_TOKEN "PASTE_DEVICE_TOKEN_HERE"
- #define FW_VERSION   "8.5"
+ #define FW_VERSION   "8.6"   // [FIX] final memory/Empty/time/settings pass
  #define SALAWAT_FS_PATH "/salawat.mp3"
  #define SALAWAT_MAX_BYTES (150U * 1024U)
  // Default content site (dashboard can override per device). No trailing slash.
@@ -143,7 +144,8 @@ static const int      REC_SEGS       = 16;                  // extra RAM blocks 
 static const uint32_t REC_HEAP_KEEP  = 60000;               // leave this much for HTTPS
 static const size_t   FLAC_BLOCK     = 1024;
 static const uint32_t AI_REPLY_MS    = 60000;              // a sleeping server is slow
-static const uint32_t HELLO_MS       = 300000;             // check in every 5 minutes
+static const uint32_t HELLO_MS       = 300000;             // linked fallback (busy/playback)
+static const uint32_t HELLO_IDLE_MS  = 45000;              // [FIX-B6] idle settings poll ~45s
  // Was 55000 (blocked valid downloads). Gate on free + largest block; Serial logs
  // host/free/maxblk before each connect — retune from device measurements.
  static const uint32_t TLS_HEAP_MIN       = 16000;
@@ -348,7 +350,7 @@ struct KeyEvent { uint8_t key; uint8_t repeat; };   // repeat 0 = fresh press
      case DOC_NOTFOUND: return "Not found";
      case DOC_LOWMEM: return "Low memory";
      case DOC_SERVER: return "Server error";
-     case DOC_NOCONTENT: return "No content";
+     case DOC_NOCONTENT: return "None uploaded";  // [FIX-A] honest empty vs hard error
      case DOC_PRO: return "Go Pro";
      default: return "Error";
    }
@@ -371,7 +373,7 @@ static uint8_t ringBuf[RING_SIZE];
  extern float volLevel;
  // Salawat reminder (companion Part 2)
  static bool salawatOn = true;
- static uint16_t salawatEveryMin = 10;
+ static uint16_t salawatEveryMin = 5;   // [FIX-C1] default every 5 minutes
  static uint8_t salawatQuietStart = 22, salawatQuietEnd = 6;
  static uint8_t salawatVol = 70;
  static char salawatUrl[128];
@@ -380,13 +382,48 @@ static uint8_t ringBuf[RING_SIZE];
  static bool salawatPlaying = false;
  static bool salawatCacheWant = false;
  static float salawatPrevVol = -1.0f;
+ // [FIX-C1] fallback if companion URL missing; prefer backend-injected URL + LittleFS cache
+ #ifndef SALAWAT_DEFAULT_URL
+ #define SALAWAT_DEFAULT_URL CONTENT_BASE_URL "/salawat/salawat.mp3"
+ #endif
+ static bool salawatNeedUrl = true;
+ static uint8_t salawatUrlTries = 0;
+ // [FIX-B5] manual prayer times (minutes from midnight; -1 = unset)
+ static bool prayerManualMode = false;
+ static int16_t prayerManualMin[5] = { -1, -1, -1, -1, -1 };
+ // [FIX-D] compact companion NVS pack (no big strings)
+ struct __attribute__((packed)) CompanionPack {
+   uint32_t magic;          // 0xC0860001
+   uint32_t ver;
+   uint16_t salawatEvery;
+   uint8_t  salawatOn, salawatVol, quietS, quietE, days;
+   uint16_t azkarMin[4];    // morning, afternoon, night, waking
+   uint8_t  azkarOn[4];
+   uint8_t  azkarVol[4];
+   uint8_t  azkarAfter, azkarSpeak, azkarLimit;
+   uint8_t  hadithDailyCount, hadithDailyTimeCount;
+   char     hadithDailyTimes[5][6];
+   uint8_t  prayerManual;
+   int16_t  prayerManMin[5];
+   uint8_t  prayerOn[5];
+   int8_t   adj[6];
+   uint8_t  featBits;       // hijri, friKahf, friSalawat, ramadan, fastMT, fastW, ayah, dua
+   uint8_t  featBits2;      // names99, light
+   uint16_t tasbihTarget;
+   uint16_t quranSleep, quranGoal, quranMemo;
+   int16_t  suhoorOff;
+ };
+ static const uint32_t COMPANION_PACK_MAGIC = 0xC0860001u;
+#ifndef DOC_HEAP_LOG
+#define DOC_HEAP_LOG 1   // [FIX-MEM] Serial heap/stack around doc fetch (no flash cost when LOGF off)
+#endif
  static char contentHost[64] = "buxinelectronics-art.github.io";
  static char contentBase[64] = "/Ruju";   // path prefix, no trailing slash
  static uint32_t contentVerHadith = 1;
  static uint32_t contentVerQa = 1;
  static uint32_t contentVerSongs = 1;
  static uint32_t contentVerMedia = 1;
- static char mediaCache[4096];
+ // [FIX-MEM] dropped mediaCache[4096]; adhan URLs in adhanSavedUrl[]; huruf uses CONTENT path
  static bool mediaCacheOk = false;
  static char adhanSavedUrl[2][252];   // 0=adhan 1=fajr — survive restarts
  static char songUrls[10][252];
@@ -470,6 +507,7 @@ static uint32_t playErrUntil = 0;
  static int16_t suhoorOffsetMin = 0;
  static uint16_t salawatEverySave = 0;
  static uint16_t quranSleepMin = 0;
+ static uint16_t quranGoalAyahs = 0;   // [FIX-D] persisted from companion
  static uint8_t quranMemoRepeat = 1;
  static uint8_t quranMemoLeft = 0;
  static uint32_t quranPlayStartMs = 0;
@@ -1065,6 +1103,19 @@ static bool headerIs(const char* line, const char* name, const char** value) {
        unlockSh();
      }
      aiClient.stop();
+#if DOC_HEAP_LOG
+     {
+       char preview[84];
+       size_t pn = got < 80 ? got : 80;
+       if (code == 200 && got > 0) {
+         memcpy(preview, aiBody, pn);
+         preview[pn] = 0;
+       } else preview[0] = 0;
+       LOGF("doc GET %s code=%d len=%u heap=%u maxblk=%u min=%u body=%.80s\n",
+            api, code, (unsigned)got, (unsigned)ESP.getFreeHeap(),
+            (unsigned)ESP.getMaxAllocHeap(), (unsigned)heapMinEver, preview);
+     }
+#endif
      lockSh();
      if (gen == sh.docGen) {
        sh.docDone = true;
@@ -1108,15 +1159,36 @@ static bool headerIs(const char* line, const char* name, const char** value) {
                     "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: QuranPlayer/" FW_VERSION "\r\n"
                     "Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
                     reqPath, contentHost);
-   if (client.write((const uint8_t*)req, n) != (size_t)n) { client.stop(); return; }
+   // [FIX-A5] every exit path must set docDone/docOk/docErr (else UI retries forever)
+   if (client.write((const uint8_t*)req, n) != (size_t)n) {
+     client.stop();
+     lockSh();
+     if (gen == sh.docGen) { sh.docDone = true; sh.docOk = false; sh.docErr = DOC_SERVER; sh.docWant = false; }
+     unlockSh();
+     return;
+   }
  
    char line[200];
-   if (!readLine(client, docStale, gen, line, sizeof(line), STALL_MS)) { client.stop(); return; }
+   if (!readLine(client, docStale, gen, line, sizeof(line), STALL_MS)) {
+     client.stop();
+     if (docStale(gen)) return;
+     lockSh();
+     if (gen == sh.docGen) { sh.docDone = true; sh.docOk = false; sh.docErr = DOC_SERVER; sh.docWant = false; }
+     unlockSh();
+     return;
+   }
    const char* sp = strchr(line, ' ');
    int code = sp ? atoi(sp + 1) : 0;
    long contentLen = -1;
    for (;;) {
-     if (!readLine(client, docStale, gen, line, sizeof(line), STALL_MS)) { client.stop(); return; }
+     if (!readLine(client, docStale, gen, line, sizeof(line), STALL_MS)) {
+       client.stop();
+       if (docStale(gen)) return;
+       lockSh();
+       if (gen == sh.docGen) { sh.docDone = true; sh.docOk = false; sh.docErr = DOC_SERVER; sh.docWant = false; }
+       unlockSh();
+       return;
+     }
      if (!line[0]) break;
      const char* v;
      if (headerIs(line, "Content-Length", &v)) contentLen = atol(v);
@@ -2036,6 +2108,22 @@ static int jsonInt(const char* json, const char* key, int fallback) {
 
  // Fills prayerMin[6] in local wall-clock minutes. Requires a synced clock.
  static void prayerComputeForLocalDay(const struct tm& lt) {
+   // [FIX-B5] manual HH:MM from app — identical on Adhan screen and fire times
+   if (prayerManualMode) {
+     static const int map5[5] = { PT_FAJR, PT_DHUHR, PT_ASR, PT_MAGHRIB, PT_ISHA };
+     for (int i = 0; i < PT_COUNT; i++) prayerMin[i] = -1;
+     for (int i = 0; i < 5; i++) {
+       int m = prayerManualMin[i];
+       if (m < 0) m = 0;
+       if (m >= 24 * 60) m = 24 * 60 - 1;
+       prayerMin[map5[i]] = m;
+     }
+     // Sunrise: midpoint-ish between Fajr and Dhuhr for display only
+     if (prayerMin[PT_FAJR] >= 0 && prayerMin[PT_DHUHR] >= 0)
+       prayerMin[PT_SUNRISE] = (prayerMin[PT_FAJR] + prayerMin[PT_DHUHR]) / 2;
+     prayerYday = lt.tm_yday;
+     return;
+   }
    int y = lt.tm_year + 1900, m = lt.tm_mon + 1, day = lt.tm_mday;
    if (m <= 2) { y -= 1; m += 12; }
    double A = floor(y / 100.0);
@@ -2599,6 +2687,8 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    if (!qr) return;
    int sm = jsonInt(qr, "\"sleep_min\"", (int)quranSleepMin);
    if (sm >= 0 && sm <= 600) quranSleepMin = (uint16_t)sm;
+   int ga = jsonInt(qr, "\"goal_ayahs\"", (int)quranGoalAyahs);
+   if (ga >= 0 && ga <= 6236) quranGoalAyahs = (uint16_t)ga;
    int mr = jsonInt(qr, "\"memo_repeat\"", (int)quranMemoRepeat);
    if (mr >= 1 && mr <= 99) quranMemoRepeat = (uint8_t)mr;
  }
@@ -2956,6 +3046,9 @@ static int jsonInt(const char* json, const char* key, int fallback) {
      companionWantVer = (uint32_t)cver;
      if (companionWantVer != companionVer) companionNeedFetch = true;
    }
+   // [FIX-C1] pull Salawat URL from companion a few times after flash (not forever)
+   if ((salawatNeedUrl || !salawatUrl[0]) && salawatUrlTries < 3)
+     companionNeedFetch = true;
 
    if (prefsDirty) linkSavePrefs();
    if (pro >= 0) proSet(pro != 0);
@@ -2977,6 +3070,131 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    }
  }
 
+ // [FIX-D] persist companion RAM settings so reboot does not revert to compiled defaults
+ static void companionSavePack() {
+   CompanionPack pk;
+   memset(&pk, 0, sizeof(pk));
+   pk.magic = COMPANION_PACK_MAGIC;
+   pk.ver = companionVer;
+   pk.salawatEvery = salawatEveryMin;
+   pk.salawatOn = salawatOn ? 1 : 0;
+   pk.salawatVol = salawatVol;
+   pk.quietS = salawatQuietStart;
+   pk.quietE = salawatQuietEnd;
+   pk.days = salawatDays;
+   pk.azkarMin[0] = (uint16_t)azkarMorningMin;
+   pk.azkarMin[1] = (uint16_t)azkarAfternoonMin;
+   pk.azkarMin[2] = (uint16_t)azkarNightMin;
+   pk.azkarMin[3] = (uint16_t)azkarWakingMin;
+   pk.azkarOn[0] = azkarMorningOn ? 1 : 0;
+   pk.azkarOn[1] = azkarAfternoonOn ? 1 : 0;
+   pk.azkarOn[2] = azkarNightOn ? 1 : 0;
+   pk.azkarOn[3] = azkarWakingOn ? 1 : 0;
+   pk.azkarVol[0] = azkarMorningVol;
+   pk.azkarVol[1] = azkarAfternoonVol;
+   pk.azkarVol[2] = azkarNightVol;
+   pk.azkarVol[3] = azkarWakingVol;
+   pk.azkarAfter = azkarAfterPrayerOn ? 1 : 0;
+   pk.azkarSpeak = azkarSpeak ? 1 : 0;
+   pk.azkarLimit = azkarItemLimit;
+   pk.hadithDailyCount = hadithDailyCount;
+   pk.hadithDailyTimeCount = hadithDailyTimeCount;
+   for (int i = 0; i < 5; i++)
+     snprintf(pk.hadithDailyTimes[i], sizeof(pk.hadithDailyTimes[i]), "%s", hadithDailyTimes[i]);
+   pk.prayerManual = prayerManualMode ? 1 : 0;
+   for (int i = 0; i < 5; i++) {
+     pk.prayerManMin[i] = prayerManualMin[i];
+     pk.prayerOn[i] = ds.prayerOn[i] ? 1 : 0;
+   }
+   for (int i = 0; i < 6; i++) pk.adj[i] = ds.adj[i];
+   pk.featBits = (uint8_t)((featHijri ? 1 : 0) | (featFridayKahf ? 2 : 0) | (featFridaySalawat ? 4 : 0) |
+                            (featRamadan ? 8 : 0) | (featFastMonThu ? 16 : 0) | (featFastWhite ? 32 : 0) |
+                            (featDailyAyah ? 64 : 0) | (featDailyDua ? 128 : 0));
+   pk.featBits2 = (uint8_t)((featNames99 ? 1 : 0) | (featTasbih ? 2 : 0));
+   pk.tasbihTarget = tasbihTarget;
+   pk.quranSleep = quranSleepMin;
+   pk.quranGoal = quranGoalAyahs;
+   pk.quranMemo = quranMemoRepeat;
+   pk.suhoorOff = suhoorOffsetMin;
+   Preferences p;
+   if (!p.begin("comp", false)) return;
+   p.putBytes("pack", &pk, sizeof(pk));
+   p.putUInt("ver", companionVer);
+   // URL only when non-default (Preferences string; not in packed struct)
+   if (salawatUrl[0] && strcmp(salawatUrl, SALAWAT_DEFAULT_URL) != 0)
+     p.putString("swu", salawatUrl);
+   else
+     p.remove("swu");
+   p.end();
+ }
+
+ static void companionLoadPack() {
+   Preferences p;
+   if (!p.begin("comp", true)) return;
+   companionVer = p.getUInt("ver", 0);
+   CompanionPack pk;
+   size_t n = p.getBytesLength("pack");
+   if (n == sizeof(pk) && p.getBytes("pack", &pk, sizeof(pk)) == sizeof(pk) &&
+       pk.magic == COMPANION_PACK_MAGIC) {
+     salawatEveryMin = pk.salawatEvery ? pk.salawatEvery : 5;
+     salawatOn = pk.salawatOn != 0;
+     salawatVol = pk.salawatVol ? pk.salawatVol : 70;
+     salawatQuietStart = pk.quietS;
+     salawatQuietEnd = pk.quietE;
+     if (pk.days) salawatDays = pk.days;
+     azkarMorningMin = pk.azkarMin[0];
+     azkarAfternoonMin = pk.azkarMin[1];
+     azkarNightMin = pk.azkarMin[2];
+     azkarWakingMin = pk.azkarMin[3];
+     azkarMorningOn = pk.azkarOn[0] != 0;
+     azkarAfternoonOn = pk.azkarOn[1] != 0;
+     azkarNightOn = pk.azkarOn[2] != 0;
+     azkarWakingOn = pk.azkarOn[3] != 0;
+     azkarMorningVol = pk.azkarVol[0] ? pk.azkarVol[0] : 70;
+     azkarAfternoonVol = pk.azkarVol[1] ? pk.azkarVol[1] : 70;
+     azkarNightVol = pk.azkarVol[2] ? pk.azkarVol[2] : 70;
+     azkarWakingVol = pk.azkarVol[3] ? pk.azkarVol[3] : 70;
+     azkarAfterPrayerOn = pk.azkarAfter != 0;
+     azkarSpeak = pk.azkarSpeak != 0;
+     if (pk.azkarLimit >= 1 && pk.azkarLimit <= 32) azkarItemLimit = pk.azkarLimit;
+     hadithDailyCount = pk.hadithDailyCount;
+     hadithDailyTimeCount = pk.hadithDailyTimeCount;
+     for (int i = 0; i < 5; i++)
+       snprintf(hadithDailyTimes[i], sizeof(hadithDailyTimes[i]), "%s", pk.hadithDailyTimes[i]);
+     prayerManualMode = pk.prayerManual != 0;
+     for (int i = 0; i < 5; i++) {
+       prayerManualMin[i] = pk.prayerManMin[i];
+       ds.prayerOn[i] = pk.prayerOn[i] != 0;
+     }
+     for (int i = 0; i < 6; i++) ds.adj[i] = pk.adj[i];
+     featHijri = (pk.featBits & 1) != 0;
+     featFridayKahf = (pk.featBits & 2) != 0;
+     featFridaySalawat = (pk.featBits & 4) != 0;
+     featRamadan = (pk.featBits & 8) != 0;
+     featFastMonThu = (pk.featBits & 16) != 0;
+     featFastWhite = (pk.featBits & 32) != 0;
+     featDailyAyah = (pk.featBits & 64) != 0;
+     featDailyDua = (pk.featBits & 128) != 0;
+     featNames99 = (pk.featBits2 & 1) != 0;
+     featTasbih = (pk.featBits2 & 2) != 0;
+     if (pk.tasbihTarget == 33 || pk.tasbihTarget == 99 || pk.tasbihTarget == 100)
+       tasbihTarget = pk.tasbihTarget;
+     quranSleepMin = pk.quranSleep;
+     quranGoalAyahs = pk.quranGoal;
+     quranMemoRepeat = pk.quranMemo ? pk.quranMemo : 1;
+     suhoorOffsetMin = pk.suhoorOff;
+     prayerYday = -1;
+   }
+   String swu = p.getString("swu", "");
+   p.end();
+   if (swu.length() > 0 && swu.length() < sizeof(salawatUrl)) {
+     snprintf(salawatUrl, sizeof(salawatUrl), "%s", swu.c_str());
+     salawatNeedUrl = false;
+   } else if (!salawatUrl[0]) {
+     snprintf(salawatUrl, sizeof(salawatUrl), "%s", SALAWAT_DEFAULT_URL);
+   }
+ }
+
  // Compact companion settings (~2 KB). Apply prayer toggles/adj only; ignore large fields.
  static void companionFetch(uint32_t gen) {
    client.stop();
@@ -2985,10 +3203,15 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    helloRunning = false;
    aiClient.stop();
    if (code != 200) return;
+#if DOC_HEAP_LOG
+   LOGF("companion apply heap=%u maxblk=%u minEver=%u\n",
+        (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (unsigned)heapMinEver);
+#endif
    // Prefer nested \"fajr\":{\"on\": — scan for "\"on\":" after each prayer name inside prayers
    static const char* names[5] = { "\"fajr\"", "\"dhuhr\"", "\"asr\"", "\"maghrib\"", "\"isha\"" };
    const char* prayers = strstr(aiBody, "\"prayers\"");
    if (prayers) {
+     bool anyManual = false;
      for (int i = 0; i < 5; i++) {
        const char* p = strstr(prayers, names[i]);
        if (!p) continue;
@@ -3004,7 +3227,25 @@ static int jsonInt(const char* json, const char* key, int fallback) {
          int idx = (i == 0) ? 0 : (i + 1);
          if (idx < 6) ds.adj[idx] = (int8_t)a;
        }
+       // [FIX-B5] "manual":"HH:MM" or null
+       const char* man = strstr(p, "\"manual\"");
+       if (man && man - p < 96) {
+         const char* colon = strchr(man, ':');
+         if (colon) {
+           while (*colon == ':' || *colon == ' ') colon++;
+           if (*colon == '"') {
+             char tbuf[8] = "";
+             jsonString(colon + 1, tbuf, sizeof(tbuf));
+             int tm = parseHmToMin(tbuf);
+             if (tm >= 0) { prayerManualMin[i] = (int16_t)tm; anyManual = true; }
+             else prayerManualMin[i] = -1;
+           } else if (*colon == 'n') { // null
+             prayerManualMin[i] = -1;
+           }
+         }
+       }
      }
+     prayerManualMode = anyManual;
      dsSavePrefs();
      prayerYday = -1;
    }
@@ -3140,16 +3381,25 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    }
    companionVer = companionWantVer ? companionWantVer
                                   : (uint32_t)jsonInt(aiBody, "\"companion_version\"", (int)companionVer);
-   Preferences cp;
-   cp.begin("comp", false);
-   cp.putUInt("ver", companionVer);
-   cp.end();
+   // [FIX-C1] ensure Salawat has a playable URL after apply
+   if (!salawatUrl[0]) {
+     snprintf(salawatUrl, sizeof(salawatUrl), "%s", SALAWAT_DEFAULT_URL);
+   }
+   if (salawatUrlTries < 250) salawatUrlTries++;
+   if (salawatUrl[0]) {
+     salawatNeedUrl = false;
+     salawatCacheWant = true;
+   }
+   companionSavePack();   // [FIX-D]
    uiApplyCompanionBlock(aiBody);
    featApplyMenu();
    uiGoStartScreen();
    companionNeedFetch = false;
-   LOGF("companion v%u applied, heap=%u min=%u\n",
-        (unsigned)companionVer, (unsigned)ESP.getFreeHeap(), (unsigned)heapMinEver);
+#if DOC_HEAP_LOG
+   LOGF("companion v%u applied, heap=%u maxblk=%u min=%u loopHWM=%u\n",
+        (unsigned)companionVer, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+        (unsigned)heapMinEver, (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+#endif
  }
 
 // Periodic check-in: shows the device online and fetches remote settings.
@@ -3221,10 +3471,24 @@ static void helloStep() {
   wifiNetStatus = 2;
   wifiLastHelloOk = millis();
   wifiFailMsg[0] = 0;
-  wait = deviceLinked ? HELLO_MS : CLAIM_POLL_MS;
+  // [FIX-B6] idle linked poll ~45s so app settings arrive quickly; busy path keeps HELLO_MS
+  wait = deviceLinked ? HELLO_IDLE_MS : CLAIM_POLL_MS;
    proApplyHelloBody();                 // always refresh Pro / claim / link
    lightApplyHello(aiBody);
    wifiApplyHelloCmd(aiBody);
+   // [FIX-B4] phone epoch fallback when NTP not yet synced
+   {
+     long pe = (long)jsonInt(aiBody, "\"phone_epoch\"", 0);
+     if (pe > 1700000000L && !timeIsSynced()) {
+       struct timeval tv;
+       tv.tv_sec = (time_t)pe;
+       tv.tv_usec = 0;
+       settimeofday(&tv, nullptr);
+       timeSynced = timeIsSynced();
+       prayerYday = -1;
+       LOGF("clock from phone_epoch=%ld\n", pe);
+     }
+   }
   uint32_t v = (uint32_t)jsonInt(aiBody, "\"config_version\"", 0);
    if (v == 0) v = 1;
    if (v == version && version != 0) return;     // apply only when changed
@@ -4548,7 +4812,7 @@ static LibPhase azkarPhase = LP_LOAD;
 static int azkarCount = 0, azkarIdx = 0, azkarScroll = 0;
 static uint32_t azkarIds[32];
 static int azkarRepeat = 1, azkarLines = 0;
-static char azkarBody[1504];
+// [FIX-MEM] azkarBody[1504] removed — audio-only UI never displayed it
 static char azkarReciter[40];
 static bool azkarTriedPublic = false;
 static bool azkarPicking = false;
@@ -4662,7 +4926,7 @@ static const int AZKAR_SESS_COUNT = 6;
    azkarAdvance = true;
    azkarPhase = LP_LOAD;
    azkarCount = azkarIdx = azkarScroll = 0;
-   hadithTitle[0] = azkarBody[0] = hadithSource[0] = azkarReciter[0] = 0;
+   hadithTitle[0] = hadithSource[0] = azkarReciter[0] = 0;
    azkarRepeat = 1;
    azkarLines = 0;
    itemAudioUrl[0] = 0;
@@ -4695,7 +4959,7 @@ static const int AZKAR_SESS_COUNT = 6;
    azkarCount = 1;
    azkarIds[0] = itemId;
    azkarIdx = azkarScroll = 0;
-   hadithTitle[0] = azkarBody[0] = hadithSource[0] = azkarReciter[0] = 0;
+   hadithTitle[0] = hadithSource[0] = azkarReciter[0] = 0;
    azkarRepeat = 1;
    azkarLines = 0;
    itemAudioUrl[0] = 0;
@@ -4717,7 +4981,7 @@ static const int AZKAR_SESS_COUNT = 6;
    azkarAdvance = true;
    azkarCount = 0;
    itemAudioUrl[0] = 0;
-   hadithTitle[0] = azkarBody[0] = hadithSource[0] = azkarReciter[0] = 0;
+   hadithTitle[0] = hadithSource[0] = azkarReciter[0] = 0;
  }
 
  static void azkarMarkFired(uint8_t bit) {
@@ -5115,9 +5379,9 @@ static const int AZKAR_SESS_COUNT = 6;
    if (!done) return;
  
    // media.json may arrive on any screen (boot / Adhan / Huruf refresh)
-   if (strstr(buf, "\"adhan\"") && strstr(buf, "\"huruf\"") && !strstr(buf, "\"songs\"")) {
+   // [FIX-MEM] parse media.json into adhanSavedUrl only (no 4KB mediaCache copy)
+  if (strstr(buf, "\"adhan\"") && strstr(buf, "\"huruf\"") && !strstr(buf, "\"songs\"")) {
      contentVerMedia = (uint32_t)jsonInt(buf, "\"version\"", (int)contentVerMedia);
-     memcpy(mediaCache, buf, sizeof(mediaCache));
      mediaCacheOk = true;
      char u0[252], u1[252];
      if (mediaExtractUrl(buf, "adhan", "adhan", u0, sizeof(u0))) {
@@ -5154,12 +5418,10 @@ static const int AZKAR_SESS_COUNT = 6;
          if (id > 0) azkarIds[azkarCount++] = (uint32_t)id;
        }
        if (azkarCount <= 0) {
-         if (!azkarTriedPublic) {
-           azkarTriedPublic = true;
-           docRequest("azkar/index.json");
-           return;
-         }
+         // [FIX-A4] backend is sole source — no public Pages fallback (was false "Empty")
+         azkarTriedPublic = true;
          azkarPhase = LP_EMPTY;
+         status = "No azkar uploaded";
          dirty = true;
          return;
        }
@@ -5172,7 +5434,7 @@ static const int AZKAR_SESS_COUNT = 6;
        jsonFind(buf, "title", hadithTitle, sizeof(hadithTitle));
        jsonFind(buf, "reciter", azkarReciter, sizeof(azkarReciter));
        jsonFind(buf, "url", itemAudioUrl, sizeof(itemAudioUrl));
-       azkarBody[0] = 0;
+       // [FIX-MEM] azkarBody removed (audio-only)
        azkarLines = 0;
        // Never show a URL on the OLED — title/reciter only.
        if (!strncmp(hadithTitle, "http", 4)) hadithTitle[0] = 0;
@@ -6744,6 +7006,9 @@ void finishBoot() {
    if (!salawatDayEnabled()) return;
    if (salawatInQuiet(lt.tm_hour)) return;
    if (salawatInAdhanWindow()) return;
+   // [FIX-C1] built-in default URL so Salawat plays out of the box
+   if (!salawatUrl[0])
+     snprintf(salawatUrl, sizeof(salawatUrl), "%s", SALAWAT_DEFAULT_URL);
    if (!salawatUrl[0] && !LittleFS.exists(SALAWAT_FS_PATH)) return;
 
    uint16_t every = salawatEveryMin;
@@ -7177,8 +7442,9 @@ void handleKey(const KeyEvent& ev) {
            char key[4];
            snprintf(key, sizeof(key), "%02d", hurufIdx + 1);
            path[0] = 0;
-           if (mediaCacheOk) mediaExtractUrl(mediaCache, "huruf", key, path, sizeof(path));
-           if (!path[0]) snprintf(path, sizeof(path), "huruf/%02d.mp3", hurufIdx + 1);
+           // [FIX-MEM] no mediaCache — default CONTENT path (custom URLs rare)
+           (void)key;
+           snprintf(path, sizeof(path), "huruf/%02d.mp3", hurufIdx + 1);
            startContentMp3(path);
          }
        }
@@ -7482,12 +7748,9 @@ void setup() {
    tsbLoadPrefs();
    qrnLoadPrefs();
    mediaLoadAdhanPrefs();
-   {
-     Preferences cp;
-     cp.begin("comp", true);
-     companionVer = cp.getUInt("ver", 0);
-     cp.end();
-   }
+   companionLoadPack();   // [FIX-D] restore Salawat/Azkar/features after reboot
+   if (!salawatUrl[0])
+     snprintf(salawatUrl, sizeof(salawatUrl), "%s", SALAWAT_DEFAULT_URL);
 
   mtx = xSemaphoreCreateMutex();
   keyQueue = xQueueCreate(24, sizeof(KeyEvent));

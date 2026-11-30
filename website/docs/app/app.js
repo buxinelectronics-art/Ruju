@@ -404,6 +404,33 @@
     }
   }
 
+  // [FIX-B] push phone clock + IANA TZ (+ optional GPS) so device matches app time
+  async function syncPhoneTimeToDevices() {
+    if (!state.sessionToken) return;
+    try {
+      const iana = (Intl.DateTimeFormat().resolvedOptions().timeZone || "").trim();
+      const utcOffsetMin = -new Date().getTimezoneOffset(); // minutes east of UTC
+      const epoch = Math.floor(Date.now() / 1000);
+      const body = { timezone: iana, utc_offset_min: utcOffsetMin, epoch };
+      if (navigator.geolocation) {
+        await new Promise((resolve) => {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => {
+              body.latitude = pos.coords.latitude;
+              body.longitude = pos.coords.longitude;
+              resolve();
+            },
+            () => resolve(),
+            { timeout: 5000, maximumAge: 600000 },
+          );
+        });
+      }
+      await api("/api/user/time-sync", { method: "POST", body });
+    } catch (_) {
+      /* non-fatal — device still has NTP */
+    }
+  }
+
   async function loadDevices() {
     const data = await api("/api/user/devices");
     state.devices = data.devices || [];
@@ -2704,6 +2731,7 @@
     const hasSession = await loadUser();
     if (hasSession) {
       setNavVisible(true);
+      syncPhoneTimeToDevices(); // fire-and-forget; bumps device config_version
       if (claim.code && view === "devices") {
         setRoute("add");
         return;

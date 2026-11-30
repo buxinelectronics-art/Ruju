@@ -877,11 +877,13 @@ def device_azkar_index():
         if not _session_ok(session):
             return _err("Invalid session")
         items = fetch_session_items(session, include_arabic=False)
+        # [FIX-A3] device-lite: id (+ optional title) only in index; cap 64; no Arabic
+        lite = [{"id": int(it["id"])} for it in items[:64] if it.get("id")]
         payload = {
             "version": ver,
             "session": session,
-            "count": len(items),
-            "items": items,
+            "count": len(lite),
+            "items": lite,
         }
     else:
         sessions: dict[str, Any] = {}

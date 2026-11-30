@@ -460,6 +460,77 @@ def google_login():
     return make_response(jsonify(ok=True, csrf=csrf, session_token=sid, user=user))
 
 
+@bp.post("/api/user/time-sync")
+@require_user
+@require_csrf
+def time_sync():
+    """[FIX-B] App auto-pushes phone clock + timezone (IANA→POSIX) to all owned devices."""
+    d = request.get_json(silent=True) or {}
+    try:
+        from tz_posix import to_posix
+    except Exception:
+        return _json_error("Timezone helper missing", 500)
+    iana = str(d.get("timezone") or d.get("iana") or "").strip()[:80]
+    try:
+        off = int(d.get("utc_offset_min")) if d.get("utc_offset_min") is not None else None
+    except (TypeError, ValueError):
+        off = None
+    try:
+        epoch = int(d.get("epoch") or d.get("phone_epoch") or 0)
+    except (TypeError, ValueError):
+        epoch = 0
+    posix = to_posix(iana, off)
+    lat_f = lon_f = None
+    if d.get("latitude") is not None or d.get("lat") is not None:
+        try:
+            lat_f = float(d.get("latitude", d.get("lat")))
+        except (TypeError, ValueError):
+            lat_f = None
+    if d.get("longitude") is not None or d.get("lon") is not None:
+        try:
+            lon_f = float(d.get("longitude", d.get("lon")))
+        except (TypeError, ValueError):
+            lon_f = None
+    # Update user profile timezone (keep IANA for display; devices get POSIX via settings_json)
+    if lat_f is not None and lon_f is not None:
+        db.execute(
+            "UPDATE app_users SET timezone=%s, lat=%s, lon=%s WHERE id=%s",
+            (iana or posix, lat_f, lon_f, g.user["id"]),
+        )
+    else:
+        db.execute(
+            "UPDATE app_users SET timezone=%s WHERE id=%s",
+            (iana or posix, g.user["id"]),
+        )
+    rows = db.execute(
+        "SELECT product_id, settings_json, config_version FROM devices_meta WHERE owner_user_id=%s",
+        (g.user["id"],), fetch="all",
+    ) or []
+    updated = 0
+    for r in rows:
+        pid, raw, cfgv = r[0], r[1], r[2]
+        try:
+            sj = json.loads(raw or "{}")
+        except Exception:
+            sj = {}
+        sj["timezone"] = posix
+        if off is not None:
+            sj["utc_offset_min"] = off
+        if epoch > 1700000000:
+            sj["phone_epoch"] = epoch
+        if lat_f is not None and lon_f is not None:
+            sj["latitude"] = lat_f
+            sj["longitude"] = lon_f
+        ver = int(cfgv or 1) + 1
+        db.execute(
+            "UPDATE devices_meta SET settings_json=%s, config_version=%s WHERE product_id=%s",
+            (json.dumps(sj), ver, pid),
+        )
+        updated += 1
+    return jsonify(ok=True, timezone_posix=posix, timezone_iana=iana, devices=updated,
+                   phone_epoch=epoch if epoch > 1700000000 else 0)
+
+
 @bp.patch("/api/user/me")
 @require_user
 @require_csrf
@@ -824,6 +895,12 @@ def patch_companion(pid):
                 sj[f"adj_{name}"] = int(block.get("adj") or 0)
             if block.get("manual"):
                 sj[f"manual_{name}"] = block.get("manual")
+            else:
+                sj.pop(f"manual_{name}", None)
+        # [FIX-B5] prayer mode for hello / firmware
+        any_manual = any((prayers.get(n) or {}).get("manual") for n in
+                         ("fajr", "dhuhr", "asr", "maghrib", "isha"))
+        sj["prayer_mode"] = "manual" if any_manual else "auto"
         ver = int((sj_row[1] if sj_row else 1) or 1) + 1
         db.execute(
             "UPDATE devices_meta SET settings_json=%s, config_version=%s WHERE product_id=%s",

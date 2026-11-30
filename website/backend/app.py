@@ -172,7 +172,11 @@ def normalize_device(raw):
         out[key] = raw[key]
     # keep types sane even if old data is messy
     out["content_url"] = str(out.get("content_url") or DEFAULT_CONTENT_URL).rstrip("/")[:200]
-    out["timezone"] = str(out.get("timezone") or "GMT0")[:40]
+    try:
+        from tz_posix import to_posix
+        out["timezone"] = to_posix(str(out.get("timezone") or "GMT0"), None)[:40]
+    except Exception:
+        out["timezone"] = str(out.get("timezone") or "GMT0")[:40]
     try:
         out["latitude"] = float(out["latitude"])
         out["longitude"] = float(out["longitude"])
@@ -300,10 +304,29 @@ def validate_device_settings(d):
         return None, "content_url must be https://... (max 200 chars)"
     out["content_url"] = url
 
-    tz = str(d.get("timezone", "")).strip()
-    if not tz or len(tz) > 40 or any(c in tz for c in " \t\r\n\"'"):
-        return None, "timezone must be a POSIX string (no spaces), max 40 chars"
+    # [FIX-B3] accept IANA or POSIX; always store POSIX for ESP32 setenv(TZ)
+    try:
+        from tz_posix import to_posix
+        off = d.get("utc_offset_min")
+        off_i = int(off) if off is not None and str(off).strip() != "" else None
+        tz = to_posix(str(d.get("timezone", "")).strip(), off_i)
+    except Exception:
+        tz = str(d.get("timezone", "")).strip() or "GMT0"
+    if not tz or len(tz) > 40 or any(c in tz for c in " \t\r\n\"'/"):
+        return None, "timezone must convert to a POSIX string (no spaces/slashes), max 40 chars"
     out["timezone"] = tz
+    if d.get("utc_offset_min") is not None:
+        try:
+            out["utc_offset_min"] = int(d.get("utc_offset_min"))
+        except (TypeError, ValueError):
+            pass
+    if d.get("phone_epoch") is not None:
+        try:
+            pe = int(d.get("phone_epoch"))
+            if pe > 1700000000:
+                out["phone_epoch"] = pe
+        except (TypeError, ValueError):
+            pass
 
     try:
         lat = float(d.get("latitude"))
@@ -429,11 +452,15 @@ def hello_payload(d, pid=None):
         "claim_url": "",
         "subscribe_url": "",
         "companion_version": 0,
+        "phone_epoch": 0,          # [FIX-B4] app clock fallback when NTP blocked
+        "utc_offset_min": None,
+        "prayer_mode": "auto",     # [FIX-B5]
     }
     if pid and app_db and app_db.available():
         try:
             from user_app import device_has_pro
             import companion as companion_mod
+            from tz_posix import to_posix
             pro = device_has_pro(pid)
             plan = app_db.plan_row()
             out["pro"] = 1 if pro else 0
@@ -470,12 +497,33 @@ def hello_payload(d, pid=None):
                     sj = json.loads(meta[0] or "{}")
                     for src, dst in (
                         ("latitude", "latitude"), ("longitude", "longitude"),
-                        ("timezone", "timezone"), ("method", "method"),
+                        ("method", "method"),
                         ("asr", "asr"), ("high_lat", "high_lat"),
                         ("content_url", "content_url"),
                     ):
                         if sj.get(src) not in (None, ""):
                             out[dst] = sj[src]
+                    # [FIX-B3/B4] always emit POSIX TZ + optional phone clock
+                    off = sj.get("utc_offset_min")
+                    try:
+                        off_i = int(off) if off is not None and str(off).strip() != "" else None
+                    except (TypeError, ValueError):
+                        off_i = None
+                    if sj.get("timezone") not in (None, ""):
+                        out["timezone"] = to_posix(str(sj.get("timezone")), off_i)
+                    elif off_i is not None:
+                        out["timezone"] = to_posix("", off_i)
+                    if off_i is not None:
+                        out["utc_offset_min"] = off_i
+                    pe = sj.get("phone_epoch")
+                    try:
+                        pe_i = int(pe) if pe is not None else 0
+                    except (TypeError, ValueError):
+                        pe_i = 0
+                    if pe_i > 1700000000:
+                        out["phone_epoch"] = pe_i
+                    if sj.get("prayer_mode") in ("auto", "manual"):
+                        out["prayer_mode"] = sj["prayer_mode"]
                     if "volume" in sj and sj["volume"] is not None:
                         out["volume"] = sj["volume"]
                     if "reciter" in sj and sj["reciter"] is not None:
@@ -2511,6 +2559,106 @@ def ask():
         pass                                                         # still show the text
     return jsonify(question=question, answer=answer, audio_id=audio_id)
 
+def _device_lite_ascii(s: str, cap: int) -> str:
+    """[FIX-A3] strip non-ASCII (Arabic blows 4KB as \\uXXXX) and cap length."""
+    out = []
+    for ch in str(s or ""):
+        o = ord(ch)
+        if 32 <= o < 127:
+            out.append(ch)
+        elif ch in "\n\t":
+            out.append(" ")
+        # skip other unicode
+        if len(out) >= cap:
+            break
+    return "".join(out).strip()
+
+
+def _compact_pro_index(kind: str, raw) -> bytes:
+    """[FIX-A3] tiny index: ids/numbers/names only, max 64, no pretty-print."""
+    try:
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            obj = json.loads(bytes(raw).decode("utf-8", errors="replace"))
+        elif isinstance(raw, str):
+            obj = json.loads(raw)
+        else:
+            obj = raw if isinstance(raw, dict) else {}
+    except Exception:
+        obj = {}
+    ver = int(obj.get("version") or 1)
+    if kind == "hadith":
+        items = []
+        for it in (obj.get("items") or [])[:64]:
+            if not isinstance(it, dict):
+                continue
+            try:
+                n = int(it.get("number") or 0)
+            except (TypeError, ValueError):
+                n = 0
+            if n > 0:
+                items.append({"number": n})
+        body = {"version": ver, "count": len(items), "items": items}
+    else:
+        topics = []
+        for t in (obj.get("topics") or [])[:64]:
+            if not isinstance(t, dict):
+                continue
+            tid = _device_lite_ascii(t.get("id") or "", 24)
+            if not tid:
+                continue
+            try:
+                cnt = int(t.get("count") or 0)
+            except (TypeError, ValueError):
+                cnt = 0
+            topics.append({
+                "id": tid,
+                "name": _device_lite_ascii(t.get("name") or tid, 28) or tid,
+                "count": max(0, cnt),
+            })
+        body = {"version": ver, "topics": topics, "count": len(topics)}
+    return json.dumps(body, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def _compact_pro_item(kind: str, raw) -> bytes:
+    """[FIX-A3] item payload ≤ ~3.5KB — ASCII translation only, capped text."""
+    try:
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            obj = json.loads(bytes(raw).decode("utf-8", errors="replace"))
+        elif isinstance(raw, str):
+            obj = json.loads(raw)
+        else:
+            obj = raw if isinstance(raw, dict) else {}
+    except Exception:
+        obj = {}
+    url = str(obj.get("url") or "")[:220]
+    if kind == "hadith":
+        text = obj.get("text") or obj.get("meaning") or obj.get("translation") or ""
+        body = {
+            "title": _device_lite_ascii(obj.get("title") or "", 48),
+            "text": _device_lite_ascii(text, 1400),
+            "source": _device_lite_ascii(obj.get("source") or "", 40),
+        }
+        if url:
+            body["url"] = url
+    else:
+        body = {
+            "question": _device_lite_ascii(obj.get("question") or "", 400),
+            "answer": _device_lite_ascii(obj.get("answer") or obj.get("text") or "", 1400),
+            "source": _device_lite_ascii(obj.get("source") or "", 40),
+        }
+        if url:
+            body["url"] = url
+    raw_out = json.dumps(body, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(raw_out) > 3500:
+        # emergency shrink text/answer
+        if kind == "hadith":
+            body["text"] = body.get("text", "")[:900]
+        else:
+            body["answer"] = body.get("answer", "")[:900]
+        raw_out = json.dumps(body, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return raw_out
+
+
 @app.get("/api/device/content/<kind>/<path:item>")
 def device_pro_content(kind, item):
     """Authenticated Hadith/Q&A JSON or MP3 (Pro only). kind=hadith|qa"""
@@ -2527,9 +2675,15 @@ def device_pro_content(kind, item):
             idx = app_db.execute(
                 "SELECT index_json FROM pro_content_index WHERE kind=%s", (kind,), fetch="one",
             )
-            if idx:
-                return Response(idx[0], mimetype="application/json")
-            return error("Not found", 404)
+            # [FIX-A1/A3] 200 + empty index (not 404→ambiguous Empty); compact schema
+            raw = idx[0] if idx else (
+                b'{"version":1,"count":0,"items":[]}' if kind == "hadith"
+                else b'{"version":1,"topics":[],"count":0}'
+            )
+            body = _compact_pro_index(kind, raw)
+            resp = Response(body, mimetype="application/json")
+            resp.headers["Content-Length"] = str(len(body))
+            return resp
         want_mp3 = item.endswith(".mp3") or request.args.get("bin") == "1"
         key = item
         if want_mp3 and item.endswith(".mp3"):
@@ -2545,7 +2699,15 @@ def device_pro_content(kind, item):
                 if row[1]:
                     return Response(bytes(row[1]), mimetype="audio/mpeg")
                 return error("Not found", 404)
-            return Response(row[0], mimetype="application/json")
+            body = _compact_pro_item(kind, row[0])
+            resp = Response(body, mimetype="application/json")
+            resp.headers["Content-Length"] = str(len(body))
+            return resp
+        # missing item → honest empty-ish JSON (device shows Empty/No content)
+        empty = _compact_pro_item(kind, {})
+        resp = Response(empty, status=404, mimetype="application/json")
+        resp.headers["Content-Length"] = str(len(empty))
+        return resp
     return error("Not found", 404)
 
 @app.get("/api/device/companion")
