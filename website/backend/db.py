@@ -185,6 +185,29 @@ CREATE TABLE IF NOT EXISTS pro_content_index (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS azkar_items (
+  id BIGSERIAL PRIMARY KEY,
+  session TEXT NOT NULL,
+  sort_order INT NOT NULL DEFAULT 0,
+  arabic TEXT NOT NULL DEFAULT '',
+  translit TEXT NOT NULL DEFAULT '',
+  meaning TEXT NOT NULL DEFAULT '',
+  repeat_count INT NOT NULL DEFAULT 1,
+  source TEXT NOT NULL DEFAULT '',
+  audio_url TEXT NOT NULL DEFAULT '',
+  audio_provider TEXT NOT NULL DEFAULT '',
+  audio_key TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS azkar_meta (
+  id INT PRIMARY KEY DEFAULT 1,
+  version INT NOT NULL DEFAULT 1,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_azkar_session ON azkar_items(session, sort_order);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_devices_owner ON devices_meta(owner_user_id);
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
@@ -250,6 +273,12 @@ def migrate(existing_store: dict | None = None) -> None:
                     conn.execute(stmt)
                 except Exception:
                     pass
+            try:
+                row = conn.execute("SELECT 1 FROM azkar_meta WHERE id=1").fetchone()
+                if not row:
+                    conn.execute("INSERT INTO azkar_meta (id) VALUES (1)")
+            except Exception:
+                pass
             try:
                 row = conn.execute("SELECT 1 FROM companion_defaults WHERE id=1").fetchone()
                 if not row:

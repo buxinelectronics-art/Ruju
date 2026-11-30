@@ -17,6 +17,8 @@
     worship: "Worship",
     adhan: "Adhan",
     salawat: "Salawat",
+    azkar: "Azkar",
+    "azkar-read": "Azkar",
     subscribe: "Subscribe",
     payments: "Payments",
     profile: "Account",
@@ -1016,6 +1018,8 @@
       case "worship": await renderWorship(); break;
       case "adhan": await renderAdhanSettings(params); break;
       case "salawat": await renderSalawatSettings(params); break;
+      case "azkar": await renderAzkarSettings(params); break;
+      case "azkar-read": await renderAzkarReader(params); break;
       case "subscribe": await renderSubscribe(params); break;
       case "payments": await renderPayments(); break;
       case "profile": renderProfile(); break;
@@ -1048,6 +1052,7 @@
             <div class="btn-row">
               <button type="button" class="btn btn-primary" data-adhan="${esc(d.id)}">Adhan</button>
               <button type="button" class="btn btn-secondary" data-salawat="${esc(d.id)}">Salawat</button>
+              <button type="button" class="btn btn-secondary" data-azkar="${esc(d.id)}">Azkar</button>
             </div>
           </article>`).join("")}
         <p class="lead" style="font-size:0.8rem;margin-top:16px">Salawat reminders are free. The device plays automatically when a voice is uploaded in Admin.</p>
@@ -1057,6 +1062,9 @@
     });
     app.querySelectorAll("[data-salawat]").forEach((btn) => {
       btn.onclick = () => setRoute("salawat", new URLSearchParams({ pid: btn.dataset.salawat }));
+    });
+    app.querySelectorAll("[data-azkar]").forEach((btn) => {
+      btn.onclick = () => setRoute("azkar", new URLSearchParams({ pid: btn.dataset.azkar }));
     });
   }
 
@@ -1270,6 +1278,114 @@
         toast(err.message, "error");
       }
     };
+  }
+
+  const AZKAR_SESSIONS = [
+    ["morning", "Morning (after Fajr)"],
+    ["afternoon", "Afternoon / Evening (after Asr)"],
+    ["night", "Night (before sleep)"],
+    ["after_prayer", "After each prayer"],
+    ["waking", "Waking up"],
+  ];
+
+  async function renderAzkarSettings(params) {
+    screenTitle.textContent = MAIN_TITLES.azkar;
+    const pid = (params && params.get("pid")) || (state.devices[0] && state.devices[0].id) || "";
+    if (!pid) {
+      app.innerHTML = `<div class="screen empty">Pick a device first.</div>`;
+      return;
+    }
+    app.innerHTML = `<div class="screen empty">Loading Azkar settings…</div>`;
+    let companion;
+    try {
+      const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion");
+      companion = data.companion || {};
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    const az = companion.azkar || {
+      morning: 1, afternoon: 1, night: 1, after_prayer: 0, waking: 0, speak: 1, count: 5, trigger: "after_prayer",
+    };
+    const sessBoxes = AZKAR_SESSIONS.map(([key, label]) =>
+      `<label class="field row"><input type="checkbox" data-az-session="${key}" ${az[key] ? "checked" : ""}> ${label}</label>`).join("");
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">Device ${esc(pid)}. Azkar is free on the player. Content comes from Admin uploads only.</p>
+        <div class="field"><label>Sessions</label>${sessBoxes}</div>
+        <div class="field"><label>How many items per reminder</label>
+          <input type="number" id="az-count" min="1" max="32" value="${esc(String(az.count || 5))}">
+        </div>
+        <label class="field row"><input type="radio" name="az-trigger" value="after_prayer" ${az.trigger !== "time" ? "checked" : ""}> Remind after prayer time</label>
+        <label class="field row"><input type="radio" name="az-trigger" value="time" ${az.trigger === "time" ? "checked" : ""}> Fixed schedule (with prayer windows)</label>
+        <label class="field row"><input type="checkbox" id="az-speak" ${az.speak ? "checked" : ""}> Speak first item (when audio uploaded)</label>
+        <label class="field row"><input type="checkbox" id="az-showonly" ${az.speak === 0 ? "checked" : ""}> Show only (no auto audio)</label>
+        <button type="button" class="btn btn-primary" id="az-save">Save</button>
+        <a class="link link-block" href="#/azkar-read?session=morning">Read today's Azkar</a>
+        <p class="lead" id="az-status" style="font-size:0.85rem;margin-top:8px"></p>
+        <a class="link link-block" href="#/worship">Back to Worship</a>
+      </div>`;
+    const showOnly = $("#az-showonly");
+    const speak = $("#az-speak");
+    showOnly.onchange = () => { if (showOnly.checked) speak.checked = false; };
+    speak.onchange = () => { if (speak.checked) showOnly.checked = false; };
+    $("#az-save").onclick = async () => {
+      const btn = $("#az-save");
+      setBusy(btn, true, "Saving…");
+      const patchAz = { count: Number($("#az-count").value) || 5, trigger: "after_prayer", speak: 1 };
+      AZKAR_SESSIONS.forEach(([key]) => {
+        const cb = app.querySelector('[data-az-session="' + key + '"]');
+        patchAz[key] = cb && cb.checked ? 1 : 0;
+      });
+      const trig = app.querySelector('input[name="az-trigger"]:checked');
+      if (trig) patchAz.trigger = trig.value;
+      patchAz.speak = showOnly.checked ? 0 : (speak.checked ? 1 : 0);
+      try {
+        const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion", {
+          method: "PATCH",
+          body: { companion: { azkar: patchAz } },
+        });
+        setBusy(btn, false);
+        $("#az-status").textContent = data.sent_to_device ? "Saved. Device updates on next check-in." : "Saved.";
+        toast("Azkar settings saved.", "ok");
+      } catch (err) {
+        setBusy(btn, false);
+        toast(err.message, "error");
+      }
+    };
+  }
+
+  async function renderAzkarReader(params) {
+    const session = (params && params.get("session")) || "morning";
+    screenTitle.textContent = MAIN_TITLES["azkar-read"];
+    app.innerHTML = `<div class="screen empty">Loading Azkar…</div>`;
+    let data;
+    try {
+      data = await api("/api/user/azkar?session=" + encodeURIComponent(session));
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      return;
+    }
+    const items = data.items || [];
+    const tabs = AZKAR_SESSIONS.map(([key, label]) =>
+      `<a class="link" href="#/azkar-read?session=${encodeURIComponent(key)}" ${key === session ? 'style="font-weight:600"' : ""}>${esc(label)}</a>`).join(" · ");
+    if (!items.length) {
+      app.innerHTML = `<div class="screen"><p class="lead">${tabs}</p><p class="empty">No Azkar uploaded for this session yet.</p>
+        <a class="link link-block" href="#/worship">Back</a></div>`;
+      return;
+    }
+    app.innerHTML = `
+      <div class="screen">
+        <p class="lead">${tabs}</p>
+        ${items.map((it) => `
+          <article class="card" style="margin-top:12px">
+            <p class="arabic-block" dir="rtl" style="font-size:1.2rem;line-height:1.5">${esc(it.arabic || "")}</p>
+            <p style="margin-top:8px"><em>${esc(it.translit || "")}</em></p>
+            <p>${esc(it.meaning || "")}</p>
+            <p class="hint">Repeat × ${esc(String(it.repeat || 1))}${it.source ? " · " + esc(it.source) : ""}</p>
+          </article>`).join("")}
+        <a class="link link-block" href="#/worship">Back to Worship</a>
+      </div>`;
   }
 
   function renderHelp() {

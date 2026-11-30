@@ -32,7 +32,11 @@ DEFAULT_COMPANION: dict[str, Any] = {
         "on": 1, "every": 10, "voice": "default", "vol": 70,
         "quiet": [22, 6], "days": [1, 1, 1, 1, 1, 1, 1],
     },
-    "azkar": {"morning": 1, "afternoon": 1, "night": 1, "after_prayer": 0, "waking": 0, "speak": 1},
+    "azkar": {
+        "morning": 1, "afternoon": 1, "night": 1,
+        "after_prayer": 0, "waking": 0,
+        "speak": 1, "count": 5, "trigger": "after_prayer",
+    },
     "hadith_daily": {"count": 1, "times": []},
     "silent_until": 0,
     "start_screen": "home",

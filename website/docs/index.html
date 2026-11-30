@@ -97,6 +97,7 @@
     <button type="button" data-tab="audit">Audit</button>
     <button type="button" data-tab="adhan">Adhan</button>
     <button type="button" data-tab="salawat">Salawat</button>
+    <button type="button" data-tab="azkar">Azkar</button>
     <button type="button" data-tab="huruf">Huruf</button>
     <button type="button" data-tab="hadith">Hadith</button>
     <button type="button" data-tab="qa">Q&amp;A</button>
@@ -218,6 +219,62 @@
           <input type="number" name="salawat_quiet_end" min="0" max="23" value="6"></label>
         <button type="submit">Save defaults</button>
       </form>
+    </div>
+  </section>
+
+  <section id="tab-azkar" hidden>
+    <div class="box">
+      <p class="hint">Authentic Azkar only — upload Arabic, transliteration and meaning from your sources. Nothing is pre-loaded.</p>
+      <label class="row"><span>Session</span>
+        <select id="azkarSession">
+          <option value="morning">Morning (after Fajr)</option>
+          <option value="afternoon">Afternoon / Evening (after Asr)</option>
+          <option value="night">Night (before sleep)</option>
+          <option value="after_prayer">After prayer (optional)</option>
+          <option value="waking">Waking up (optional)</option>
+        </select>
+      </label>
+      <button type="button" id="azkarRefresh">Refresh list</button>
+      <p id="azkarVersion" class="hint"></p>
+      <div id="azkarList"></div>
+    </div>
+    <div class="box">
+      <b>Add / edit item</b>
+      <form id="azkarForm">
+        <input type="hidden" id="azkarEditId" value="">
+        <label class="row"><span>Session</span>
+          <select id="azkarFormSession" name="session">
+            <option value="morning">morning</option>
+            <option value="afternoon">afternoon</option>
+            <option value="night">night</option>
+            <option value="after_prayer">after_prayer</option>
+            <option value="waking">waking</option>
+          </select>
+        </label>
+        <label class="row"><span>Arabic (app)</span>
+          <textarea id="azkarArabic" rows="3" placeholder="Full Arabic text"></textarea></label>
+        <label class="row"><span>Transliteration</span>
+          <textarea id="azkarTranslit" rows="2"></textarea></label>
+        <label class="row"><span>Meaning</span>
+          <textarea id="azkarMeaning" rows="2"></textarea></label>
+        <label class="row"><span>Repeat count</span>
+          <input id="azkarRepeat" type="number" min="1" max="999" value="1"></label>
+        <label class="row"><span>Source</span>
+          <input id="azkarSource" type="text" maxlength="300"></label>
+        <label class="row"><span>Audio MP3</span>
+          <input id="azkarAudioFile" type="file" accept="audio/mpeg,.mp3"></label>
+        <label class="row"><span>Or audio URL</span>
+          <input id="azkarAudioLink" type="url" placeholder="https://…mp3"></label>
+        <button type="submit">Save item</button>
+        <button type="button" id="azkarFormClear">Clear</button>
+      </form>
+    </div>
+    <div class="box">
+      <b>Excel import</b>
+      <p class="hint">Columns: Session, Arabic, Transliteration, Meaning, Repeat, Source</p>
+      <input id="azkarXlsx" type="file" accept=".xlsx">
+      <button type="button" id="azkarXlsxGo">Import</button>
+      <p id="azkarXlsxMsg" class="hint"></p>
     </div>
   </section>
 
@@ -1028,6 +1085,129 @@ async function pollJob(jid, progEl) {
   }
 }
 
+let azkarCache = [];
+
+async function loadAzkar() {
+  const session = ($("azkarSession").value || "morning").trim();
+  const d = await call("/azkar?session=" + encodeURIComponent(session));
+  azkarCache = d.items || [];
+  $("azkarVersion").textContent = "Version " + (d.version || 0) + " · " + azkarCache.length + " item(s)";
+  const box = $("azkarList");
+  box.replaceChildren();
+  if (!azkarCache.length) {
+    box.appendChild(el("p", { class: "hint", text: "No items yet for this session." }));
+    return;
+  }
+  azkarCache.forEach((it, idx) => {
+    const card = el("div", { class: "box", style: "margin:8px 0" });
+    card.appendChild(el("p", { text: "#" + (idx + 1) + " · " + (it.translit || "").slice(0, 80) }));
+    card.appendChild(el("p", { class: "hint", text: (it.meaning || "").slice(0, 120) }));
+    const row = el("div", { class: "row-btns" });
+    const up = el("button", { type: "button", text: "↑" });
+    up.onclick = () => run(async () => {
+      if (idx <= 0) return;
+      const ids = azkarCache.map((x) => x.id);
+      [ids[idx - 1], ids[idx]] = [ids[idx], ids[idx - 1]];
+      await call("/azkar/reorder", "POST", { session, ids });
+      await loadAzkar();
+    });
+    const dn = el("button", { type: "button", text: "↓" });
+    dn.onclick = () => run(async () => {
+      if (idx >= azkarCache.length - 1) return;
+      const ids = azkarCache.map((x) => x.id);
+      [ids[idx], ids[idx + 1]] = [ids[idx + 1], ids[idx]];
+      await call("/azkar/reorder", "POST", { session, ids });
+      await loadAzkar();
+    });
+    const ed = el("button", { type: "button", text: "Edit" });
+    ed.onclick = () => {
+      $("azkarEditId").value = String(it.id);
+      $("azkarFormSession").value = it.session;
+      $("azkarArabic").value = it.arabic || "";
+      $("azkarTranslit").value = it.translit || "";
+      $("azkarMeaning").value = it.meaning || "";
+      $("azkarRepeat").value = it.repeat_count || 1;
+      $("azkarSource").value = it.source || "";
+    };
+    const del = el("button", { type: "button", text: "Delete" });
+    del.onclick = () => confirm("Delete this item?") && run(async () => {
+      await call("/azkar/" + it.id, "DELETE");
+      await loadAzkar();
+    });
+    row.append(up, dn, ed, del);
+    card.appendChild(row);
+    box.appendChild(card);
+  });
+}
+$("azkarRefresh").onclick = () => run(() => loadAzkar());
+$("azkarSession").onchange = () => run(() => loadAzkar());
+$("azkarFormClear").onclick = () => {
+  $("azkarEditId").value = "";
+  $("azkarForm").reset();
+};
+$("azkarForm").onsubmit = e => {
+  e.preventDefault();
+  run(async () => {
+    const id = ($("azkarEditId").value || "").trim();
+    const body = {
+      session: $("azkarFormSession").value,
+      arabic: $("azkarArabic").value,
+      translit: $("azkarTranslit").value,
+      meaning: $("azkarMeaning").value,
+      repeat_count: Number($("azkarRepeat").value) || 1,
+      source: $("azkarSource").value,
+    };
+  const file = $("azkarAudioFile").files[0];
+  const link = ($("azkarAudioLink").value || "").trim();
+  if (file || link) {
+    const fd = new FormData();
+    Object.entries(body).forEach(([k, v]) => fd.append(k, v));
+    if (file) fd.append("file", file);
+    if (link) fd.append("link", link);
+    if (id) {
+      const r = await fetch(API + "/api/admin/azkar/" + id, {
+        method: "PATCH", headers: { "X-Admin-Password": password }, body: fd,
+      });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Save failed");
+    } else {
+      const created = await call("/azkar", "POST", body);
+      const nid = created.item && created.item.id;
+      if (nid && (file || link)) {
+        const fd2 = new FormData();
+        if (file) fd2.append("file", file);
+        if (link) fd2.append("link", link);
+        const r = await fetch(API + "/api/admin/azkar/" + nid, {
+          method: "PATCH", headers: { "X-Admin-Password": password }, body: fd2,
+        });
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Audio upload failed");
+      }
+    }
+  } else if (id) {
+    await call("/azkar/" + id, "PATCH", body);
+  } else {
+    await call("/azkar", "POST", body);
+  }
+    $("azkarAudioFile").value = "";
+    $("azkarAudioLink").value = "";
+    setMsg("Azkar saved.", true);
+    await loadAzkar();
+  });
+};
+$("azkarXlsxGo").onclick = () => run(async () => {
+  const f = $("azkarXlsx").files[0];
+  if (!f) throw new Error("Choose an .xlsx file");
+  const fd = new FormData();
+  fd.append("file", f);
+  const r = await fetch(API + "/api/admin/azkar/import-excel", {
+    method: "POST", headers: { "X-Admin-Password": password }, body: fd,
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || (d.errors && d.errors[0]) || "Import failed");
+  $("azkarXlsxMsg").textContent = "Imported " + (d.added || 0) + " row(s).";
+  $("azkarXlsxMsg").className = "hint ok";
+  await loadAzkar();
+});
+
 $("hadithPreview").onclick = () => run(async () => {
   const f = $("hadithFile").files[0];
   if (!f) throw new Error("Choose an .xlsx file");
@@ -1367,7 +1547,7 @@ $("storageSave").onclick = () => run(async () => {
 });
 
 function showTab(name) {
-  ["devices","users","billing","subscriptions","payments","analysis","audit","adhan","salawat","huruf","hadith","qa","songs","storage","api"].forEach(t => {
+  ["devices","users","billing","subscriptions","payments","analysis","audit","adhan","salawat","azkar","huruf","hadith","qa","songs","storage","api"].forEach(t => {
     $("tab-" + t).hidden = t !== name;
   });
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
@@ -1379,6 +1559,7 @@ function showTab(name) {
   if (name === "audit") loadAudit().catch(e => setMsg(e.message, false));
   if (name === "adhan") loadAdhan().catch(e => setMsg(e.message, false));
   if (name === "salawat") loadSalawat().catch(e => setMsg(e.message, false));
+  if (name === "azkar") loadAzkar().catch(e => setMsg(e.message, false));
   if (name === "huruf") loadHuruf().catch(e => setMsg(e.message, false));
   if (name === "hadith") loadHadithLive().catch(e => setMsg(e.message, false));
   if (name === "qa") loadQaLive().catch(e => setMsg(e.message, false));

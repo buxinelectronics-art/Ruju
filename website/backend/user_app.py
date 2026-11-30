@@ -745,6 +745,24 @@ def get_companion(pid):
     return jsonify(companion=companion_mod.build_payload(pid, include_days=True))
 
 
+@bp.get("/api/user/azkar")
+@require_user
+def user_azkar():
+    session = str(request.args.get("session") or "morning").strip().lower()
+    import azkar_ext
+    if session not in azkar_ext.SESSIONS:
+        return _json_error("Invalid session", 400)
+    if not db.available():
+        return jsonify(version=0, session=session, count=0, items=[])
+    items = azkar_ext.fetch_session_items(session, include_arabic=True)
+    return jsonify(
+        version=azkar_ext._version(),
+        session=session,
+        count=len(items),
+        items=items,
+    )
+
+
 @bp.get("/api/user/salawat/voices")
 @require_user
 def user_salawat_voices():

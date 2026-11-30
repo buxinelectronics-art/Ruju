@@ -48,8 +48,10 @@ try:
     import db as app_db  # noqa: F811
     import user_app
     import admin_ext
+    import azkar_ext
     app.register_blueprint(user_app.bp)
     app.register_blueprint(admin_ext.bp)
+    app.register_blueprint(azkar_ext.bp)
 except Exception as _ext_err:
     import logging as _logging
     _logging.getLogger("ruju").exception("user_app/admin_ext not loaded: %s", _ext_err)
@@ -551,6 +553,8 @@ def admin_login():
     # Songs uploads may be up to 10 MB; Excel previews up to 20 MB; else 8 MB.
     if request.path.startswith("/api/admin/songs"):
         app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024 + 256 * 1024
+    elif request.path.startswith("/api/admin/azkar/import"):
+        app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024 + 256 * 1024
     elif "/preview" in request.path and (
         request.path.startswith("/api/admin/qa") or request.path.startswith("/api/admin/hadith")
     ):

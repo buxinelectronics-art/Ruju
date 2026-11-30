@@ -354,6 +354,62 @@ def parse_hadith_xlsx(raw: bytes) -> tuple[list[dict], list[str]]:
     return rows, errors
 
 
+AZKAR_SESSIONS = frozenset({"morning", "afternoon", "night", "after_prayer", "waking"})
+
+
+def parse_azkar_xlsx(raw: bytes) -> tuple[list[dict], list[str]]:
+    from openpyxl import load_workbook
+    from io import BytesIO
+
+    errors: list[str] = []
+    rows: list[dict] = []
+    wb = load_workbook(BytesIO(raw), read_only=True, data_only=True)
+    ws = wb.active
+    header = [str(c.value or "").strip() for c in next(ws.iter_rows(min_row=1, max_row=1))]
+    need = ["Session", "Arabic", "Transliteration", "Meaning", "Repeat", "Source"]
+    if [h.lower() for h in header[:6]] != [n.lower() for n in need]:
+        return [], ["First row must be: Session, Arabic, Transliteration, Meaning, Repeat, Source"]
+    for i, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
+        if not row or all(v is None or str(v).strip() == "" for v in row):
+            continue
+        session, arabic, translit, meaning, repeat, source = (list(row) + [None] * 6)[:6]
+        err_prefix = f"Row {i}: "
+        session = str(session or "").strip().lower()
+        if session not in AZKAR_SESSIONS:
+            errors.append(err_prefix + f"Session must be one of: {', '.join(sorted(AZKAR_SESSIONS))}")
+            continue
+        arabic = str(arabic or "").strip()
+        translit = str(translit or "").strip()
+        meaning = str(meaning or "").strip()
+        source = str(source or "").strip()
+        try:
+            rep = int(repeat) if repeat is not None and str(repeat).strip() != "" else 1
+        except (TypeError, ValueError):
+            errors.append(err_prefix + "Repeat must be an integer")
+            continue
+        if rep < 1 or rep > 999:
+            errors.append(err_prefix + "Repeat must be 1..999")
+        if len(translit) > 4000:
+            errors.append(err_prefix + "Transliteration max 4000 characters")
+        if len(meaning) > 8000:
+            errors.append(err_prefix + "Meaning max 8000 characters")
+        if len(arabic) > 8000:
+            errors.append(err_prefix + "Arabic max 8000 characters")
+        if len(source) > 300:
+            errors.append(err_prefix + "Source max 300 characters")
+        if not translit and not meaning:
+            errors.append(err_prefix + "Transliteration or Meaning required")
+        rows.append({
+            "session": session,
+            "arabic": arabic,
+            "translit": translit,
+            "meaning": meaning,
+            "repeat_count": rep,
+            "source": source,
+        })
+    return rows, errors
+
+
 def parse_qa_xlsx(raw: bytes) -> tuple[list[dict], list[str]]:
     from openpyxl import load_workbook
     from io import BytesIO
