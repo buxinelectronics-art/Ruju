@@ -5174,7 +5174,9 @@ static const int AZKAR_SESS_COUNT = 6;
        jsonFind(buf, "url", itemAudioUrl, sizeof(itemAudioUrl));
        azkarBody[0] = 0;
        azkarLines = 0;
-       if (!hadithTitle[0] && azkarReciter[0])
+       // Never show a URL on the OLED — title/reciter only.
+       if (!strncmp(hadithTitle, "http", 4)) hadithTitle[0] = 0;
+       if (!hadithTitle[0] && azkarReciter[0] && strncmp(azkarReciter, "http", 4))
          snprintf(hadithTitle, sizeof(hadithTitle), "%.22s", azkarReciter);
        azkarPhase = LP_READY;
        dirty = true;

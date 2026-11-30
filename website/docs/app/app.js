@@ -37,17 +37,19 @@
     "daily-ayah": "Daily Ayah",
     "daily-dua": "Daily Dua",
     names99: "99 Names",
+    songs: "Songs",
     "worship-features": "Worship settings",
   };
   const NAV_SECTION = {
     devices: "devices", worship: "worship", adhan: "worship", salawat: "worship",
     azkar: "worship", "azkar-read": "worship", hadith: "worship", "hadith-read": "worship",
     tasbih: "worship", hijri: "worship", "prayer-log": "worship", qibla: "worship",
-    zakat: "worship", "worship-features": "worship",
+    zakat: "worship", "worship-features": "worship", songs: "worship",
     quran: "quran", "quran-tools": "quran", "daily-ayah": "quran", "daily-dua": "quran", names99: "quran",
     device: "device", add: "device", subscribe: "device", "device-settings": "device",
     profile: "profile", payments: "profile", help: "profile",
   };
+  const CONTENT_BASE = (window.RUJU_CONTENT || "https://buxinelectronics-art.github.io/Ruju").replace(/\/$/, "");
   const PRAYER_NAMES = ["fajr", "dhuhr", "asr", "maghrib", "isha"];
   const KAABA_LAT = 21.4225;
   const KAABA_LON = 39.8262;
@@ -1245,6 +1247,7 @@
       case "daily-ayah": await renderDailyAyah(); break;
       case "daily-dua": await renderDailyDua(); break;
       case "names99": await renderNames99(); break;
+      case "songs": await renderSongsLibrary(); break;
       case "quran-tools": await renderQuranTools(); break;
       case "qibla": await renderQibla(); break;
       case "prayer-log": await renderPrayerLog(); break;
@@ -1289,6 +1292,8 @@
           <button type="button" class="hub-btn" data-go="qibla">Qibla<span class="sub">Compass or bearing</span></button>
           <button type="button" class="hub-btn" data-go="zakat">Zakat calculator<span class="sub">Estimate — confirm with a scholar</span></button>
           <button type="button" class="hub-btn" data-go="worship-features">Friday, Ramadan &amp; fasting<span class="sub">Companion sync</span></button>
+          <button type="button" class="hub-btn" data-go="azkar-read">Adhkar player<span class="sub">Listen on phone</span></button>
+          <button type="button" class="hub-btn" data-go="songs">Songs<span class="sub">Audio library</span></button>
         </div>
         <div style="margin-top:18px">${devSection}</div>
       </div>`;
@@ -1891,47 +1896,18 @@
     app.innerHTML = `
       <div class="screen">
         <p class="lead">${tabs}</p>
-        <p class="hint" id="az-play-state">Stopped</p>
-        ${items.map((it, idx) => `
+        ${items.map((it) => `
           <article class="card" style="margin-top:12px">
             <h2 style="margin:0;font-size:1.05rem">${esc(it.title || "Azkar")}</h2>
             ${it.reciter ? `<p class="hint" style="margin-top:4px">${esc(it.reciter)}</p>` : ""}
-            ${it.url ? `<button type="button" class="btn btn-secondary" data-az-idx="${idx}" data-az-play="${esc(it.url)}">Play</button>
-              <button type="button" class="btn btn-sm btn-secondary" data-az-stop hidden>Stop</button>` : `<p class="hint">No audio</p>`}
+            ${it.url
+              ? `<audio controls preload="none" referrerpolicy="no-referrer" data-audio-src="${esc(it.url)}" style="width:100%;margin-top:8px"></audio>
+                 <p class="hint err" data-audio-err hidden>Audio not working</p>`
+              : `<p class="hint err">Audio not working</p>`}
           </article>`).join("")}
         <a class="link link-block" href="#/worship">Back to Worship</a>
       </div>`;
-    let azAudio = null;
-    let azIdx = -1;
-    const stateEl = () => $("#az-play-state");
-    const stopAz = () => {
-      if (azAudio) { azAudio.pause(); azAudio = null; }
-      azIdx = -1;
-      if (stateEl()) stateEl().textContent = "Stopped";
-      app.querySelectorAll("[data-az-stop]").forEach((b) => { b.hidden = true; });
-    };
-    const playAt = (idx) => {
-      const btn = app.querySelector('[data-az-idx="' + idx + '"]');
-      if (!btn) { stopAz(); return; }
-      stopAz();
-      azIdx = idx;
-      azAudio = new Audio(btn.getAttribute("data-az-play"));
-      azAudio.preload = "none";
-      const stopBtn = btn.parentElement && btn.parentElement.querySelector("[data-az-stop]");
-      if (stopBtn) stopBtn.hidden = false;
-      if (stateEl()) stateEl().textContent = "Playing — " + (items[idx].title || "Azkar");
-      azAudio.play().catch((err) => toast(err.message || "Play failed", "error"));
-      azAudio.onended = () => {
-        if (idx + 1 < items.length && items[idx + 1].url) playAt(idx + 1);
-        else stopAz();
-      };
-    };
-    app.querySelectorAll("[data-az-play]").forEach((btn) => {
-      btn.onclick = () => playAt(Number(btn.getAttribute("data-az-idx")));
-    });
-    app.querySelectorAll("[data-az-stop]").forEach((btn) => {
-      btn.onclick = () => stopAz();
-    });
+    bindSoloAudioPlayers(app);
   }
 
   function normHmInput(val) {
@@ -2391,49 +2367,83 @@
     }
   }
 
+  function bindSoloAudioPlayers(root) {
+    const nodes = root.querySelectorAll("audio[data-audio-src], audio[src]");
+    nodes.forEach((a) => {
+      const src = a.getAttribute("data-audio-src") || a.getAttribute("src") || "";
+      if (!a.getAttribute("src") && src) a.src = src;
+      a.preload = "none";
+      a.setAttribute("referrerpolicy", "no-referrer");
+      let triedProxy = false;
+      a.addEventListener("play", () => {
+        root.querySelectorAll("audio").forEach((other) => {
+          if (other !== a && !other.paused) other.pause();
+        });
+      });
+      a.addEventListener("error", () => {
+        if (!triedProxy && src && /^https?:\/\//i.test(src)) {
+          triedProxy = true;
+          a.src = API + "/api/media/proxy?url=" + encodeURIComponent(src);
+          try { a.load(); } catch (_) {}
+          return;
+        }
+        a.hidden = true;
+        const err = a.parentElement && a.parentElement.querySelector("[data-audio-err]");
+        if (err) err.hidden = false;
+      });
+    });
+  }
+
   function bindAudioOnlyList(items, emptyMsg) {
     if (!items.length) {
       app.innerHTML = `<div class="screen"><div class="empty-state">${emptyMsg}</div></div>`;
       return;
     }
     app.innerHTML = `<div class="screen">
-      <p class="hint" id="audio-play-state">Stopped</p>
-      ${items.map((it, idx) => `
+      ${items.map((it) => `
         <article class="card">
-          <h2>${esc(it.title || it.translit || "Track")}</h2>
-          ${it.url ? `<button type="button" class="btn btn-secondary" data-au-idx="${idx}" data-au-url="${esc(it.url)}">Play</button>
-            <button type="button" class="btn btn-sm btn-secondary" data-au-stop hidden>Stop</button>` : `<p class="hint">No audio</p>`}
+          <h2>${esc(it.title || "Track")}</h2>
+          ${it.reciter ? `<p class="hint">${esc(it.reciter)}</p>` : ""}
+          ${it.url
+            ? `<audio controls preload="none" referrerpolicy="no-referrer" data-audio-src="${esc(it.url)}" style="width:100%;margin-top:8px"></audio>
+               <p class="hint err" data-audio-err hidden>Audio not working</p>`
+            : `<p class="hint err">Audio not working</p>`}
         </article>`).join("")}
     </div>`;
-    let audio = null;
-    const stop = () => {
-      if (audio) { audio.pause(); audio = null; }
-      const st = $("#audio-play-state");
-      if (st) st.textContent = "Stopped";
-      app.querySelectorAll("[data-au-stop]").forEach((b) => { b.hidden = true; });
-    };
-    const playAt = (idx) => {
-      const btn = app.querySelector('[data-au-idx="' + idx + '"]');
-      if (!btn) { stop(); return; }
-      stop();
-      audio = new Audio(btn.getAttribute("data-au-url"));
-      audio.preload = "none";
-      const stopBtn = btn.parentElement && btn.parentElement.querySelector("[data-au-stop]");
-      if (stopBtn) stopBtn.hidden = false;
-      const st = $("#audio-play-state");
-      if (st) st.textContent = "Playing — " + (items[idx].title || items[idx].translit || "Track");
-      audio.play().catch((err) => toast(err.message || "Play failed", "error"));
-      audio.onended = () => {
-        if (idx + 1 < items.length && items[idx + 1].url) playAt(idx + 1);
-        else stop();
-      };
-    };
-    app.querySelectorAll("[data-au-idx]").forEach((btn) => {
-      btn.onclick = () => playAt(Number(btn.getAttribute("data-au-idx")));
-    });
-    app.querySelectorAll("[data-au-stop]").forEach((btn) => {
-      btn.onclick = () => stop();
-    });
+    bindSoloAudioPlayers(app);
+  }
+
+  async function renderSongsLibrary() {
+    screenTitle.textContent = MAIN_TITLES.songs;
+    app.innerHTML = `<div class="screen empty">Loading songs…</div>`;
+    try {
+      const idx = await fetch(CONTENT_BASE + "/songs/index.json", { cache: "no-store" }).then((r) => {
+        if (!r.ok) throw new Error("Songs library not found");
+        return r.json();
+      });
+      const pageSize = Number(idx.pageSize) || 10;
+      const count = Number(idx.count) || 0;
+      const pages = Math.max(1, Math.ceil(count / pageSize) || 1);
+      const songs = [];
+      for (let p = 1; p <= pages; p++) {
+        const page = await fetch(
+          CONTENT_BASE + "/songs/page" + String(p).padStart(3, "0") + ".json",
+          { cache: "no-store" },
+        ).then((r) => (r.ok ? r.json() : { songs: [] }));
+        (page.songs || []).forEach((s) => {
+          if (s && s.url) {
+            songs.push({
+              title: s.title || "Song",
+              reciter: s.artist || "",
+              url: s.url,
+            });
+          }
+        });
+      }
+      bindAudioOnlyList(songs, "No songs uploaded.<br>Add content in Admin.");
+    } catch (err) {
+      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+    }
   }
 
   async function renderDailyDua() {
@@ -2443,6 +2453,7 @@
       const data = await api("/api/user/dua");
       const items = (data.items || []).map((it) => ({
         title: it.title || "Dua",
+        reciter: it.reciter || "",
         url: it.url || it.audio_url || "",
       }));
       bindAudioOnlyList(items, "No duas uploaded.<br>Add content in Admin.");
@@ -2458,6 +2469,7 @@
       const data = await api("/api/user/names99");
       const items = (data.items || []).map((it) => ({
         title: (it.number ? String(it.number) + ". " : "") + (it.title || it.translit || it.arabic || "Name"),
+        reciter: it.reciter || "",
         url: it.url || it.audio_url || "",
       }));
       bindAudioOnlyList(items, "No names uploaded.<br>Add content in Admin.");

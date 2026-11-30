@@ -39,7 +39,27 @@ CORS(app, resources={
         "allow_headers": "*",
         "expose_headers": ["Content-Type"],
     },
+    # Browser <audio> preview for archive.org / linked MP3s
+    r"/api/media.*": {
+        "origins": "*",
+        "supports_credentials": False,
+        "allow_headers": "*",
+        "expose_headers": ["Content-Type", "Accept-Ranges", "Content-Length"],
+    },
 })
+
+
+@app.after_request
+def _media_friendly_headers(resp):
+    """Allow media playback from the admin/app origin (no CSP blocking audio)."""
+    csp = resp.headers.get("Content-Security-Policy")
+    if csp and "media-src" in csp and "https:" not in csp:
+        # Widen media-src if a host CSP is present and too strict.
+        resp.headers["Content-Security-Policy"] = csp.replace(
+            "media-src", "media-src https: blob: data: mediastream:"
+        )
+    resp.headers.setdefault("Referrer-Policy", "no-referrer-when-downgrade")
+    return resp
 
 # User PWA + billing admin extensions (Neon tables). Soft-fail if DB missing at import.
 app_db = None

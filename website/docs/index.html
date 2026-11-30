@@ -39,6 +39,9 @@
   .ok { color: #060; }
   h3 { margin: 8px 0 4px; font-size: 15px; }
   audio { width: 100%; margin-top: 6px; }
+  .audio-wrap { margin: 6px 0 4px; }
+  .audio-wrap .err { margin: 4px 0 0; font-size: 13px; }
+  details.bulk-box > summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   td, th { border: 1px solid #ccc; padding: 4px; vertical-align: top; }
   .song-row { border: 1px solid #8888; border-radius: 8px; padding: 10px; margin: 8px 0; }
@@ -225,8 +228,8 @@
 
   <section id="tab-azkar" hidden>
     <div class="box">
-      <p class="hint">Audio-only Adhkar — Title, Session, Reciter, Order and audio. No text required. Never invent text.</p>
-      <label class="row"><span>Session</span>
+      <p class="hint">Audio-only Adhkar — Title, Session, Reciter, Order and audio. No text required.</p>
+      <label class="row"><span>Filter by session</span>
         <select id="azkarSession">
           <option value="">All sessions</option>
           <option value="morning">Morning (after Fajr)</option>
@@ -238,7 +241,7 @@
         </select>
       </label>
       <button type="button" id="azkarRefresh">Refresh list</button>
-      <button type="button" id="azkarSeedMakkah">Seed 11 Makkah Live links</button>
+      <button type="button" id="azkarSeedMakkah" hidden>Seed 11 Makkah Live links</button>
       <p id="azkarVersion" class="hint"></p>
       <div class="row-btns" style="margin:8px 0">
         <button type="button" id="azkarBulkEnable">Enable selected</button>
@@ -255,27 +258,6 @@
         <button type="button" id="azkarBulkDelete">Delete selected</button>
       </div>
       <div id="azkarList"></div>
-    </div>
-    <div class="box">
-      <b>Bulk import</b>
-      <p class="hint">Format: number | session | title | reciter | audio URL — saves links only (no download, no TTS). Same URL updates the item.</p>
-      <textarea id="azkarBulkText" rows="8" placeholder="01 | Morning | Morning Adhkar | Mishary Al-Afasy | https://…mp3">01 | Waking Up | When You Wake Up | Mishary Al-Afasy | https://archive.org/download/makkah-live.-net-athkar-01/MakkahLive.Net_athkar_01.mp3
-02 | General | Adhkar of Day and Night | Nasser Al-Qatami | https://archive.org/download/makkah-live.-net-athkar-01/MakkahLive.Net_athkar_02.mp3
-03 | Morning | Morning Adhkar | Mishary Al-Afasy | https://archive.org/download/makkah-live.-net-athkar-01/MakkahLive.Net_athkar_03.mp3
-04 | Evening | Evening Adhkar | Mishary Al-Afasy | https://archive.org/download/makkah-live.-net-athkar-01/MakkahLive.Net_athkar_04.mp3
-05 | Morning | Morning Adhkar | Fares Abbad | https://archive.org/download/makkah-live.-net-athkar-01/MakkahLive.Net_athkar_05.mp3
-06 | Evening | Evening Adhkar | Fares Abbad | https://archive.org/download/makkah-live.-net-athkar-01/MakkahLive.Net_athkar_06.mp3
-07 | Morning | Morning Adhkar | Muhammad Jibril | https://archive.org/download/makkah-live.-net-athkar-01/MakkahLive.Net_athkar_07.mp3
-08 | Evening | Evening Adhkar | Muhammad Jibril | https://archive.org/download/makkah-live.-net-athkar-01/MakkahLive.Net_athkar_08.mp3
-09 | Morning | Morning Adhkar | Unknown | https://archive.org/download/makkah-live.-net-athkar-01/MakkahLive.Net_athkar_09.mp3
-10 | Evening | Evening Adhkar | Unknown | https://archive.org/download/makkah-live.-net-athkar-01/MakkahLive.Net_athkar_10.mp3
-11 | Before Sleep | Before Sleep Adhkar | Mishary Al-Afasy | https://archive.org/download/makkah-live.-net-athkar-01/MakkahLive.Net_athkar_11.mp3</textarea>
-      <label class="row"><span>Or CSV/Excel text file</span>
-        <input id="azkarBulkFile" type="file" accept=".csv,.txt,.tsv"></label>
-      <button type="button" id="azkarBulkPreview">Preview</button>
-      <button type="button" id="azkarBulkSave" disabled>Save all</button>
-      <p id="azkarBulkMsg" class="hint"></p>
-      <div id="azkarBulkPreviewOut"></div>
     </div>
     <div class="box">
       <b>Add one</b>
@@ -311,18 +293,23 @@
             <input id="azkarAudioLink" type="url" placeholder="https://…mp3"></label>
           <button type="button" id="azkarUrlCheck">Preview / check URL</button>
           <p id="azkarUrlMsg" class="hint"></p>
+          <div id="azkarAddPreview"></div>
         </div>
         <button type="submit">Save</button>
         <button type="button" id="azkarFormClear">Clear</button>
       </form>
     </div>
-    <div class="box">
-      <b>Excel import (text rows)</b>
-      <p class="hint">Columns: Session, Arabic, Transliteration, Meaning, Repeat, Source — for text items. Use Bulk import above for audio links.</p>
-      <input id="azkarXlsx" type="file" accept=".xlsx">
-      <button type="button" id="azkarXlsxGo">Import</button>
-      <p id="azkarXlsxMsg" class="hint"></p>
-    </div>
+    <details class="box bulk-box">
+      <summary>Bulk import</summary>
+      <p class="hint">Format: number | session | title | reciter | audio URL — saves links only (no download). Same URL updates the item.</p>
+      <textarea id="azkarBulkText" rows="8" placeholder="01 | Morning | Morning Adhkar | Mishary Al-Afasy | https://…mp3"></textarea>
+      <label class="row"><span>Or CSV/text file</span>
+        <input id="azkarBulkFile" type="file" accept=".csv,.txt,.tsv"></label>
+      <button type="button" id="azkarBulkPreview">Preview</button>
+      <button type="button" id="azkarBulkSave" disabled>Save all</button>
+      <p id="azkarBulkMsg" class="hint"></p>
+      <div id="azkarBulkPreviewOut"></div>
+    </details>
   </section>
 
   <section id="tab-dua" hidden>
@@ -347,6 +334,7 @@
             <input id="duaAudioLink" type="url" placeholder="https://…mp3"></label>
           <button type="button" id="duaUrlCheck">Preview / check URL</button>
           <p id="duaUrlMsg" class="hint"></p>
+          <div id="duaAddPreview"></div>
         </div>
         <button type="submit">Save</button>
         <button type="button" id="duaFormClear">Clear</button>
@@ -376,6 +364,7 @@
             <input id="namesAudioLink" type="url" placeholder="https://…mp3"></label>
           <button type="button" id="namesUrlCheck">Preview / check URL</button>
           <p id="namesUrlMsg" class="hint"></p>
+          <div id="namesAddPreview"></div>
         </div>
         <button type="submit">Save</button>
         <button type="button" id="namesFormClear">Clear</button>
@@ -470,6 +459,7 @@
             <input id="songsAddLink" type="url" placeholder="https://…mp3"></label>
           <button type="button" id="songsUrlCheck">Preview / check URL</button>
           <p id="songsUrlMsg" class="hint"></p>
+          <div id="songsAddPreview"></div>
         </div>
         <button type="submit">Save</button>
         <button type="button" id="songsAddClear">Clear</button>
@@ -624,6 +614,39 @@ function labeled(span, node) {
   const lab = el("label", { class: "row" });
   lab.append(el("span", { text: span }), node);
   return lab;
+}
+/** HTML audio player: controls, solo play, proxy fallback, no URL shown. */
+function makeAudioPlayer(url) {
+  const wrap = el("div", { class: "audio-wrap" });
+  const src = (url || "").trim();
+  if (!src) {
+    wrap.appendChild(el("p", { class: "err", text: "Audio not working" }));
+    return wrap;
+  }
+  const a = el("audio", { controls: "controls", preload: "none" });
+  a.setAttribute("referrerpolicy", "no-referrer");
+  const fail = el("p", { class: "err", text: "Audio not working" });
+  fail.style.display = "none";
+  let triedProxy = false;
+  const proxyUrl = () => API + "/api/media/proxy?url=" + encodeURIComponent(src);
+  a.src = src;
+  a.addEventListener("play", () => {
+    document.querySelectorAll("audio").forEach((other) => {
+      if (other !== a && !other.paused) other.pause();
+    });
+  });
+  a.addEventListener("error", () => {
+    if (!triedProxy && /^https?:\/\//i.test(src)) {
+      triedProxy = true;
+      a.src = proxyUrl();
+      try { a.load(); } catch (_) {}
+      return;
+    }
+    a.style.display = "none";
+    fail.style.display = "block";
+  });
+  wrap.append(a, fail);
+  return wrap;
 }
 function fillSelect(sel, options, value) {
   sel.replaceChildren();
@@ -956,22 +979,25 @@ function mp3Card(title, fileKey, statusObj, onUpload) {
     st.textContent = `${fileKey}: ${statusObj.source || "?"} · ${fmtBytes(statusObj.size)}`;
   } else st.textContent = `${fileKey}: not set yet`;
   box.appendChild(st);
-  if (statusObj && statusObj.url) {
-    const a = el("audio", { controls: "controls", preload: "none" });
-    a.src = statusObj.url;
-    box.appendChild(a);
-  }
+  if (statusObj && statusObj.url) box.appendChild(makeAudioPlayer(statusObj.url));
+  else box.appendChild(el("p", { class: "err", text: "Audio not working" }));
   const prov = providerSelect();
   const link = el("input", { type: "url", maxlength: "250", placeholder: "Or paste https://…mp3 link" });
   const input = el("input", { type: "file", accept: "audio/mpeg,.mp3" });
+  const preview = el("div");
+  link.oninput = () => {
+    preview.replaceChildren();
+    const u = link.value.trim();
+    if (u) preview.appendChild(makeAudioPlayer(u));
+  };
   const btn = el("button", { type: "button", text: "Upload / replace" });
   btn.onclick = () => run(async () => {
     await onUpload({ file: input.files[0] || null, link: link.value.trim(), provider: prov.value });
-    input.value = ""; link.value = "";
+    input.value = ""; link.value = ""; preview.replaceChildren();
     setMsg(fileKey + " updated.", true);
     await loadAdhan();
   });
-  box.append(labeled("Storage", prov), labeled("Paste link", link), input, btn);
+  box.append(labeled("Storage", prov), labeled("Paste link", link), preview, input, btn);
   return box;
 }
 
@@ -1012,11 +1038,8 @@ async function loadSalawat() {
       class: "hint",
       text: `Current: ${v.source || "?"} · ${fmtBytes(v.size)}`,
     }));
-    if (v.url) {
-      const a = el("audio", { controls: "controls", preload: "none" });
-      a.src = v.url;
-      root.appendChild(a);
-    }
+    if (v.url) root.appendChild(makeAudioPlayer(v.url));
+    else root.appendChild(el("p", { class: "err", text: "Audio not working" }));
     const delBtn = el("button", { type: "button", text: "Remove audio" });
     delBtn.onclick = () => confirm("Remove the Salawat audio?") && run(async () => {
       await call("/content/salawat/" + encodeURIComponent(v.id), "DELETE");
@@ -1219,6 +1242,11 @@ async function loadAzkar() {
   const d = await call(path);
   azkarCache = d.items || [];
   $("azkarVersion").textContent = "Version " + (d.version || 0) + " · " + azkarCache.length + " item(s)";
+  const makkahN = azkarCache.filter((it) =>
+    String(it.audio_url || it.url || "").includes("makkah-live")
+  ).length;
+  const seedBtn = $("azkarSeedMakkah");
+  if (seedBtn) seedBtn.hidden = makkahN >= 11;
   const box = $("azkarList");
   box.replaceChildren();
   if (!azkarCache.length) {
@@ -1231,15 +1259,15 @@ async function loadAzkar() {
     const cb = el("input", { type: "checkbox" });
     cb.setAttribute("data-azkar-id", String(it.id));
     head.appendChild(cb);
-    const title = (it.title || it.translit || "Azkar").slice(0, 80);
+    const title = (it.title || "Azkar").slice(0, 80);
     head.appendChild(el("span", {
       text: "#" + (it.item_number || idx + 1) + " [" + it.session + "] "
         + (it.enabled ? "ON" : "off") + " · " + title
         + (it.reciter ? " — " + it.reciter : ""),
     }));
     card.appendChild(head);
-    if (it.audio_url) card.appendChild(el("p", { class: "hint", text: it.audio_url.slice(0, 120) }));
-    if (it.meaning) card.appendChild(el("p", { class: "hint", text: (it.meaning || "").slice(0, 120) }));
+    const audioUrl = it.audio_url || it.url || "";
+    card.appendChild(makeAudioPlayer(audioUrl));
     const row = el("div", { class: "row-btns" });
     if (session) {
       const up = el("button", { type: "button", text: "↑" });
@@ -1268,13 +1296,19 @@ async function loadAzkar() {
       $("azkarReciter").value = it.reciter || "";
       $("azkarNumber").value = it.item_number || 0;
       $("azkarEnabled").checked = !!it.enabled;
-      $("azkarAudioLink").value = it.audio_url || it.url || "";
-      const useUrl = !!(it.audio_url || it.url || "");
+      $("azkarAudioLink").value = audioUrl;
+      const useUrl = !!audioUrl;
       document.querySelectorAll('input[name="azkarAudioMode"]').forEach((r) => {
         r.checked = useUrl ? r.value === "url" : r.value === "file";
       });
       $("azkarFileBox").hidden = useUrl;
       $("azkarUrlBox").hidden = !useUrl;
+      const prev = $("azkarAddPreview");
+      if (prev) {
+        prev.replaceChildren();
+        if (audioUrl) prev.appendChild(makeAudioPlayer(audioUrl));
+      }
+      $("azkarForm").scrollIntoView({ behavior: "smooth", block: "start" });
     };
     const del = el("button", { type: "button", text: "Delete" });
     del.onclick = () => confirm("Delete this item?") && run(async () => {
@@ -1327,24 +1361,52 @@ bindAudioMode("duaAudioMode", "duaFileBox", "duaUrlBox");
 bindAudioMode("namesAudioMode", "namesFileBox", "namesUrlBox");
 bindAudioMode("songsAudioMode", "songsFileBox", "songsUrlBox");
 
-async function checkAudioUrl(url, msgEl) {
+async function checkAudioUrl(url, msgEl, previewEl) {
   msgEl.textContent = "Checking…";
   msgEl.className = "hint";
   await call("/content/check-url", "POST", { url });
   msgEl.textContent = "OK — playable MP3";
   msgEl.className = "hint ok";
+  if (previewEl) {
+    previewEl.replaceChildren();
+    previewEl.appendChild(makeAudioPlayer(url));
+  }
 }
 $("azkarUrlCheck").onclick = () => run(async () => {
-  await checkAudioUrl(($("azkarAudioLink").value || "").trim(), $("azkarUrlMsg"));
+  await checkAudioUrl(
+    ($("azkarAudioLink").value || "").trim(),
+    $("azkarUrlMsg"),
+    $("azkarAddPreview"),
+  );
+});
+$("azkarAudioLink").addEventListener("input", () => {
+  const prev = $("azkarAddPreview");
+  if (!prev) return;
+  prev.replaceChildren();
+  const u = ($("azkarAudioLink").value || "").trim();
+  if (u) prev.appendChild(makeAudioPlayer(u));
 });
 $("duaUrlCheck").onclick = () => run(async () => {
-  await checkAudioUrl(($("duaAudioLink").value || "").trim(), $("duaUrlMsg"));
+  await checkAudioUrl(($("duaAudioLink").value || "").trim(), $("duaUrlMsg"), $("duaAddPreview"));
 });
 $("namesUrlCheck").onclick = () => run(async () => {
-  await checkAudioUrl(($("namesAudioLink").value || "").trim(), $("namesUrlMsg"));
+  await checkAudioUrl(($("namesAudioLink").value || "").trim(), $("namesUrlMsg"), $("namesAddPreview"));
 });
 $("songsUrlCheck").onclick = () => run(async () => {
-  await checkAudioUrl(($("songsAddLink").value || "").trim(), $("songsUrlMsg"));
+  await checkAudioUrl(($("songsAddLink").value || "").trim(), $("songsUrlMsg"), $("songsAddPreview"));
+});
+["duaAudioLink", "namesAudioLink", "songsAddLink"].forEach((id) => {
+  const input = $(id);
+  const prevId = id === "duaAudioLink" ? "duaAddPreview"
+    : id === "namesAudioLink" ? "namesAddPreview" : "songsAddPreview";
+  if (!input) return;
+  input.addEventListener("input", () => {
+    const prev = $(prevId);
+    if (!prev) return;
+    prev.replaceChildren();
+    const u = (input.value || "").trim();
+    if (u) prev.appendChild(makeAudioPlayer(u));
+  });
 });
 $("songsAddClear").onclick = () => {
   $("songsAddForm").reset();
@@ -1469,7 +1531,17 @@ $("azkarBulkPreview").onclick = () => run(async () => {
   }
   azkarBulkRows = d.rows || [];
   out.appendChild(el("p", { class: "ok", text: "OK — " + (d.count || 0) + " row(s)" }));
-  out.appendChild(previewTable(azkarBulkRows, ["item_number", "session", "title", "reciter", "audio_url", "action"]));
+  azkarBulkRows.forEach((row) => {
+    const card = el("div", { class: "box", style: "margin:8px 0" });
+    card.appendChild(el("b", {
+      text: "#" + (row.item_number || "") + " [" + (row.session || "") + "] "
+        + (row.title || "Azkar")
+        + (row.reciter ? " — " + row.reciter : "")
+        + (row.action ? " · " + row.action : ""),
+    }));
+    card.appendChild(makeAudioPlayer(row.audio_url || row.url || ""));
+    out.appendChild(card);
+  });
   $("azkarBulkSave").disabled = !azkarBulkRows.length;
   $("azkarBulkMsg").textContent = "Preview OK. Click Save all to write links only.";
   $("azkarBulkMsg").className = "hint ok";
@@ -1482,20 +1554,6 @@ $("azkarBulkSave").onclick = () => run(async () => {
   $("azkarBulkMsg").className = "hint ok";
   $("azkarBulkSave").disabled = true;
   azkarBulkRows = null;
-  await loadAzkar();
-});
-$("azkarXlsxGo").onclick = () => run(async () => {
-  const f = $("azkarXlsx").files[0];
-  if (!f) throw new Error("Choose an .xlsx file");
-  const fd = new FormData();
-  fd.append("file", f);
-  const r = await fetch(API + "/api/admin/azkar/import-excel", {
-    method: "POST", headers: { "X-Admin-Password": password }, body: fd,
-  });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || (d.errors && d.errors[0]) || "Import failed");
-  $("azkarXlsxMsg").textContent = "Imported " + (d.added || 0) + " row(s).";
-  $("azkarXlsxMsg").className = "hint ok";
   await loadAzkar();
 });
 
@@ -1614,8 +1672,15 @@ $("songsLinksPreview").onclick = () => run(async () => {
     $("songsLinksProg").textContent = "";
   } else {
     out.appendChild(el("p", { class: "ok", text: `OK — ${d.count} song links` }));
-    out.appendChild(previewTable(d.rows, ["title", "artist", "url"]));
     songsLinkRows = d.rows;
+    (d.rows || []).forEach((row) => {
+      const card = el("div", { class: "box", style: "margin:8px 0" });
+      card.appendChild(el("b", {
+        text: (row.title || "Song") + (row.artist ? " — " + row.artist : ""),
+      }));
+      card.appendChild(makeAudioPlayer(row.url || ""));
+      out.appendChild(card);
+    });
     $("songsLinksSave").disabled = false;
     $("songsLinksProg").textContent = "Preview OK. Click Save links to verify MP3s and publish.";
   }
@@ -1744,11 +1809,7 @@ function songCard(song, idx, list) {
   const box = el("div", { class: "song-row" });
   box.appendChild(el("b", { text: `${idx + 1}. ${song.title}` }));
   box.appendChild(el("p", { class: "hint", text: (song.artist ? song.artist + " · " : "") + song.id + " · " + (song.source || song.provider || "github") + " · " + fmtBytes(song.size) }));
-  if (song.url) {
-    const a = el("audio", { controls: "controls", preload: "none" });
-    a.src = song.url;
-    box.appendChild(a);
-  }
+  box.appendChild(makeAudioPlayer(song.url || ""));
   const title = el("input", { type: "text", maxlength: "60" }); title.value = song.title;
   const artist = el("input", { type: "text", maxlength: "40" }); artist.value = song.artist || "";
   box.append(labeled("Title", title), labeled("Artist", artist));
@@ -1860,7 +1921,7 @@ async function loadDuaAdmin() {
   (d.items || []).forEach(it => {
     const row = el("div", { class: "box" });
     row.appendChild(el("b", { text: it.title || ("#" + it.id) }));
-    if (it.audio_url || it.url) row.appendChild(el("p", { class: "hint", text: (it.audio_url || it.url).slice(0, 100) }));
+    row.appendChild(makeAudioPlayer(it.audio_url || it.url || ""));
     const edit = el("button", { type: "button", text: "Edit" });
     edit.onclick = () => {
       $("duaEditId").value = it.id;
@@ -1873,6 +1934,11 @@ async function loadDuaAdmin() {
       });
       $("duaFileBox").hidden = useUrl;
       $("duaUrlBox").hidden = !useUrl;
+      const prev = $("duaAddPreview");
+      if (prev) {
+        prev.replaceChildren();
+        if (useUrl) prev.appendChild(makeAudioPlayer(it.audio_url || it.url));
+      }
     };
     const del = el("button", { type: "button", text: "Delete" });
     del.onclick = () => run(async () => {
@@ -1936,7 +2002,7 @@ async function loadNamesAdmin() {
   (d.items || []).forEach(it => {
     const row = el("div", { class: "box" });
     row.appendChild(el("b", { text: (it.number ? it.number + ". " : "") + (it.title || it.translit || it.id) }));
-    if (it.audio_url || it.url) row.appendChild(el("p", { class: "hint", text: (it.audio_url || it.url).slice(0, 100) }));
+    row.appendChild(makeAudioPlayer(it.audio_url || it.url || ""));
     const edit = el("button", { type: "button", text: "Edit" });
     edit.onclick = () => {
       $("namesEditId").value = it.id;
@@ -1949,6 +2015,11 @@ async function loadNamesAdmin() {
       });
       $("namesFileBox").hidden = useUrl;
       $("namesUrlBox").hidden = !useUrl;
+      const prev = $("namesAddPreview");
+      if (prev) {
+        prev.replaceChildren();
+        if (useUrl) prev.appendChild(makeAudioPlayer(it.audio_url || it.url));
+      }
     };
     const del = el("button", { type: "button", text: "Delete" });
     del.onclick = () => run(async () => {
