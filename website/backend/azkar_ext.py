@@ -257,30 +257,45 @@ def _parse_bulk_line(line: str, line_no: int) -> dict[str, Any]:
     raw = (line or "").strip()
     if not raw or raw.startswith("#"):
         return {"skip": True}
-    # Support pipe or tab or CSV-ish comma with 5 fields
     if "|" in raw:
         parts = [p.strip() for p in raw.split("|")]
     elif "\t" in raw:
         parts = [p.strip() for p in raw.split("\t")]
     else:
         parts = [p.strip() for p in next(csv.reader([raw]))]
-    if len(parts) < 5:
+    while parts and not parts[-1]:
+        parts.pop()
+    if len(parts) < 2:
         return {"ok": False, "line": line_no, "error": "Need number | session | title | reciter | audio URL"}
-    number_s, session_s, title, reciter, url = parts[0], parts[1], parts[2], parts[3], parts[4]
-    # drop header
-    if number_s.lower() in ("number", "no", "#") and "session" in session_s.lower():
+    number_s = parts[0]
+    if number_s.lower() in ("number", "no", "#") and len(parts) > 1 and "session" in parts[1].lower():
         return {"skip": True}
     try:
         number = int(re.sub(r"[^\d]", "", number_s) or "0")
     except ValueError:
         return {"ok": False, "line": line_no, "error": "Invalid number"}
+
+    url = next((p for p in reversed(parts[1:]) if p.startswith("https://")), "")
+    mid = [p for p in parts[1:] if p != url]
+    session_s = "general"
+    title = ""
+    reciter = ""
+    if mid and _map_session(mid[0]):
+        session_s = mid[0]
+        mid = mid[1:]
+    if len(mid) >= 2:
+        title, reciter = mid[0], mid[1]
+    elif len(mid) == 1:
+        title = mid[0]
+    else:
+        title = f"Adhkar {number}"
+
     session = _map_session(session_s)
     if not session:
         return {"ok": False, "line": line_no, "error": f"Unknown session '{session_s}'"}
-    url = (url or "").strip()
     if not url.startswith("https://"):
-        return {"ok": False, "line": line_no, "error": "audio URL must be https://"}
-    if any(x in url.lower() for x in (" ", "\n", "\r")):
+        return {"ok": False, "line": line_no, "error": "audio URL must be https:// (same line or next line)"}
+    if any(x in url for x in (" ", "\n", "\r")):
         return {"ok": False, "line": line_no, "error": "audio URL has whitespace"}
     return {
         "ok": True,
@@ -288,8 +303,8 @@ def _parse_bulk_line(line: str, line_no: int) -> dict[str, Any]:
         "item_number": number,
         "session": session,
         "session_label": session_s,
-        "title": title[:200],
-        "reciter": reciter[:120],
+        "title": (title or f"Adhkar {number}")[:200],
+        "reciter": (reciter or "")[:120],
         "audio_url": url[:500],
         "source": "Makkah Live (makkahlive.net)" if "makkahlive" in url.lower() or "archive.org" in url.lower() else "",
         "enabled": True,
@@ -300,10 +315,33 @@ def _parse_bulk_line(line: str, line_no: int) -> dict[str, Any]:
     }
 
 
+def _merge_bulk_continuation_lines(text: str) -> str:
+    """Join a metadata line with a following bare https:// URL line."""
+    lines = (text or "").splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        cur = lines[i].rstrip()
+        nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        if (
+            cur.strip()
+            and not cur.strip().startswith("#")
+            and "https://" not in cur
+            and nxt.startswith("https://")
+        ):
+            out.append(cur.rstrip(" |") + " | " + nxt)
+            i += 2
+            continue
+        out.append(cur)
+        i += 1
+    return "\n".join(out)
+
+
 def _parse_bulk_text(text: str) -> tuple[list[dict], list[str]]:
     rows: list[dict] = []
     errors: list[str] = []
-    for i, line in enumerate((text or "").splitlines(), 1):
+    merged = _merge_bulk_continuation_lines(text)
+    for i, line in enumerate(merged.splitlines(), 1):
         parsed = _parse_bulk_line(line, i)
         if parsed.get("skip"):
             continue

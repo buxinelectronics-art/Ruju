@@ -25,25 +25,42 @@ app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024   # default; songs routes rai
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 app.json.ensure_ascii = False
 # GitHub Pages Origin is host-only (no /Ruju path). Accept FRONTEND_ORIGIN or CORS_ORIGINS.
-_FRONTEND = (
-    os.getenv("FRONTEND_ORIGIN")
-    or os.getenv("CORS_ORIGINS")
-    or "https://buxinelectronics-art.github.io"
-).split(",")[0].strip().rstrip("/")
+_FRONTEND_LIST = [
+    o.strip().rstrip("/")
+    for o in (
+        os.getenv("FRONTEND_ORIGIN")
+        or os.getenv("CORS_ORIGINS")
+        or "https://buxinelectronics-art.github.io"
+    ).split(",")
+    if o.strip()
+]
+if "https://buxinelectronics-art.github.io" not in _FRONTEND_LIST:
+    _FRONTEND_LIST.append("https://buxinelectronics-art.github.io")
+_FRONTEND = _FRONTEND_LIST[0]
+_CORS_ADMIN = {
+    "origins": _FRONTEND_LIST,
+    "supports_credentials": False,
+    "allow_headers": ["Content-Type", "X-Admin-Password", "Authorization", "X-Requested-With"],
+    "methods": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    "expose_headers": ["Content-Type"],
+}
 CORS(app, resources={
-    r"/api/admin.*": {"origins": _FRONTEND},
-    r"/api/user.*": {
-        "origins": _FRONTEND,
+    r"/api/admin/*": _CORS_ADMIN,
+    r"/api/admin": _CORS_ADMIN,
+    r"/api/user/*": {
+        "origins": _FRONTEND_LIST,
         # Header tokens only (no cross-site cookies).
         "supports_credentials": False,
         "allow_headers": "*",
+        "methods": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         "expose_headers": ["Content-Type"],
     },
     # Browser <audio> preview for archive.org / linked MP3s
-    r"/api/media.*": {
+    r"/api/media/*": {
         "origins": "*",
         "supports_credentials": False,
         "allow_headers": "*",
+        "methods": ["GET", "HEAD", "OPTIONS"],
         "expose_headers": ["Content-Type", "Accept-Ranges", "Content-Length"],
     },
 })
@@ -581,6 +598,9 @@ def home():
 # ---------- admin dashboard ----------
 @app.before_request
 def admin_login():
+    # CORS preflight must return 2xx (not 404/401) or the browser shows "Failed to fetch".
+    if request.method == "OPTIONS" and request.path.startswith("/api/"):
+        return ("", 204)
     # Songs uploads may be up to 10 MB; Excel previews up to 20 MB; else 8 MB.
     if request.path.startswith("/api/admin/songs"):
         app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024 + 256 * 1024
