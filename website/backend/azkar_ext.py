@@ -144,18 +144,15 @@ def _row_dict(row: tuple) -> dict[str, Any]:
 
 
 def _compact(row: tuple) -> dict[str, Any]:
+    """Device/app payload — audio-only (keep small for ESP32 4 KB buffer)."""
     title = _display_title(_row_get(row, 12) or "", row[4] or "")
-    reciter = str(_row_get(row, 13) or "")[:80]
+    reciter = str(_row_get(row, 13) or "")[:40]
     return {
         "id": row[0],
-        "title": title,
+        "title": title[:48],
         "reciter": reciter,
         "enabled": bool(_row_get(row, 14, True)),
         "item_number": int(_row_get(row, 15) or 0),
-        "translit": (row[4] or "")[:240],
-        "meaning": (row[5] or "")[:400],
-        "repeat": int(row[6] or 1),
-        "source": (row[7] or "")[:160],
         "url": _audio_url(row),
     }
 
@@ -426,6 +423,10 @@ def admin_create():
         return _err("Invalid session")
     # Deduplicate by audio URL when provided (update in place — no download)
     if fields["audio_url"]:
+        from storage.link_fetch import probe_playable_mp3
+        ok, err = probe_playable_mp3(fields["audio_url"])
+        if not ok:
+            return _err(err or "Not a playable MP3", 400)
         existing = db.execute(
             "SELECT id FROM azkar_items WHERE audio_url=%s", (fields["audio_url"],), fetch="one",
         )
@@ -498,6 +499,11 @@ def admin_patch(item_id: int):
     if "audio_url" in d and not request.files.get("file") and not request.form.get("link"):
         audio_url = str(d.get("audio_url") or "").strip()
         audio_provider, audio_key = "", ""
+        if audio_url:
+            from storage.link_fetch import probe_playable_mp3
+            ok, err = probe_playable_mp3(audio_url)
+            if not ok:
+                return _err(err or "Not a playable MP3", 400)
     elif request.files.get("file") or request.form.get("link"):
         from app import _ingest_audio, _audio_provider
         try:
@@ -708,6 +714,18 @@ def admin_seed_makkah_live():
     return jsonify(ok=True, version=_version(), **result)
 
 
+@bp.post("/api/admin/azkar/check-url")
+def admin_check_url():
+    """Validate a pasted audio URL is a playable MP3 (follows redirects)."""
+    d = request.get_json(silent=True) or {}
+    url = str(d.get("url") or d.get("audio_url") or "").strip()
+    from storage.link_fetch import probe_playable_mp3
+    ok, err = probe_playable_mp3(url)
+    if not ok:
+        return _err(err or "Not a playable MP3", 400)
+    return jsonify(ok=True, url=url)
+
+
 @bp.post("/api/admin/azkar/import-excel")
 def admin_import_excel():
     _require_db()
@@ -830,13 +848,9 @@ def device_azkar_item(item_id: int):
     payload = {
         "id": row[0],
         "session": row[1],
-        "title": _display_title(_row_get(row, 12) or "", row[4] or ""),
-        "reciter": str(_row_get(row, 13) or ""),
+        "title": _display_title(_row_get(row, 12) or "", row[4] or "")[:48],
+        "reciter": str(_row_get(row, 13) or "")[:40],
         "enabled": bool(_row_get(row, 14, True)),
-        "translit": row[4] or "",
-        "meaning": row[5] or "",
-        "repeat": int(row[6] or 1),
-        "source": row[7] or "",
         "url": _audio_url(row),
     }
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)

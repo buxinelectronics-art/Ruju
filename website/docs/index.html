@@ -225,7 +225,7 @@
 
   <section id="tab-azkar" hidden>
     <div class="box">
-      <p class="hint">Authentic Azkar only — Arabic / translit / meaning are optional for full audio recordings. Never invent text.</p>
+      <p class="hint">Audio-only Adhkar — Title, Session, Reciter, Order and audio. No text required. Never invent text.</p>
       <label class="row"><span>Session</span>
         <select id="azkarSession">
           <option value="">All sessions</option>
@@ -278,7 +278,7 @@
       <div id="azkarBulkPreviewOut"></div>
     </div>
     <div class="box">
-      <b>Add / edit item</b>
+      <b>Add one</b>
       <form id="azkarForm">
         <input type="hidden" id="azkarEditId" value="">
         <label class="row"><span>Session</span>
@@ -292,28 +292,27 @@
           </select>
         </label>
         <label class="row"><span>Title</span>
-          <input id="azkarTitle" type="text" maxlength="200"></label>
+          <input id="azkarTitle" type="text" maxlength="200" required></label>
         <label class="row"><span>Reciter</span>
           <input id="azkarReciter" type="text" maxlength="120"></label>
-        <label class="row"><span>Number</span>
+        <label class="row"><span>Order</span>
           <input id="azkarNumber" type="number" min="0" max="99999" value="0"></label>
         <label class="row"><span>Enabled</span>
           <input id="azkarEnabled" type="checkbox" checked></label>
-        <label class="row"><span>Arabic (optional)</span>
-          <textarea id="azkarArabic" rows="3" placeholder="Leave empty for full audio recordings"></textarea></label>
-        <label class="row"><span>Transliteration (optional)</span>
-          <textarea id="azkarTranslit" rows="2"></textarea></label>
-        <label class="row"><span>Meaning (optional)</span>
-          <textarea id="azkarMeaning" rows="2"></textarea></label>
-        <label class="row"><span>Repeat count (optional)</span>
-          <input id="azkarRepeat" type="number" min="1" max="999" value="1"></label>
-        <label class="row"><span>Source</span>
-          <input id="azkarSource" type="text" maxlength="300"></label>
-        <label class="row"><span>Audio MP3</span>
-          <input id="azkarAudioFile" type="file" accept="audio/mpeg,.mp3"></label>
-        <label class="row"><span>Or audio URL (stored as link)</span>
-          <input id="azkarAudioLink" type="url" placeholder="https://…mp3"></label>
-        <button type="submit">Save item</button>
+        <p class="hint">Add audio:</p>
+        <label class="row"><input type="radio" name="azkarAudioMode" value="file" checked> Upload a file</label>
+        <label class="row"><input type="radio" name="azkarAudioMode" value="url"> Paste a URL</label>
+        <div id="azkarFileBox">
+          <label class="row"><span>MP3 file</span>
+            <input id="azkarAudioFile" type="file" accept="audio/mpeg,.mp3"></label>
+        </div>
+        <div id="azkarUrlBox" hidden>
+          <label class="row"><span>Audio URL</span>
+            <input id="azkarAudioLink" type="url" placeholder="https://…mp3"></label>
+          <button type="button" id="azkarUrlCheck">Preview / check URL</button>
+          <p id="azkarUrlMsg" class="hint"></p>
+        </div>
+        <button type="submit">Save</button>
         <button type="button" id="azkarFormClear">Clear</button>
       </form>
     </div>
@@ -328,19 +327,27 @@
 
   <section id="tab-dua" hidden>
     <div class="box">
-      <p class="hint">Authentic duas only — upload from your licensed sources. Nothing is pre-loaded.</p>
+      <p class="hint">Audio-only duas — Title, Order and audio. No text required.</p>
       <button type="button" id="duaRefresh">Refresh list</button>
       <div id="duaList"></div>
     </div>
     <div class="box">
-      <b>Add / edit dua</b>
+      <b>Add one</b>
       <form id="duaForm">
         <input type="hidden" id="duaEditId" value="">
-        <label class="row"><span>Title</span><input id="duaTitle" maxlength="200"></label>
-        <label class="row"><span>Arabic</span><textarea id="duaArabic" rows="3"></textarea></label>
-        <label class="row"><span>Transliteration</span><textarea id="duaTranslit" rows="2"></textarea></label>
-        <label class="row"><span>Meaning</span><textarea id="duaMeaning" rows="2"></textarea></label>
-        <label class="row"><span>Source</span><input id="duaSource" maxlength="300"></label>
+        <label class="row"><span>Title</span><input id="duaTitle" maxlength="200" required></label>
+        <label class="row"><span>Order</span><input id="duaOrder" type="number" min="0" value="0"></label>
+        <p class="hint">Add audio:</p>
+        <label class="row"><input type="radio" name="duaAudioMode" value="file" checked> Upload a file</label>
+        <label class="row"><input type="radio" name="duaAudioMode" value="url"> Paste a URL</label>
+        <div id="duaFileBox"><label class="row"><span>MP3 file</span>
+          <input id="duaAudioFile" type="file" accept="audio/mpeg,.mp3"></label></div>
+        <div id="duaUrlBox" hidden>
+          <label class="row"><span>Audio URL</span>
+            <input id="duaAudioLink" type="url" placeholder="https://…mp3"></label>
+          <button type="button" id="duaUrlCheck">Preview / check URL</button>
+          <p id="duaUrlMsg" class="hint"></p>
+        </div>
         <button type="submit">Save</button>
         <button type="button" id="duaFormClear">Clear</button>
       </form>
@@ -349,19 +356,27 @@
 
   <section id="tab-names99" hidden>
     <div class="box">
-      <p class="hint">99 Names — upload authentic text only. Nothing is pre-loaded.</p>
+      <p class="hint">99 Names — audio recordings (one full file or several in order). Title + audio only.</p>
       <button type="button" id="namesRefresh">Refresh list</button>
       <div id="namesList"></div>
     </div>
     <div class="box">
-      <b>Add / edit name</b>
+      <b>Add one</b>
       <form id="namesForm">
         <input type="hidden" id="namesEditId" value="">
-        <label class="row"><span>Number (1–99)</span><input id="namesNum" type="number" min="0" max="99"></label>
-        <label class="row"><span>Arabic</span><textarea id="namesArabic" rows="2"></textarea></label>
-        <label class="row"><span>Transliteration</span><input id="namesTranslit"></label>
-        <label class="row"><span>Meaning</span><textarea id="namesMeaning" rows="2"></textarea></label>
-        <label class="row"><span>Source</span><input id="namesSource" maxlength="300"></label>
+        <label class="row"><span>Title</span><input id="namesTitle" maxlength="200" required></label>
+        <label class="row"><span>Order / Number</span><input id="namesNum" type="number" min="0" max="99" value="0"></label>
+        <p class="hint">Add audio:</p>
+        <label class="row"><input type="radio" name="namesAudioMode" value="file" checked> Upload a file</label>
+        <label class="row"><input type="radio" name="namesAudioMode" value="url"> Paste a URL</label>
+        <div id="namesFileBox"><label class="row"><span>MP3 file</span>
+          <input id="namesAudioFile" type="file" accept="audio/mpeg,.mp3"></label></div>
+        <div id="namesUrlBox" hidden>
+          <label class="row"><span>Audio URL</span>
+            <input id="namesAudioLink" type="url" placeholder="https://…mp3"></label>
+          <button type="button" id="namesUrlCheck">Preview / check URL</button>
+          <p id="namesUrlMsg" class="hint"></p>
+        </div>
         <button type="submit">Save</button>
         <button type="button" id="namesFormClear">Clear</button>
       </form>
@@ -430,31 +445,49 @@
 
   <section id="tab-songs" hidden>
     <div class="box">
-      <b>Bulk paste song links</b>
-      <p class="hint">One song per line (same idea as Huruf). HTTPS direct MP3 only, max 128 kbps.<br>
+      <b>Add one</b>
+      <p class="hint">Title + audio. Choose upload or paste a URL.</p>
+      <form id="songsAddForm">
+        <label class="row"><span>Title</span><input id="songsAddTitle" maxlength="60" required></label>
+        <label class="row"><span>Artist</span><input id="songsAddArtist" maxlength="40"></label>
+        <label class="row"><span>Upload to</span>
+          <select id="songsProvider">
+            <option value="default">Default storage</option>
+            <option value="github">GitHub</option>
+            <option value="cloudinary">Cloudinary</option>
+            <option value="s3">S3-compatible</option>
+          </select>
+        </label>
+        <p class="hint">Add audio:</p>
+        <label class="row"><input type="radio" name="songsAudioMode" value="file" checked> Upload a file</label>
+        <label class="row"><input type="radio" name="songsAudioMode" value="url"> Paste a URL</label>
+        <div id="songsFileBox">
+          <label class="row"><span>MP3 file</span>
+            <input id="songsAddFile" type="file" accept="audio/mpeg,.mp3"></label>
+        </div>
+        <div id="songsUrlBox" hidden>
+          <label class="row"><span>Audio URL</span>
+            <input id="songsAddLink" type="url" placeholder="https://…mp3"></label>
+          <button type="button" id="songsUrlCheck">Preview / check URL</button>
+          <p id="songsUrlMsg" class="hint"></p>
+        </div>
+        <button type="submit">Save</button>
+        <button type="button" id="songsAddClear">Clear</button>
+      </form>
+      <div id="songsUploadList" hidden></div>
+      <button type="button" id="songsUploadBtn" hidden disabled>Upload selected</button>
+      <p id="songsUploadProg" class="hint"></p>
+      <input id="songsFiles" type="file" accept="audio/mpeg,.mp3" multiple hidden>
+    </div>
+    <div class="box">
+      <b>Bulk import</b>
+      <p class="hint">One song per line. HTTPS direct MP3 only, max 128 kbps.<br>
         <code>Title | Artist | https://…mp3</code> · or <code>Title | https://…mp3</code> · or just the URL.</p>
       <textarea id="songsLinksText" rows="8" placeholder="Ya Rabbi | Nasheed Artist | https://example.com/ya-rabbi.mp3&#10;Another Song | https://example.com/song2.mp3&#10;https://example.com/song3.mp3"></textarea>
       <button type="button" id="songsLinksPreview">Preview</button>
       <button type="button" id="songsLinksSave" disabled>Save links</button>
       <p id="songsLinksProg" class="hint"></p>
       <div id="songsLinksPreviewOut"></div>
-    </div>
-    <div class="box">
-      <b>Upload Arabic Songs</b>
-      <p class="hint">MP3 only, max 10 MB and 128 kbps each. ID3 / cover art stripped on server.</p>
-      <label class="row"><span>Upload to</span>
-        <select id="songsProvider">
-          <option value="default">Default storage</option>
-          <option value="github">GitHub</option>
-          <option value="cloudinary">Cloudinary</option>
-          <option value="s3">S3-compatible</option>
-        </select>
-      </label>
-      <input id="songsFiles" type="file" accept="audio/mpeg,.mp3" multiple>
-      <p class="hint">Or paste a single HTTPS MP3 link on each pending file row below.</p>
-      <div id="songsUploadList"></div>
-      <button type="button" id="songsUploadBtn" disabled>Upload selected</button>
-      <p id="songsUploadProg" class="hint"></p>
     </div>
     <div class="box">
       <b>Library</b>
@@ -1235,12 +1268,13 @@ async function loadAzkar() {
       $("azkarReciter").value = it.reciter || "";
       $("azkarNumber").value = it.item_number || 0;
       $("azkarEnabled").checked = !!it.enabled;
-      $("azkarArabic").value = it.arabic || "";
-      $("azkarTranslit").value = it.translit || "";
-      $("azkarMeaning").value = it.meaning || "";
-      $("azkarRepeat").value = it.repeat_count || 1;
-      $("azkarSource").value = it.source || "";
-      $("azkarAudioLink").value = it.audio_url || "";
+      $("azkarAudioLink").value = it.audio_url || it.url || "";
+      const useUrl = !!(it.audio_url || it.url || "");
+      document.querySelectorAll('input[name="azkarAudioMode"]').forEach((r) => {
+        r.checked = useUrl ? r.value === "url" : r.value === "file";
+      });
+      $("azkarFileBox").hidden = useUrl;
+      $("azkarUrlBox").hidden = !useUrl;
     };
     const del = el("button", { type: "button", text: "Delete" });
     del.onclick = () => confirm("Delete this item?") && run(async () => {
@@ -1279,50 +1313,129 @@ $("azkarBulkMoveSession").onchange = () => run(async () => {
   await azkarBulkAct("move", { session });
   $("azkarBulkMoveSession").value = "";
 });
+function bindAudioMode(name, fileBoxId, urlBoxId) {
+  document.querySelectorAll('input[name="' + name + '"]').forEach((r) => {
+    r.onchange = () => {
+      const mode = (document.querySelector('input[name="' + name + '"]:checked') || {}).value;
+      $(fileBoxId).hidden = mode !== "file";
+      $(urlBoxId).hidden = mode !== "url";
+    };
+  });
+}
+bindAudioMode("azkarAudioMode", "azkarFileBox", "azkarUrlBox");
+bindAudioMode("duaAudioMode", "duaFileBox", "duaUrlBox");
+bindAudioMode("namesAudioMode", "namesFileBox", "namesUrlBox");
+bindAudioMode("songsAudioMode", "songsFileBox", "songsUrlBox");
+
+async function checkAudioUrl(url, msgEl) {
+  msgEl.textContent = "Checking…";
+  msgEl.className = "hint";
+  await call("/content/check-url", "POST", { url });
+  msgEl.textContent = "OK — playable MP3";
+  msgEl.className = "hint ok";
+}
+$("azkarUrlCheck").onclick = () => run(async () => {
+  await checkAudioUrl(($("azkarAudioLink").value || "").trim(), $("azkarUrlMsg"));
+});
+$("duaUrlCheck").onclick = () => run(async () => {
+  await checkAudioUrl(($("duaAudioLink").value || "").trim(), $("duaUrlMsg"));
+});
+$("namesUrlCheck").onclick = () => run(async () => {
+  await checkAudioUrl(($("namesAudioLink").value || "").trim(), $("namesUrlMsg"));
+});
+$("songsUrlCheck").onclick = () => run(async () => {
+  await checkAudioUrl(($("songsAddLink").value || "").trim(), $("songsUrlMsg"));
+});
+$("songsAddClear").onclick = () => {
+  $("songsAddForm").reset();
+  $("songsFileBox").hidden = false;
+  $("songsUrlBox").hidden = true;
+  $("songsUrlMsg").textContent = "";
+};
+$("songsAddForm").onsubmit = e => {
+  e.preventDefault();
+  run(async () => {
+    const title = ($("songsAddTitle").value || "").trim();
+    const artist = ($("songsAddArtist").value || "").trim();
+    const mode = (document.querySelector('input[name="songsAudioMode"]:checked') || {}).value || "file";
+    const link = mode === "url" ? ($("songsAddLink").value || "").trim() : "";
+    const file = mode === "file" ? $("songsAddFile").files[0] : null;
+    if (!title) throw new Error("Title required");
+    if (!file && !link) throw new Error("Choose Upload a file or Paste a URL");
+    if (mode === "url") {
+      await checkAudioUrl(link, $("songsUrlMsg"));
+      $("songsUploadProg").textContent = "Saving link…";
+      const d = await call("/songs/links", "POST", {
+        rows: [{ title, artist, url: link }],
+      });
+      $("songsUploadProg").textContent =
+        `Saved link (library v${d.version}, total ${d.count}).`;
+    } else {
+      $("songsUploadProg").textContent = "Uploading…";
+      const started = await call("/songs/batch/start", "POST", { provider: $("songsProvider").value });
+      if (started.warning) setMsg(started.warning, false);
+      const bid = started.batch_id;
+      const fd = new FormData();
+      fd.append("title", title);
+      fd.append("artist", artist);
+      fd.append("client_id", "c" + Math.random().toString(16).slice(2));
+      fd.append("file", file, file.name);
+      try {
+        await upload("/songs/batch/" + bid + "/file", fd);
+        await call("/songs/batch/" + bid + "/commit", "POST", {});
+      } catch (err) {
+        await call("/songs/batch/" + bid, "DELETE").catch(() => {});
+        throw err;
+      }
+      $("songsUploadProg").textContent = "Uploaded.";
+    }
+    $("songsAddForm").reset();
+    $("songsFileBox").hidden = false;
+    $("songsUrlBox").hidden = true;
+    setMsg("Song saved.", true);
+    await loadSongsLive();
+  });
+};
+
 $("azkarFormClear").onclick = () => {
   $("azkarEditId").value = "";
   $("azkarForm").reset();
   $("azkarEnabled").checked = true;
+  $("azkarFileBox").hidden = false;
+  $("azkarUrlBox").hidden = true;
 };
 $("azkarForm").onsubmit = e => {
   e.preventDefault();
   run(async () => {
     const id = ($("azkarEditId").value || "").trim();
-    const link = ($("azkarAudioLink").value || "").trim();
+    const mode = (document.querySelector('input[name="azkarAudioMode"]:checked') || {}).value || "file";
+    const link = mode === "url" ? ($("azkarAudioLink").value || "").trim() : "";
+    const file = mode === "file" ? $("azkarAudioFile").files[0] : null;
+    if (mode === "url" && link) await checkAudioUrl(link, $("azkarUrlMsg"));
     const body = {
       session: $("azkarFormSession").value,
       title: $("azkarTitle").value,
       reciter: $("azkarReciter").value,
       item_number: Number($("azkarNumber").value) || 0,
       enabled: $("azkarEnabled").checked,
-      arabic: $("azkarArabic").value,
-      translit: $("azkarTranslit").value,
-      meaning: $("azkarMeaning").value,
-      repeat_count: Number($("azkarRepeat").value) || 1,
-      source: $("azkarSource").value,
       audio_url: link,
     };
-    const file = $("azkarAudioFile").files[0];
+    if (!body.title) throw new Error("Title required");
+    if (!id && !file && !link) throw new Error("Choose Upload a file or Paste a URL");
     if (file) {
-      if (!id) {
+      let nid = id;
+      if (!nid) {
         const created = await call("/azkar", "POST", body);
-        const nid = created.item && created.item.id;
+        nid = created.item && created.item.id;
         if (!nid) throw new Error("Create failed");
-        const fd = new FormData();
-        fd.append("file", file);
-        const r = await fetch(API + "/api/admin/azkar/" + nid, {
-          method: "PATCH", headers: { "X-Admin-Password": password }, body: fd,
-        });
-        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Audio upload failed");
-      } else {
-        const fd = new FormData();
-        Object.entries(body).forEach(([k, v]) => fd.append(k, v));
-        fd.append("file", file);
-        const r = await fetch(API + "/api/admin/azkar/" + id, {
-          method: "PATCH", headers: { "X-Admin-Password": password }, body: fd,
-        });
-        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Save failed");
       }
+      const fd = new FormData();
+      Object.entries(body).forEach(([k, v]) => fd.append(k, v));
+      fd.append("file", file);
+      const r = await fetch(API + "/api/admin/azkar/" + nid, {
+        method: "PATCH", headers: { "X-Admin-Password": password }, body: fd,
+      });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Save failed");
     } else if (id) {
       await call("/azkar/" + id, "PATCH", body);
     } else {
@@ -1747,15 +1860,19 @@ async function loadDuaAdmin() {
   (d.items || []).forEach(it => {
     const row = el("div", { class: "box" });
     row.appendChild(el("b", { text: it.title || ("#" + it.id) }));
-    row.appendChild(el("p", { class: "hint", text: (it.translit || "").slice(0, 120) }));
+    if (it.audio_url || it.url) row.appendChild(el("p", { class: "hint", text: (it.audio_url || it.url).slice(0, 100) }));
     const edit = el("button", { type: "button", text: "Edit" });
     edit.onclick = () => {
       $("duaEditId").value = it.id;
       $("duaTitle").value = it.title || "";
-      $("duaArabic").value = it.arabic || "";
-      $("duaTranslit").value = it.translit || "";
-      $("duaMeaning").value = it.meaning || "";
-      $("duaSource").value = it.source || "";
+      $("duaOrder").value = it.sort_order || 0;
+      $("duaAudioLink").value = it.audio_url || it.url || "";
+      const useUrl = !!(it.audio_url || it.url);
+      document.querySelectorAll('input[name="duaAudioMode"]').forEach((r) => {
+        r.checked = useUrl ? r.value === "url" : r.value === "file";
+      });
+      $("duaFileBox").hidden = useUrl;
+      $("duaUrlBox").hidden = !useUrl;
     };
     const del = el("button", { type: "button", text: "Delete" });
     del.onclick = () => run(async () => {
@@ -1767,18 +1884,46 @@ async function loadDuaAdmin() {
   });
 }
 $("duaRefresh").onclick = () => run(() => loadDuaAdmin());
-$("duaFormClear").onclick = () => { $("duaForm").reset(); $("duaEditId").value = ""; };
+$("duaFormClear").onclick = () => {
+  $("duaForm").reset(); $("duaEditId").value = "";
+  $("duaFileBox").hidden = false; $("duaUrlBox").hidden = true;
+};
 $("duaForm").onsubmit = e => {
   e.preventDefault();
   return run(async () => {
-    const body = {
-      title: $("duaTitle").value, arabic: $("duaArabic").value,
-      translit: $("duaTranslit").value, meaning: $("duaMeaning").value, source: $("duaSource").value,
-    };
     const id = $("duaEditId").value;
-    if (id) await call("/dua/" + id, "PATCH", body);
-    else await call("/dua", "POST", body);
+    const mode = (document.querySelector('input[name="duaAudioMode"]:checked') || {}).value || "file";
+    const link = mode === "url" ? ($("duaAudioLink").value || "").trim() : "";
+    const file = mode === "file" ? $("duaAudioFile").files[0] : null;
+    if (mode === "url" && link) await checkAudioUrl(link, $("duaUrlMsg"));
+    const body = {
+      title: $("duaTitle").value,
+      sort_order: Number($("duaOrder").value) || 0,
+      audio_url: link,
+    };
+    if (!body.title) throw new Error("Title required");
+    if (!id && !file && !link) throw new Error("Choose Upload a file or Paste a URL");
+    if (file) {
+      let nid = id;
+      if (!nid) {
+        const created = await call("/dua", "POST", body);
+        nid = created.id;
+        if (!nid) throw new Error("Create failed");
+      }
+      const fd = new FormData();
+      Object.entries(body).forEach(([k, v]) => fd.append(k, v));
+      fd.append("file", file);
+      const r = await fetch(API + "/api/admin/dua/" + nid, {
+        method: "PATCH", headers: { "X-Admin-Password": password }, body: fd,
+      });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Save failed");
+    } else if (id) {
+      await call("/dua/" + id, "PATCH", body);
+    } else {
+      await call("/dua", "POST", body);
+    }
     $("duaForm").reset(); $("duaEditId").value = "";
+    $("duaFileBox").hidden = false; $("duaUrlBox").hidden = true;
     await loadDuaAdmin();
     setMsg("Dua saved.", true);
   });
@@ -1790,15 +1935,20 @@ async function loadNamesAdmin() {
   box.replaceChildren();
   (d.items || []).forEach(it => {
     const row = el("div", { class: "box" });
-    row.appendChild(el("b", { text: (it.number ? it.number + ". " : "") + (it.translit || it.arabic || it.id) }));
+    row.appendChild(el("b", { text: (it.number ? it.number + ". " : "") + (it.title || it.translit || it.id) }));
+    if (it.audio_url || it.url) row.appendChild(el("p", { class: "hint", text: (it.audio_url || it.url).slice(0, 100) }));
     const edit = el("button", { type: "button", text: "Edit" });
     edit.onclick = () => {
       $("namesEditId").value = it.id;
-      $("namesNum").value = it.number || "";
-      $("namesArabic").value = it.arabic || "";
-      $("namesTranslit").value = it.translit || "";
-      $("namesMeaning").value = it.meaning || "";
-      $("namesSource").value = it.source || "";
+      $("namesTitle").value = it.title || it.translit || "";
+      $("namesNum").value = it.number || it.sort_order || 0;
+      $("namesAudioLink").value = it.audio_url || it.url || "";
+      const useUrl = !!(it.audio_url || it.url);
+      document.querySelectorAll('input[name="namesAudioMode"]').forEach((r) => {
+        r.checked = useUrl ? r.value === "url" : r.value === "file";
+      });
+      $("namesFileBox").hidden = useUrl;
+      $("namesUrlBox").hidden = !useUrl;
     };
     const del = el("button", { type: "button", text: "Delete" });
     del.onclick = () => run(async () => {
@@ -1810,19 +1960,47 @@ async function loadNamesAdmin() {
   });
 }
 $("namesRefresh").onclick = () => run(() => loadNamesAdmin());
-$("namesFormClear").onclick = () => { $("namesForm").reset(); $("namesEditId").value = ""; };
+$("namesFormClear").onclick = () => {
+  $("namesForm").reset(); $("namesEditId").value = "";
+  $("namesFileBox").hidden = false; $("namesUrlBox").hidden = true;
+};
 $("namesForm").onsubmit = e => {
   e.preventDefault();
   return run(async () => {
-    const body = {
-      number: Number($("namesNum").value) || 0,
-      arabic: $("namesArabic").value, translit: $("namesTranslit").value,
-      meaning: $("namesMeaning").value, source: $("namesSource").value,
-    };
     const id = $("namesEditId").value;
-    if (id) await call("/names99/" + id, "PATCH", body);
-    else await call("/names99", "POST", body);
+    const mode = (document.querySelector('input[name="namesAudioMode"]:checked') || {}).value || "file";
+    const link = mode === "url" ? ($("namesAudioLink").value || "").trim() : "";
+    const file = mode === "file" ? $("namesAudioFile").files[0] : null;
+    if (mode === "url" && link) await checkAudioUrl(link, $("namesUrlMsg"));
+    const body = {
+      title: $("namesTitle").value,
+      number: Number($("namesNum").value) || 0,
+      sort_order: Number($("namesNum").value) || 0,
+      audio_url: link,
+    };
+    if (!body.title) throw new Error("Title required");
+    if (!id && !file && !link) throw new Error("Choose Upload a file or Paste a URL");
+    if (file) {
+      let nid = id;
+      if (!nid) {
+        const created = await call("/names99", "POST", body);
+        nid = created.id;
+        if (!nid) throw new Error("Create failed");
+      }
+      const fd = new FormData();
+      Object.entries(body).forEach(([k, v]) => fd.append(k, v));
+      fd.append("file", file);
+      const r = await fetch(API + "/api/admin/names99/" + nid, {
+        method: "PATCH", headers: { "X-Admin-Password": password }, body: fd,
+      });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Save failed");
+    } else if (id) {
+      await call("/names99/" + id, "PATCH", body);
+    } else {
+      await call("/names99", "POST", body);
+    }
     $("namesForm").reset(); $("namesEditId").value = "";
+    $("namesFileBox").hidden = false; $("namesUrlBox").hidden = true;
     await loadNamesAdmin();
     setMsg("Name saved.", true);
   });

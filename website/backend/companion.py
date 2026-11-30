@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
@@ -33,9 +34,13 @@ DEFAULT_COMPANION: dict[str, Any] = {
         "quiet": [22, 6], "days": [1, 1, 1, 1, 1, 1, 1],
     },
     "azkar": {
-        "morning": 1, "afternoon": 1, "night": 1,
-        "after_prayer": 0, "waking": 0,
-        "speak": 1, "count": 5, "trigger": "after_prayer",
+        # Per-session: on, time (HH:MM), item id (chosen reciter/recording), vol.
+        "morning": {"on": 1, "time": "06:30", "item": 0, "vol": 70},
+        "afternoon": {"on": 1, "time": "16:30", "item": 0, "vol": 70},
+        "night": {"on": 1, "time": "21:30", "item": 0, "vol": 70},
+        "waking": {"on": 0, "time": "05:30", "item": 0, "vol": 70},
+        "after_prayer": 0,
+        "speak": 1, "count": 1, "trigger": "time",
     },
     "hadith_daily": {"count": 1, "times": []},
     "silent_until": 0,
@@ -79,6 +84,43 @@ UI_MENU_KEYS = frozenset({
     "ayah", "dua", "names",
 })
 UI_MENU_DEFAULT = list(DEFAULT_COMPANION["ui"]["menu"])
+
+
+def _norm_hhmm(val: str, fallback: str) -> str:
+    m = re.match(r"^(\d{1,2}):(\d{2})$", str(val or "").strip())
+    if not m:
+        return fallback
+    h = max(0, min(23, int(m.group(1))))
+    mn = max(0, min(59, int(m.group(2))))
+    return f"{h:02d}:{mn:02d}"
+
+
+def _normalize_azkar(raw: Any) -> dict[str, Any]:
+    """Accept legacy flat flags or per-session {on,time,item,vol} objects."""
+    base = dict(DEFAULT_COMPANION["azkar"])
+    if not isinstance(raw, dict):
+        return base
+    out = dict(base)
+    for key in ("morning", "afternoon", "night", "waking"):
+        default_sess = dict(base.get(key) or {"on": 0, "time": "06:30", "item": 0, "vol": 70})
+        val = raw.get(key, default_sess)
+        if isinstance(val, dict):
+            sess = {
+                "on": 1 if val.get("on", default_sess.get("on", 1)) else 0,
+                "time": _norm_hhmm(val.get("time"), default_sess.get("time", "06:30")),
+                "item": max(0, int(val.get("item") or 0)),
+                "vol": max(5, min(100, int(val.get("vol") or default_sess.get("vol") or 70))),
+            }
+        else:
+            # Legacy: morning: 1/0
+            sess = dict(default_sess)
+            sess["on"] = 1 if val else 0
+        out[key] = sess
+    out["after_prayer"] = 1 if raw.get("after_prayer", base.get("after_prayer")) else 0
+    out["speak"] = 1 if raw.get("speak", base.get("speak", 1)) else 0
+    out["count"] = max(1, min(32, int(raw.get("count") or base.get("count") or 1)))
+    out["trigger"] = "time" if str(raw.get("trigger") or "time") == "time" else "after_prayer"
+    return out
 
 
 def _merge(base: dict, over: dict) -> dict:
@@ -319,7 +361,7 @@ def build_payload(pid: str, *, include_days: bool = True) -> dict[str, Any]:
         "prayers": c.get("prayers") or DEFAULT_COMPANION["prayers"],
         "adhan_vol": int(c.get("adhan_vol") or 80),
         "salawat": dict(c.get("salawat") or DEFAULT_COMPANION["salawat"]),
-        "azkar": c.get("azkar") or DEFAULT_COMPANION["azkar"],
+        "azkar": _normalize_azkar(c.get("azkar")),
         "hadith_daily": _normalize_hadith_daily(c.get("hadith_daily")),
         "silent_until": int(c.get("silent_until") or 0),
         "features": _device_features(
@@ -453,6 +495,8 @@ def save_companion(pid: str, patch: dict[str, Any], *, actor: str = "user") -> d
         if "light_ts" not in patch:
             patch["light_ts"] = int(time.time())
     merged = _merge(cur, patch)
+    if "azkar" in patch or isinstance(merged.get("azkar"), dict):
+        merged["azkar"] = _normalize_azkar(merged.get("azkar"))
     if "hadith_daily" in patch or "hadith_daily" in merged:
         merged["hadith_daily"] = _normalize_hadith_daily(merged.get("hadith_daily"))
     if "ui" in patch or isinstance(merged.get("ui"), dict):

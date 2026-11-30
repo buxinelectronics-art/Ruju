@@ -379,6 +379,9 @@ def migrate(existing_store: dict | None = None) -> None:
                 "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS item_number INT NOT NULL DEFAULT 0",
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_azkar_audio_url_uq "
                 "ON azkar_items (audio_url) WHERE audio_url <> ''",
+                "ALTER TABLE dua_items ADD COLUMN IF NOT EXISTS audio_url TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE names99_items ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE names99_items ADD COLUMN IF NOT EXISTS audio_url TEXT NOT NULL DEFAULT ''",
             ):
                 try:
                     conn.execute(stmt)

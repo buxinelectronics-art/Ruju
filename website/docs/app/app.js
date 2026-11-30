@@ -1786,50 +1786,74 @@
       return;
     }
     app.innerHTML = `<div class="screen empty">Loading Azkar settings…</div>`;
+    const timedKeys = ["morning", "afternoon", "night", "waking"];
     let companion;
+    const itemLists = {};
     try {
       const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion");
       companion = data.companion || {};
+      await Promise.all(timedKeys.map(async (key) => {
+        try {
+          const d = await api("/api/user/azkar?session=" + encodeURIComponent(key));
+          itemLists[key] = d.items || [];
+        } catch (_) { itemLists[key] = []; }
+      }));
     } catch (err) {
       app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
       return;
     }
-    const az = companion.azkar || {
-      morning: 1, afternoon: 1, night: 1, after_prayer: 0, waking: 0, speak: 1, count: 5, trigger: "after_prayer",
+    const az = companion.azkar || {};
+    const sessBlock = (key, label) => {
+      const raw = az[key];
+      const sess = (raw && typeof raw === "object")
+        ? raw
+        : { on: raw ? 1 : 0, time: key === "waking" ? "05:30" : key === "morning" ? "06:30" : key === "afternoon" ? "16:30" : "21:30", item: 0, vol: 70 };
+      const opts = (itemLists[key] || []).map((it) =>
+        `<option value="${esc(String(it.id))}" ${Number(sess.item) === Number(it.id) ? "selected" : ""}>${esc((it.title || "Recording") + (it.reciter ? " — " + it.reciter : ""))}</option>`
+      ).join("");
+      return `<article class="card" style="margin-top:10px">
+        <label class="field row"><input type="checkbox" data-az-on="${key}" ${sess.on ? "checked" : ""}> ${esc(label)} — play automatically</label>
+        <label class="field">Time <input type="time" data-az-time="${key}" value="${esc(sess.time || "06:30")}"></label>
+        <label class="field">Recording (one reciter)
+          <select data-az-item="${key}"><option value="0">First in session</option>${opts}</select>
+        </label>
+        <label class="field">Volume <input type="range" min="5" max="100" data-az-vol="${key}" value="${esc(String(sess.vol || 70))}">
+          <span data-az-vol-lbl="${key}">${esc(String(sess.vol || 70))}</span></label>
+      </article>`;
     };
-    const sessBoxes = AZKAR_SESSIONS.map(([key, label]) =>
-      `<label class="field row"><input type="checkbox" data-az-session="${key}" ${az[key] ? "checked" : ""}> ${label}</label>`).join("");
     app.innerHTML = `
       <div class="screen">
-        <p class="lead">Device ${esc(pid)}. Azkar is free on the player. Content comes from Admin uploads only.</p>
-        <div class="field"><label>Sessions</label>${sessBoxes}</div>
-        <div class="field"><label>How many items per reminder</label>
-          <input type="number" id="az-count" min="1" max="32" value="${esc(String(az.count || 5))}">
-        </div>
-        <label class="field row"><input type="radio" name="az-trigger" value="after_prayer" ${az.trigger !== "time" ? "checked" : ""}> Remind after prayer time</label>
-        <label class="field row"><input type="radio" name="az-trigger" value="time" ${az.trigger === "time" ? "checked" : ""}> Fixed schedule (with prayer windows)</label>
-        <label class="field row"><input type="checkbox" id="az-speak" ${az.speak ? "checked" : ""}> Speak first item (when audio uploaded)</label>
-        <label class="field row"><input type="checkbox" id="az-showonly" ${az.speak === 0 ? "checked" : ""}> Show only (no auto audio)</label>
-        <button type="button" class="btn btn-primary" id="az-save">Save</button>
-        <a class="link link-block" href="#/azkar-read?session=morning">Read today's Azkar</a>
+        <p class="lead">Device ${esc(pid)}. At each time below the player starts that session by itself (no AI). Adhan and the AI button stay first; if something else is playing, Adhkar waits.</p>
+        ${sessBlock("morning", "Morning")}
+        ${sessBlock("afternoon", "Evening")}
+        ${sessBlock("night", "Night")}
+        ${sessBlock("waking", "Waking up")}
+        <button type="button" class="btn btn-primary" id="az-save" style="margin-top:12px">Save</button>
+        <a class="link link-block" href="#/azkar-read?session=morning">Open Adhkar player</a>
         <p class="lead" id="az-status" style="font-size:0.85rem;margin-top:8px"></p>
         <a class="link link-block" href="#/worship">Back to Worship</a>
       </div>`;
-    const showOnly = $("#az-showonly");
-    const speak = $("#az-speak");
-    showOnly.onchange = () => { if (showOnly.checked) speak.checked = false; };
-    speak.onchange = () => { if (speak.checked) showOnly.checked = false; };
+    timedKeys.forEach((key) => {
+      const range = app.querySelector('[data-az-vol="' + key + '"]');
+      const lbl = app.querySelector('[data-az-vol-lbl="' + key + '"]');
+      if (range && lbl) range.oninput = () => { lbl.textContent = range.value; };
+    });
     $("#az-save").onclick = async () => {
       const btn = $("#az-save");
       setBusy(btn, true, "Saving…");
-      const patchAz = { count: Number($("#az-count").value) || 5, trigger: "after_prayer", speak: 1 };
-      AZKAR_SESSIONS.forEach(([key]) => {
-        const cb = app.querySelector('[data-az-session="' + key + '"]');
-        patchAz[key] = cb && cb.checked ? 1 : 0;
+      const patchAz = { trigger: "time", speak: 1, count: 1, after_prayer: 0 };
+      timedKeys.forEach((key) => {
+        const on = app.querySelector('[data-az-on="' + key + '"]');
+        const timeEl = app.querySelector('[data-az-time="' + key + '"]');
+        const itemEl = app.querySelector('[data-az-item="' + key + '"]');
+        const volEl = app.querySelector('[data-az-vol="' + key + '"]');
+        patchAz[key] = {
+          on: on && on.checked ? 1 : 0,
+          time: normHmInput(timeEl && timeEl.value) || "06:30",
+          item: Number(itemEl && itemEl.value) || 0,
+          vol: Math.max(5, Math.min(100, Number(volEl && volEl.value) || 70)),
+        };
       });
-      const trig = app.querySelector('input[name="az-trigger"]:checked');
-      if (trig) patchAz.trigger = trig.value;
-      patchAz.speak = showOnly.checked ? 0 : (speak.checked ? 1 : 0);
       try {
         const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion", {
           method: "PATCH",
@@ -1867,34 +1891,43 @@
     app.innerHTML = `
       <div class="screen">
         <p class="lead">${tabs}</p>
-        ${items.map((it) => `
+        <p class="hint" id="az-play-state">Stopped</p>
+        ${items.map((it, idx) => `
           <article class="card" style="margin-top:12px">
-            <h2 style="margin:0;font-size:1.05rem">${esc(it.title || "Azkar")}${it.enabled === false ? " · optional" : ""}</h2>
+            <h2 style="margin:0;font-size:1.05rem">${esc(it.title || "Azkar")}</h2>
             ${it.reciter ? `<p class="hint" style="margin-top:4px">${esc(it.reciter)}</p>` : ""}
-            ${it.arabic ? `<p class="arabic-block" dir="rtl" style="font-size:1.2rem;line-height:1.5;margin-top:8px">${esc(it.arabic)}</p>` : ""}
-            ${it.translit ? `<p style="margin-top:8px"><em>${esc(it.translit)}</em></p>` : ""}
-            ${it.meaning ? `<p>${esc(it.meaning)}</p>` : ""}
-            <p class="hint">${it.repeat && it.arabic ? "Repeat × " + esc(String(it.repeat)) : "Full audio"}${it.source ? " · " + esc(it.source) : ""}</p>
-            ${it.url ? `<button type="button" class="btn btn-secondary" data-az-play="${esc(it.url)}">Play</button>
-              <button type="button" class="btn btn-sm btn-secondary" data-az-stop hidden>Stop</button>` : ""}
+            ${it.url ? `<button type="button" class="btn btn-secondary" data-az-idx="${idx}" data-az-play="${esc(it.url)}">Play</button>
+              <button type="button" class="btn btn-sm btn-secondary" data-az-stop hidden>Stop</button>` : `<p class="hint">No audio</p>`}
           </article>`).join("")}
         <a class="link link-block" href="#/worship">Back to Worship</a>
       </div>`;
     let azAudio = null;
+    let azIdx = -1;
+    const stateEl = () => $("#az-play-state");
     const stopAz = () => {
       if (azAudio) { azAudio.pause(); azAudio = null; }
+      azIdx = -1;
+      if (stateEl()) stateEl().textContent = "Stopped";
       app.querySelectorAll("[data-az-stop]").forEach((b) => { b.hidden = true; });
     };
-    app.querySelectorAll("[data-az-play]").forEach((btn) => {
-      btn.onclick = () => {
-        stopAz();
-        azAudio = new Audio(btn.getAttribute("data-az-play"));
-        azAudio.preload = "none";
-        const stopBtn = btn.parentElement && btn.parentElement.querySelector("[data-az-stop]");
-        if (stopBtn) stopBtn.hidden = false;
-        azAudio.play().catch((err) => toast(err.message || "Play failed", "error"));
-        azAudio.onended = stopAz;
+    const playAt = (idx) => {
+      const btn = app.querySelector('[data-az-idx="' + idx + '"]');
+      if (!btn) { stopAz(); return; }
+      stopAz();
+      azIdx = idx;
+      azAudio = new Audio(btn.getAttribute("data-az-play"));
+      azAudio.preload = "none";
+      const stopBtn = btn.parentElement && btn.parentElement.querySelector("[data-az-stop]");
+      if (stopBtn) stopBtn.hidden = false;
+      if (stateEl()) stateEl().textContent = "Playing — " + (items[idx].title || "Azkar");
+      azAudio.play().catch((err) => toast(err.message || "Play failed", "error"));
+      azAudio.onended = () => {
+        if (idx + 1 < items.length && items[idx + 1].url) playAt(idx + 1);
+        else stopAz();
       };
+    };
+    app.querySelectorAll("[data-az-play]").forEach((btn) => {
+      btn.onclick = () => playAt(Number(btn.getAttribute("data-az-idx")));
     });
     app.querySelectorAll("[data-az-stop]").forEach((btn) => {
       btn.onclick = () => stopAz();
@@ -2358,23 +2391,61 @@
     }
   }
 
+  function bindAudioOnlyList(items, emptyMsg) {
+    if (!items.length) {
+      app.innerHTML = `<div class="screen"><div class="empty-state">${emptyMsg}</div></div>`;
+      return;
+    }
+    app.innerHTML = `<div class="screen">
+      <p class="hint" id="audio-play-state">Stopped</p>
+      ${items.map((it, idx) => `
+        <article class="card">
+          <h2>${esc(it.title || it.translit || "Track")}</h2>
+          ${it.url ? `<button type="button" class="btn btn-secondary" data-au-idx="${idx}" data-au-url="${esc(it.url)}">Play</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-au-stop hidden>Stop</button>` : `<p class="hint">No audio</p>`}
+        </article>`).join("")}
+    </div>`;
+    let audio = null;
+    const stop = () => {
+      if (audio) { audio.pause(); audio = null; }
+      const st = $("#audio-play-state");
+      if (st) st.textContent = "Stopped";
+      app.querySelectorAll("[data-au-stop]").forEach((b) => { b.hidden = true; });
+    };
+    const playAt = (idx) => {
+      const btn = app.querySelector('[data-au-idx="' + idx + '"]');
+      if (!btn) { stop(); return; }
+      stop();
+      audio = new Audio(btn.getAttribute("data-au-url"));
+      audio.preload = "none";
+      const stopBtn = btn.parentElement && btn.parentElement.querySelector("[data-au-stop]");
+      if (stopBtn) stopBtn.hidden = false;
+      const st = $("#audio-play-state");
+      if (st) st.textContent = "Playing — " + (items[idx].title || items[idx].translit || "Track");
+      audio.play().catch((err) => toast(err.message || "Play failed", "error"));
+      audio.onended = () => {
+        if (idx + 1 < items.length && items[idx + 1].url) playAt(idx + 1);
+        else stop();
+      };
+    };
+    app.querySelectorAll("[data-au-idx]").forEach((btn) => {
+      btn.onclick = () => playAt(Number(btn.getAttribute("data-au-idx")));
+    });
+    app.querySelectorAll("[data-au-stop]").forEach((btn) => {
+      btn.onclick = () => stop();
+    });
+  }
+
   async function renderDailyDua() {
     screenTitle.textContent = MAIN_TITLES["daily-dua"];
     app.innerHTML = `<div class="screen empty">Loading…</div>`;
     try {
       const data = await api("/api/user/dua");
-      const items = data.items || [];
-      if (!items.length) {
-        app.innerHTML = `<div class="screen"><div class="empty-state">No duas uploaded.<br>Add content in Admin.</div></div>`;
-        return;
-      }
-      app.innerHTML = `<div class="screen">${items.map((it) => `
-        <article class="card">
-          <h2>${esc(it.title || "Dua")}</h2>
-          <p style="font-size:1.05rem">${esc(it.arabic)}</p>
-          <p class="meta">${esc(it.translit)}</p>
-          <p>${esc(it.meaning)}</p>
-        </article>`).join("")}</div>`;
+      const items = (data.items || []).map((it) => ({
+        title: it.title || "Dua",
+        url: it.url || it.audio_url || "",
+      }));
+      bindAudioOnlyList(items, "No duas uploaded.<br>Add content in Admin.");
     } catch (err) {
       app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
     }
@@ -2385,17 +2456,11 @@
     app.innerHTML = `<div class="screen empty">Loading…</div>`;
     try {
       const data = await api("/api/user/names99");
-      const items = data.items || [];
-      if (!items.length) {
-        app.innerHTML = `<div class="screen"><div class="empty-state">No names uploaded.<br>Add content in Admin.</div></div>`;
-        return;
-      }
-      app.innerHTML = `<div class="screen">${items.map((it) => `
-        <article class="card">
-          <h2>${it.number ? esc(String(it.number)) + ". " : ""}${esc(it.translit || it.arabic || "Name")}</h2>
-          <p style="font-size:1.05rem">${esc(it.arabic)}</p>
-          <p>${esc(it.meaning)}</p>
-        </article>`).join("")}</div>`;
+      const items = (data.items || []).map((it) => ({
+        title: (it.number ? String(it.number) + ". " : "") + (it.title || it.translit || it.arabic || "Name"),
+        url: it.url || it.audio_url || "",
+      }));
+      bindAudioOnlyList(items, "No names uploaded.<br>Add content in Admin.");
     } catch (err) {
       app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
     }

@@ -9,8 +9,8 @@ import requests
 
 from storage.base import StorageError
 
-MAX_LINK_LEN = 250
-MAX_REDIRECTS = 3
+MAX_LINK_LEN = 500
+MAX_REDIRECTS = 5
 MAX_BYTES = 10 * 1024 * 1024
 FETCH_TIMEOUT = 25
 
@@ -105,7 +105,7 @@ def fetch_direct_mp3(url: str) -> bytes:
 
         if r.status_code in (301, 302, 303, 307, 308):
             if hop >= MAX_REDIRECTS:
-                raise StorageError("Too many redirects (max 3)")
+                raise StorageError(f"Too many redirects (max {MAX_REDIRECTS})")
             loc = r.headers.get("Location") or ""
             if not loc:
                 raise StorageError("Redirect without Location header")
@@ -141,4 +141,75 @@ def fetch_direct_mp3(url: str) -> bytes:
             raise StorageError("Linked file is too small to be an MP3")
         return data
 
-    raise StorageError("Too many redirects (max 3)")
+    raise StorageError(f"Too many redirects (max {MAX_REDIRECTS})")
+
+
+def probe_playable_mp3(url: str) -> tuple[bool, str]:
+    """Follow redirects; confirm URL looks like a playable MP3 without full download."""
+    try:
+        current = assert_safe_url(url)
+    except StorageError as ex:
+        return False, str(ex)
+    session = requests.Session()
+    session.max_redirects = 0
+    for hop in range(MAX_REDIRECTS + 1):
+        try:
+            r = session.get(
+                current,
+                timeout=FETCH_TIMEOUT,
+                stream=True,
+                allow_redirects=False,
+                headers={
+                    "User-Agent": "RujuAudioCheck/1.0",
+                    "Accept": "*/*",
+                    "Range": "bytes=0-4095",
+                },
+            )
+        except requests.RequestException as ex:
+            return False, f"Could not reach link: {ex}"
+
+        if r.status_code in (301, 302, 303, 307, 308):
+            if hop >= MAX_REDIRECTS:
+                return False, f"Too many redirects (max {MAX_REDIRECTS})"
+            loc = r.headers.get("Location") or ""
+            if not loc:
+                return False, "Redirect without Location header"
+            if loc.startswith("/"):
+                p = urlparse(current)
+                loc = f"{p.scheme}://{p.netloc}{loc}"
+            try:
+                current = assert_safe_url(loc)
+            except StorageError as ex:
+                return False, str(ex)
+            continue
+
+        if r.status_code not in (200, 206):
+            return False, f"Link returned HTTP {r.status_code}"
+
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype or "application/json" in ctype:
+            return False, "Link returned a web page, not an MP3. Use a direct audio file URL."
+
+        head = b""
+        try:
+            for chunk in r.iter_content(2048):
+                if chunk:
+                    head += chunk
+                if len(head) >= 16:
+                    break
+        finally:
+            r.close()
+        if len(head) < 3:
+            return False, "Link returned empty audio data"
+        if head[:3] == b"ID3":
+            return True, ""
+        if head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+            return True, ""
+        if "audio/" in ctype or "mpeg" in ctype or "mp3" in ctype:
+            return True, ""
+        path = (urlparse(current).path or "").lower()
+        if path.endswith(".mp3"):
+            return True, ""
+        return False, "Link does not look like a playable MP3"
+
+    return False, f"Too many redirects (max {MAX_REDIRECTS})"
