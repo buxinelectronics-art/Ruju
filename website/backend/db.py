@@ -14,6 +14,32 @@ DATABASE_URL = os.getenv("DATABASE_URL", "")
 _lock = threading.Lock()
 _migrated = False
 
+
+class DatabaseUnavailable(Exception):
+    """Safe client-facing DB error — never includes host, password, or URL."""
+
+    def __init__(self, message: str = "Database unavailable, try again"):
+        super().__init__(message)
+
+
+def _safe_db_log(ex: BaseException) -> None:
+    """Log a redacted DB error (no DATABASE_URL, password, host, or IP)."""
+    import logging
+    import re
+
+    msg = str(ex) or type(ex).__name__
+    msg = re.sub(r"postgres(?:ql)?://[^\s\"']+", "[redacted]", msg, flags=re.I)
+    msg = re.sub(r"password=[^\s\"']+", "password=[redacted]", msg, flags=re.I)
+    msg = re.sub(r"ep-[a-z0-9.-]+", "[db-host]", msg, flags=re.I)
+    msg = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[ip]", msg)
+    msg = re.sub(r"[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){4,}", "[addr]", msg, flags=re.I)
+    # Neon pooler wording is enough to diagnose without leaking endpoints
+    if "statement_timeout" in msg:
+        msg = "unsupported startup parameter (use connect without options on Neon pooler)"
+    elif "Network is unreachable" in msg and "unsupported startup parameter" not in msg:
+        msg = "network unreachable (often secondary to a bad startup parameter)"
+    logging.getLogger("ruju.db").error("database error: %s", msg[:400])
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS store (
   id INT PRIMARY KEY,
@@ -315,25 +341,38 @@ def available() -> bool:
 @contextmanager
 def connect() -> Iterator[Any]:
     import psycopg
-    # Short connect/statement timeouts so Render cold start fails fast instead of hanging 5+ minutes.
-    with psycopg.connect(
-        DATABASE_URL,
-        connect_timeout=5,
-        options="-c statement_timeout=8000",
-    ) as conn:
-        yield conn
+    # Neon pooled URLs reject startup "options" (e.g. statement_timeout). Use connect_timeout only.
+    try:
+        conn = psycopg.connect(DATABASE_URL, connect_timeout=10)
+    except Exception as ex:
+        _safe_db_log(ex)
+        raise DatabaseUnavailable() from None
+    try:
+        with conn:
+            yield conn
+    except DatabaseUnavailable:
+        raise
+    except Exception:
+        # Query/runtime errors: leave for execute()/caller (do not mask as connect failure).
+        raise
 
 
 def execute(sql: str, args: tuple = (), fetch: str | None = None):
     if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL required")
-    with connect() as conn:
-        cur = conn.execute(sql, args)
-        if fetch == "one":
-            return cur.fetchone()
-        if fetch == "all":
-            return cur.fetchall()
-        return None
+        raise DatabaseUnavailable()
+    try:
+        with connect() as conn:
+            cur = conn.execute(sql, args)
+            if fetch == "one":
+                return cur.fetchone()
+            if fetch == "all":
+                return cur.fetchall()
+            return None
+    except DatabaseUnavailable:
+        raise
+    except Exception as ex:
+        _safe_db_log(ex)
+        raise DatabaseUnavailable() from None
 
 
 def executemany_script(script: str):
@@ -343,134 +382,148 @@ def executemany_script(script: str):
 
 def migrate(existing_store: dict | None = None) -> None:
     """Idempotent schema create + one-time import of devices from JSON store."""
+    import logging
     global _migrated
+    log = logging.getLogger("ruju.db")
     with _lock:
         if _migrated:
             return
         if not DATABASE_URL:
             _migrated = True
+            log.warning("migrate skipped: DATABASE_URL not set")
             return
-        with connect() as conn:
-            conn.execute(SCHEMA)
-            row = conn.execute("SELECT 1 FROM plan_settings WHERE id=1").fetchone()
-            if not row:
-                conn.execute("INSERT INTO plan_settings (id) VALUES (1)")
-            # Safe additive columns (idempotent).
-            for stmt in (
-                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION",
-                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS lon DOUBLE PRECISION",
-                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS prayer_method TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE device_claim_attempts ADD COLUMN IF NOT EXISTS user_id BIGINT",
-                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_json TEXT NOT NULL DEFAULT '{}'",
-                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_version INT NOT NULL DEFAULT 1",
-                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
-                # Encrypted DEVICE_TOKEN so admin View can copy it again (Fernet via SECRET_KEY)
-                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS token_enc TEXT NOT NULL DEFAULT ''",
-                # Permanent printed sticker code (not the temporary on-device claim QR)
-                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_hash TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_plain TEXT NOT NULL DEFAULT ''",
-            ):
-                try:
-                    conn.execute(stmt)
-                except Exception:
-                    pass
-            for stmt in (
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_sticker_hash "
-                "ON devices_meta (sticker_code_hash) WHERE sticker_code_hash <> ''",
-            ):
-                try:
-                    conn.execute(stmt)
-                except Exception:
-                    pass
-            try:
-                row = conn.execute("SELECT 1 FROM azkar_meta WHERE id=1").fetchone()
+        try:
+            with connect() as conn:
+                conn.execute(SCHEMA)
+                row = conn.execute("SELECT 1 FROM plan_settings WHERE id=1").fetchone()
                 if not row:
-                    conn.execute("INSERT INTO azkar_meta (id) VALUES (1)")
-            except Exception:
-                pass
-            for stmt in (
-                "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS reciter TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE",
-                "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS item_number INT NOT NULL DEFAULT 0",
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_azkar_audio_url_uq "
-                "ON azkar_items (audio_url) WHERE audio_url <> ''",
-                "ALTER TABLE dua_items ADD COLUMN IF NOT EXISTS audio_url TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE names99_items ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE names99_items ADD COLUMN IF NOT EXISTS audio_url TEXT NOT NULL DEFAULT ''",
-            ):
-                try:
-                    conn.execute(stmt)
-                except Exception:
-                    pass
-            try:
-                import azkar_ext
-                azkar_ext.seed_makkah_live_if_needed()
-            except Exception:
-                pass
-            try:
-                row = conn.execute("SELECT 1 FROM ayah_daily_meta WHERE id=1").fetchone()
-                if not row:
-                    conn.execute("INSERT INTO ayah_daily_meta (id) VALUES (1)")
-            except Exception:
-                pass
-            try:
-                row = conn.execute("SELECT 1 FROM companion_defaults WHERE id=1").fetchone()
-                if not row:
-                    conn.execute("INSERT INTO companion_defaults (id, defaults_json) VALUES (1, %s)", (
-                        json.dumps({
-                            "salawat_on": True,
-                            "salawat_every_min": 10,
-                            "salawat_quiet_start": 22,
-                            "salawat_quiet_end": 6,
-                            "daily_hadith_count": 1,
-                        }),
-                    ))
-            except Exception:
-                pass
-            # Import devices from legacy JSON blob once.
-            if existing_store and isinstance(existing_store.get("devices"), dict):
-                for pid, dev in existing_store["devices"].items():
-                    exists = conn.execute(
-                        "SELECT 1 FROM devices_meta WHERE product_id=%s", (pid,)
-                    ).fetchone()
-                    if exists:
-                        continue
-                    settings = {k: v for k, v in (dev or {}).items() if k not in ("name", "hash")}
-                    claim = new_claim_code()
-                    conn.execute(
-                        """INSERT INTO devices_meta
-                           (product_id, name, token_hash, claim_code_hash, claim_code_hint,
-                            settings_json, config_version)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                        (
-                            pid,
-                            str(dev.get("name") or "")[:60],
-                            str(dev.get("hash") or ""),
-                            _hash(claim),
-                            claim[:4] + "…",
-                            json.dumps(settings),
-                            int(dev.get("config_version") or 1),
-                        ),
-                    )
-                    # Store plaintext claim once in audit for admin recovery after migrate
-                    conn.execute(
-                        "INSERT INTO audit_log (actor, action, detail) VALUES (%s,%s,%s)",
-                        ("system", "migrate_claim", f"{pid}:{claim}"),
-                    )
-            seen = existing_store.get("last_seen") if existing_store else None
-            if isinstance(seen, dict):
-                for pid, ts in seen.items():
+                    conn.execute("INSERT INTO plan_settings (id) VALUES (1)")
+                # Safe additive columns (idempotent).
+                for stmt in (
+                    "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION",
+                    "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS lon DOUBLE PRECISION",
+                    "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS prayer_method TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE device_claim_attempts ADD COLUMN IF NOT EXISTS user_id BIGINT",
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_json TEXT NOT NULL DEFAULT '{}'",
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_version INT NOT NULL DEFAULT 1",
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS token_enc TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_hash TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_plain TEXT NOT NULL DEFAULT ''",
+                ):
                     try:
+                        conn.execute(stmt)
+                    except Exception as col_ex:
+                        _safe_db_log(col_ex)
+                for stmt in (
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_sticker_hash "
+                    "ON devices_meta (sticker_code_hash) WHERE sticker_code_hash <> ''",
+                ):
+                    try:
+                        conn.execute(stmt)
+                    except Exception as idx_ex:
+                        _safe_db_log(idx_ex)
+                try:
+                    row = conn.execute("SELECT 1 FROM azkar_meta WHERE id=1").fetchone()
+                    if not row:
+                        conn.execute("INSERT INTO azkar_meta (id) VALUES (1)")
+                except Exception as az_ex:
+                    _safe_db_log(az_ex)
+                for stmt in (
+                    "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS reciter TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE",
+                    "ALTER TABLE azkar_items ADD COLUMN IF NOT EXISTS item_number INT NOT NULL DEFAULT 0",
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_azkar_audio_url_uq "
+                    "ON azkar_items (audio_url) WHERE audio_url <> ''",
+                    "ALTER TABLE dua_items ADD COLUMN IF NOT EXISTS audio_url TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE names99_items ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE names99_items ADD COLUMN IF NOT EXISTS audio_url TEXT NOT NULL DEFAULT ''",
+                ):
+                    try:
+                        conn.execute(stmt)
+                    except Exception as col_ex:
+                        _safe_db_log(col_ex)
+                try:
+                    import azkar_ext
+                    azkar_ext.seed_makkah_live_if_needed()
+                except Exception as seed_ex:
+                    _safe_db_log(seed_ex)
+                try:
+                    row = conn.execute("SELECT 1 FROM ayah_daily_meta WHERE id=1").fetchone()
+                    if not row:
+                        conn.execute("INSERT INTO ayah_daily_meta (id) VALUES (1)")
+                except Exception as ay_ex:
+                    _safe_db_log(ay_ex)
+                try:
+                    row = conn.execute("SELECT 1 FROM companion_defaults WHERE id=1").fetchone()
+                    if not row:
                         conn.execute(
-                            "UPDATE devices_meta SET last_seen_at=to_timestamp(%s) WHERE product_id=%s",
-                            (float(ts), pid),
+                            "INSERT INTO companion_defaults (id, defaults_json) VALUES (1, %s)",
+                            (
+                                json.dumps({
+                                    "salawat_on": True,
+                                    "salawat_every_min": 10,
+                                    "salawat_quiet_start": 22,
+                                    "salawat_quiet_end": 6,
+                                    "daily_hadith_count": 1,
+                                }),
+                            ),
                         )
-                    except Exception:
-                        pass
-        _migrated = True
+                except Exception as cd_ex:
+                    _safe_db_log(cd_ex)
+                # Import devices from legacy JSON blob once.
+                if existing_store and isinstance(existing_store.get("devices"), dict):
+                    for pid, dev in existing_store["devices"].items():
+                        exists = conn.execute(
+                            "SELECT 1 FROM devices_meta WHERE product_id=%s", (pid,)
+                        ).fetchone()
+                        if exists:
+                            continue
+                        settings = {
+                            k: v for k, v in (dev or {}).items() if k not in ("name", "hash")
+                        }
+                        claim = new_claim_code()
+                        conn.execute(
+                            """INSERT INTO devices_meta
+                               (product_id, name, token_hash, claim_code_hash, claim_code_hint,
+                                settings_json, config_version)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                            (
+                                pid,
+                                str(dev.get("name") or "")[:60],
+                                str(dev.get("hash") or ""),
+                                _hash(claim),
+                                claim[:4] + "…",
+                                json.dumps(settings),
+                                int(dev.get("config_version") or 1),
+                            ),
+                        )
+                        conn.execute(
+                            "INSERT INTO audit_log (actor, action, detail) VALUES (%s,%s,%s)",
+                            ("system", "migrate_claim", f"{pid}:{claim}"),
+                        )
+                seen = existing_store.get("last_seen") if existing_store else None
+                if isinstance(seen, dict):
+                    for pid, ts in seen.items():
+                        try:
+                            conn.execute(
+                                "UPDATE devices_meta SET last_seen_at=to_timestamp(%s) WHERE product_id=%s",
+                                (float(ts), pid),
+                            )
+                        except Exception:
+                            pass
+            _migrated = True
+            log.info("database migrate OK")
+        except DatabaseUnavailable:
+            log.error("database migrate FAILED: Database unavailable, try again")
+            raise
+        except Exception as ex:
+            _safe_db_log(ex)
+            log.error("database migrate FAILED")
+            raise DatabaseUnavailable() from None
 
 
 def _hash(value: str) -> str:

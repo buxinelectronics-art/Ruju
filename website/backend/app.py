@@ -567,12 +567,19 @@ data = {
     "devices": _boot.get("devices", {}),
 }
 last_seen = dict(_boot.get("last_seen") or {})
-# One-time Neon schema + import devices from JSON store.
+# One-time Neon schema + import devices from JSON store (must not block boot).
 try:
     if app_db and app_db.available():
         app_db.migrate(_boot)
-except Exception:
-    pass
+except Exception as ex:
+    # Never log DATABASE_URL / password / host; db module already redacts.
+    try:
+        from db import DatabaseUnavailable, _safe_db_log
+        if not isinstance(ex, DatabaseUnavailable):
+            _safe_db_log(ex)
+    except Exception:
+        pass
+    app.logger.error("database migrate failed at startup — DB routes will return Database unavailable, try again")
 del _boot
 lock = threading.Lock()
 hits, audio_store = {}, {}
@@ -594,6 +601,17 @@ def too_many(key, limit, seconds):
 
 def error(message, code):
     return jsonify(error=message), code
+
+
+try:
+    from db import DatabaseUnavailable as _DatabaseUnavailable
+
+    @app.errorhandler(_DatabaseUnavailable)
+    def _db_unavailable(ex):
+        return error(str(ex) or "Database unavailable, try again", 503)
+except Exception:
+    pass
+
 
 # ---------- OpenAI ----------
 class AIError(Exception):
