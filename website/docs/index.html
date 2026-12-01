@@ -448,6 +448,12 @@
       <button type="button" id="storageSave">Save default</button>
       <p id="storageMsg" class="hint"></p>
     </div>
+    <div class="box">
+      <b>GitHub Pages publish</b>
+      <p class="hint">Push Adhan/Huruf/Songs/Salawat/Adhkar/Dua/99 Names/Hadith/Q&amp;A lists from the database to GitHub Pages so the device never needs Render for audio.</p>
+      <button type="button" id="publishAllGithub">Publish all existing content to GitHub</button>
+      <p id="publishAllMsg" class="hint"></p>
+    </div>
     <div id="storageProviders"></div>
   </section>
 
@@ -666,15 +672,17 @@ function makeAudioPlayer(url) {
   const wrap = el("div", { class: "audio-wrap" });
   const src = (url || "").trim();
   if (!src) {
-    wrap.appendChild(el("p", { class: "err", text: "Audio not working" }));
+    wrap.appendChild(el("p", { class: "err", text: "Audio not working: no URL" }));
     return wrap;
   }
-  const a = el("audio", { controls: "controls", preload: "none" });
+  // Direct play from GitHub/permanent link — no Render proxy required.
+  const a = el("audio", { controls: "controls", preload: "metadata" });
   a.setAttribute("referrerpolicy", "no-referrer");
-  const fail = el("p", { class: "err", text: "Audio not working" });
+  a.setAttribute("crossorigin", "anonymous");
+  let reason = "blocked by the host or not an MP3";
+  if (/zobj\.net|special=/i.test(src)) reason = "expired temporary download link";
+  const fail = el("p", { class: "err", text: "Audio not working: " + reason });
   fail.style.display = "none";
-  let triedProxy = false;
-  const proxyUrl = () => API + "/api/media/proxy?url=" + encodeURIComponent(src);
   a.src = src;
   a.addEventListener("play", () => {
     document.querySelectorAll("audio").forEach((other) => {
@@ -682,12 +690,6 @@ function makeAudioPlayer(url) {
     });
   });
   a.addEventListener("error", () => {
-    if (!triedProxy && /^https?:\/\//i.test(src)) {
-      triedProxy = true;
-      a.src = proxyUrl();
-      try { a.load(); } catch (_) {}
-      return;
-    }
     a.style.display = "none";
     fail.style.display = "block";
   });
@@ -2259,6 +2261,28 @@ $("storageSave").onclick = () => run(async () => {
   $("storageMsg").textContent = "Default saved. New uploads only.";
   $("storageMsg").className = "hint ok";
   await loadStorage();
+});
+$("publishAllGithub").onclick = () => run(async () => {
+  const msg = $("publishAllMsg");
+  msg.textContent = "Publishing to GitHub…";
+  msg.className = "hint";
+  try {
+    const r = await call("/publish-all", "POST", {});
+    if (r.ok || r.message === "Published to GitHub") {
+      msg.textContent = r.message || "Published to GitHub";
+      msg.className = "hint ok";
+      setMsg(msg.textContent, true);
+    } else {
+      const err = r.error || JSON.stringify(r.parts || r);
+      msg.textContent = err;
+      msg.className = "hint err";
+      setMsg(err, false);
+    }
+  } catch (e) {
+    msg.textContent = e.message || "Publish failed";
+    msg.className = "hint err";
+    throw e;
+  }
 });
 
 async function loadDuaAdmin() {

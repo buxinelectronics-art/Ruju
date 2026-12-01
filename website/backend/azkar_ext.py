@@ -69,6 +69,30 @@ def _err(message: str, code: int = 400):
     return error(message, code)
 
 
+def _try_publish_pages() -> dict:
+    """Best-effort GitHub Pages publish after Admin edits (never blocks secrets)."""
+    try:
+        import pages_publish as pp
+        from app import app_db
+        rows = db.execute(
+            """SELECT id, session, title, reciter, audio_url FROM azkar_items
+               WHERE COALESCE(audio_url,'') <> '' ORDER BY id""",
+            fetch="all",
+        ) or []
+        mapped = [
+            {"id": r[0], "session": r[1], "title": r[2] or "", "reciter": r[3] or "", "url": r[4]}
+            for r in rows
+        ]
+        ver = _version()
+        if not mapped:
+            msg = pp.publish_seed_azkar_makkah()
+        else:
+            msg = pp.publish_azkar_from_rows(mapped, version=ver)
+        return {"published": True, "message": "Published to GitHub", "detail": msg}
+    except Exception as ex:
+        return {"published": False, "error": str(ex)}
+
+
 def _session_ok(s: str) -> bool:
     return s in SESSIONS
 
@@ -505,7 +529,8 @@ def admin_create():
     )
     ver = _bump_version()
     db.audit("admin", "azkar_create", f"{row[0]}:{fields['session']}")
-    return jsonify(ok=True, version=ver, item=_row_dict(row))
+    pub = _try_publish_pages()
+    return jsonify(ok=True, version=ver, item=_row_dict(row), github=pub)
 
 
 @bp.patch("/api/admin/azkar/<int:item_id>")
@@ -594,7 +619,8 @@ def admin_patch(item_id: int):
         (item_id,), fetch="one",
     )
     db.audit("admin", "azkar_patch", str(item_id))
-    return jsonify(ok=True, version=ver, item=_row_dict(row))
+    pub = _try_publish_pages()
+    return jsonify(ok=True, version=ver, item=_row_dict(row), github=pub)
 
 
 @bp.delete("/api/admin/azkar/<int:item_id>")

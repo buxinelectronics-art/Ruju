@@ -315,7 +315,12 @@ def available() -> bool:
 @contextmanager
 def connect() -> Iterator[Any]:
     import psycopg
-    with psycopg.connect(DATABASE_URL) as conn:
+    # Short connect/statement timeouts so Render cold start fails fast instead of hanging 5+ minutes.
+    with psycopg.connect(
+        DATABASE_URL,
+        connect_timeout=5,
+        options="-c statement_timeout=8000",
+    ) as conn:
         yield conn
 
 

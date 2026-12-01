@@ -78,13 +78,18 @@ def _ino_path() -> Path:
 
 def test_firmware_wifi_portal_strings():
     text = _ino_path().read_text(encoding="utf-8", errors="replace")
-    assert 'FW_VERSION   "9.1"' in text or 'FW_VERSION "9.1"' in text
+    assert "FW_VERSION" in text and "9.2" in text
     assert "WIFI:S:Quran Player;T:nopass;;" in text
     assert "Refresh Wi-Fi list" in text
     assert "Searching..." in text
     assert "Only 2.4 GHz Wi-Fi is supported." in text
     assert "WIFI_AP_STA" in text
     assert 'web.on("/scan"' in text or 'web.on("/scan",' in text
+    # Content from GitHub Pages (9.2.1)
+    assert "salawat.json" in text
+    assert 'docAuth = false' in text
+    assert "PRO_MAX_AGE_S  = 30UL" in text or "PRO_MAX_AGE_S = 30UL" in text
+    assert "screen = prevScreen = SCR_CLAIM" not in text
 
 
 def test_ssid_spaces_and_specials_allowed_in_portal():

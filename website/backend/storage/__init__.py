@@ -77,12 +77,21 @@ def upload_bytes(
     raise StorageError("Unknown provider")
 
 
-def register_link(url: str, *, max_kbps: int | None = 128) -> StoredAudio:
+def register_link(url: str, *, max_kbps: int | None = None) -> StoredAudio:
+    """Validate a permanent HTTPS MP3 link via headers only (no full download / no bitrate cap).
+
+    Uploads still use upload_bytes() with safe size/bitrate limits.
+    """
+    from storage.link_fetch import probe_playable_mp3, LINK_PROBE_MAX_BYTES
+
     assert_safe_url(url)
-    raw = fetch_direct_mp3(url)
-    cleaned = _validate_bytes(raw, max_bytes=10 * 1024 * 1024, max_kbps=max_kbps)
-    # Keep the pasted URL (not a re-hosted copy); size is verified payload length.
-    return StoredAudio(provider=LINK_PROVIDER, url=url.strip(), key="", size=len(cleaned))
+    ok, err = probe_playable_mp3(url)
+    if not ok:
+        raise StorageError(err or "Not a playable MP3")
+    # Size unknown without Content-Length; store 0 (device streams the URL).
+    _ = max_kbps  # ignored for links (long audio allowed)
+    _ = LINK_PROBE_MAX_BYTES
+    return StoredAudio(provider=LINK_PROVIDER, url=url.strip(), key="", size=0)
 
 
 def delete_stored(meta: dict | None) -> None:

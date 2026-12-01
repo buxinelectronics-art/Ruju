@@ -9,9 +9,10 @@ import requests
 
 from storage.base import StorageError
 
-MAX_LINK_LEN = 500
+MAX_LINK_LEN = 800
 MAX_REDIRECTS = 5
-MAX_BYTES = 10 * 1024 * 1024
+MAX_BYTES = 10 * 1024 * 1024          # full download (uploads / legacy)
+LINK_PROBE_MAX_BYTES = 200 * 1024 * 1024  # long linked audio OK (header check only)
 FETCH_TIMEOUT = 25
 
 _BLOCKED_HOST_SUFFIXES = (
@@ -144,8 +145,27 @@ def fetch_direct_mp3(url: str) -> bytes:
     raise StorageError(f"Too many redirects (max {MAX_REDIRECTS})")
 
 
+def classify_link_failure(status: int | None, ctype: str, host: str, url: str) -> str:
+    """Human-readable reason for Admin UI."""
+    h = (host or "").lower()
+    u = (url or "").lower()
+    if "zobj.net" in h or "special=" in u:
+        return "expired: temporary download link — use a permanent direct MP3 or upload the file"
+    if status in (401, 403):
+        return "blocked by the host"
+    if status == 404:
+        return "not found"
+    if status in (502, 503, 504) or status == 0:
+        return "server asleep or unreachable"
+    if "text/html" in (ctype or "") or "application/json" in (ctype or ""):
+        return "web page instead of MP3"
+    if status and status >= 400:
+        return f"HTTP {status}"
+    return "not a playable MP3"
+
+
 def probe_playable_mp3(url: str) -> tuple[bool, str]:
-    """Follow redirects; confirm URL looks like a playable MP3 without full download."""
+    """Header/type check only — do not download the whole file (allows 30+ min links)."""
     try:
         current = assert_safe_url(url)
     except StorageError as ex:
@@ -166,7 +186,7 @@ def probe_playable_mp3(url: str) -> tuple[bool, str]:
                 },
             )
         except requests.RequestException as ex:
-            return False, f"Could not reach link: {ex}"
+            return False, classify_link_failure(0, "", "", url) + f" ({ex})"
 
         if r.status_code in (301, 302, 303, 307, 308):
             if hop >= MAX_REDIRECTS:
@@ -183,12 +203,18 @@ def probe_playable_mp3(url: str) -> tuple[bool, str]:
                 return False, str(ex)
             continue
 
-        if r.status_code not in (200, 206):
-            return False, f"Link returned HTTP {r.status_code}"
-
+        host = urlparse(current).hostname or ""
         ctype = (r.headers.get("Content-Type") or "").lower()
+        if r.status_code not in (200, 206):
+            return False, classify_link_failure(r.status_code, ctype, host, current)
+
         if "text/html" in ctype or "application/json" in ctype:
-            return False, "Link returned a web page, not an MP3. Use a direct audio file URL."
+            return False, classify_link_failure(r.status_code, ctype, host, current)
+
+        clen = r.headers.get("Content-Length")
+        if clen and clen.isdigit() and int(clen) > LINK_PROBE_MAX_BYTES:
+            r.close()
+            return False, "too large (over 200 MB)"
 
         head = b""
         try:
@@ -210,6 +236,6 @@ def probe_playable_mp3(url: str) -> tuple[bool, str]:
         path = (urlparse(current).path or "").lower()
         if path.endswith(".mp3"):
             return True, ""
-        return False, "Link does not look like a playable MP3"
+        return False, classify_link_failure(r.status_code, ctype, host, current)
 
     return False, f"Too many redirects (max {MAX_REDIRECTS})"

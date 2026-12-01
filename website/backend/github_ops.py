@@ -18,6 +18,7 @@ GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
 ALLOWED = (
     "website/docs/adhan/", "website/docs/huruf/", "website/docs/hadith/",
     "website/docs/qa/", "website/docs/songs/", "website/docs/salawat/",
+    "website/docs/azkar/", "website/docs/dua/", "website/docs/names99/",
 )
 ALLOWED_FILES = ("website/docs/media.json", "website/docs/salawat.json")
 SALAWAT_JSON = "website/docs/salawat.json"

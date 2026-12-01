@@ -661,9 +661,23 @@ def home():
 
 
 @app.get("/api/health")
+@app.get("/health")
 def api_health():
-    """Public health + which extensions loaded (no secrets)."""
-    return jsonify(ok=True, ext=dict(_EXT_STATUS), fw_hint="8.5")
+    """Liveness only — no database, no GitHub, no secrets. Safe for Render health checks."""
+    return jsonify(ok=True, ext=dict(_EXT_STATUS), fw_hint="9.2.1")
+
+
+@app.post("/api/admin/publish-all")
+def admin_publish_all():
+    """Publish azkar/dua/names (+ seed) lists to GitHub Pages from the database."""
+    try:
+        import pages_publish as pp
+    except Exception as ex:
+        return error(f"Publish module missing: {ex}", 503)
+    result = pp.publish_all_from_db(app_db)
+    if result.get("ok"):
+        return jsonify(**result, message=result.get("message") or "Published to GitHub")
+    return jsonify(**result), 400 if result.get("error") else 200
 
 
 @app.get("/api/media/proxy")

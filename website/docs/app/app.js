@@ -124,8 +124,10 @@
 
   let toastTimer = 0;
   const API = (window.RUJU_API || "https://ruju-zxb0.onrender.com").replace(/\/$/, "");
-  const WAKE_MAX_MS = 180000; // silently wait for Render cold start
+  const WAKE_MAX_MS = 180000; // wait for Render only on auth/settings/AI/pay
   const WAKE_GAP_MS = 2500;
+  const CACHE_USER_KEY = "ruju_cache_user_v1";
+  const CACHE_DEVICES_KEY = "ruju_cache_devices_v1";
 
   function toast(msg, kind) {
     clearTimeout(toastTimer);
@@ -189,10 +191,15 @@
 
     const deadline = Date.now() + (wake ? WAKE_MAX_MS : 20000);
     let lastMsg = "Request failed";
+    let wokeNotice = false;
     while (Date.now() < deadline) {
       try {
         const res = await fetch(url, init);
         if (wake && isWakeStatus(res.status)) {
+          if (!wokeNotice) {
+            wokeNotice = true;
+            toast("Server is waking up, please wait", "warn");
+          }
           await sleep(WAKE_GAP_MS);
           continue;
         }
@@ -226,10 +233,36 @@
         }
         lastMsg = (e && e.message) || "Request failed";
         if (!wake) throw e;
+        if (!wokeNotice) {
+          wokeNotice = true;
+          toast("Server is waking up, please wait", "warn");
+        }
         await sleep(WAKE_GAP_MS);
       }
     }
-    throw new Error(lastMsg);
+    throw new Error(lastMsg || "Server is waking up, please wait — tap retry");
+  }
+
+  function cacheUserLocal(user) {
+    try {
+      if (!user) return;
+      const safe = {
+        id: user.id, name: user.name, email: user.email,
+        country: user.country, city: user.city, timezone: user.timezone,
+      };
+      localStorage.setItem(CACHE_USER_KEY, JSON.stringify(safe));
+    } catch (_) {}
+  }
+  function cacheDevicesLocal(devices) {
+    try {
+      localStorage.setItem(CACHE_DEVICES_KEY, JSON.stringify(devices || []));
+    } catch (_) {}
+  }
+  function loadCachedUser() {
+    try { return JSON.parse(localStorage.getItem(CACHE_USER_KEY) || "null"); } catch (_) { return null; }
+  }
+  function loadCachedDevices() {
+    try { return JSON.parse(localStorage.getItem(CACHE_DEVICES_KEY) || "[]"); } catch (_) { return []; }
   }
 
   function esc(s) {
@@ -402,11 +435,18 @@
         return false;
       }
       state.user = data.user;
+      cacheUserLocal(data.user);
       saveSession(data.session_token || state.sessionToken, data.csrf || "");
       if (data.plans) state.plans = data.plans;
       if (data.providers) state.providers = data.providers;
       return true;
     } catch (_) {
+      const cached = loadCachedUser();
+      if (cached && state.sessionToken) {
+        state.user = cached;
+        toast("Showing saved profile — server is waking up", "warn");
+        return true;
+      }
       clearSession();
       return false;
     }
@@ -450,9 +490,20 @@
   }
 
   async function loadDevices() {
-    const data = await api("/api/user/devices");
-    state.devices = data.devices || [];
-    if (!Array.isArray(state.devices)) state.devices = [];
+    try {
+      const data = await api("/api/user/devices");
+      state.devices = data.devices || [];
+      if (!Array.isArray(state.devices)) state.devices = [];
+      cacheDevicesLocal(state.devices);
+    } catch (e) {
+      const cached = loadCachedDevices();
+      if (cached && cached.length) {
+        state.devices = cached;
+        toast("Showing saved devices — server is waking up", "warn");
+        return;
+      }
+      throw e;
+    }
   }
 
   async function loadCities() {
