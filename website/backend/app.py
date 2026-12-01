@@ -1308,32 +1308,70 @@ def salawat_status():
 
 @app.post("/api/admin/content/salawat")
 def salawat_upload():
-    """Single Salawat clip — fixed id \"salawat\". No Voice ID needed from admin."""
+    """Single Salawat clip — fixed id \"salawat\". Publish MP3 to GitHub before salawat.json."""
     if (e := need_github()):
         return e
     # Keep one audio only. Accept legacy id/kind but always store as "salawat".
     vid = "salawat"
+    docs_rel = f"salawat/{vid}.mp3"
+    max_kb = SALAWAT_MP3_MAX // 1024
     try:
-        provider = _audio_provider(request.form)
         idx = gh.load_salawat_index()
         old_voices = dict(idx.get("voices") or {})
         old_entry = old_voices.get(vid)
-        stored = _ingest_audio(
-            file_storage=request.files.get("file"),
-            link=str(request.form.get("link", "")),
-            provider=provider,
-            docs_rel=f"salawat/{vid}.mp3",
-            object_key=storage.object_key_for("salawat", f"{vid}.mp3"),
-            max_bytes=SALAWAT_MP3_MAX,
-            max_kbps=None,
-        )
+        link = str(request.form.get("link", "")).strip()
+        # Device reads from GitHub Pages — force file uploads onto github.
+        if link:
+            stored = _ingest_audio(
+                file_storage=None,
+                link=link,
+                provider="github",
+                docs_rel=docs_rel,
+                object_key=storage.object_key_for("salawat", f"{vid}.mp3"),
+                max_bytes=SALAWAT_MP3_MAX,
+                max_kbps=None,
+            )
+        else:
+            stored = _ingest_audio(
+                file_storage=request.files.get("file"),
+                link="",
+                provider="github",
+                docs_rel=docs_rel,
+                object_key=storage.object_key_for("salawat", f"{vid}.mp3"),
+                max_bytes=SALAWAT_MP3_MAX,
+                max_kbps=None,
+            )
+            # Confirm the MP3 is actually in the repo before touching salawat.json.
+            raw = gh.get_file_bytes(f"website/docs/{docs_rel}")
+            if not raw or len(raw) < 64 or not gh.looks_like_mp3(raw):
+                raise StorageError(
+                    f"Salawat MP3 did not publish to GitHub (allowed max {max_kb} KB)."
+                )
+        entry = storage.entry_from_stored(stored)
+        play = storage.public_play_url(entry, docs_rel, int(idx.get("version") or 0) + 1)
+        if not play or not str(play).startswith("https://"):
+            raise StorageError(
+                f"Salawat public URL missing after upload (allowed max {max_kb} KB)."
+            )
+        # For pasted links, probe before writing json (uploads already verified in-repo).
+        if link:
+            from storage.link_fetch import probe_playable_mp3
+
+            ok, err = probe_playable_mp3(play)
+            if not ok:
+                raise StorageError(
+                    f"{err or 'Salawat audio not playable'}. Allowed max {max_kb} KB."
+                )
+        if entry.get("url") != play:
+            entry = dict(entry)
+            entry["url"] = play
         # Drop any older multi-voice entries so the index stays one clip.
         removed_others = []
         for oid, oentry in list(old_voices.items()):
             if oid == vid:
                 continue
             removed_others.append((oid, oentry))
-        idx["voices"] = {vid: storage.entry_from_stored(stored)}
+        idx["voices"] = {vid: entry}
         idx["default"] = vid
         gh.save_salawat_index(idx, "Set salawat audio")
         # Best-effort: remove old MP3 blobs from the repo for retired voice ids.
@@ -1349,9 +1387,9 @@ def salawat_upload():
                 except Exception:
                     app.logger.exception("salawat old voice storage cleanup failed")
     except (StorageError, ValueError) as ex:
-        return error(str(ex), 400)
+        return error(f"{ex} (Salawat max {max_kb} KB)", 400)
     except Exception as ex:
-        return error(str(ex), 502)
+        return error(f"{ex} (Salawat max {max_kb} KB)", 502)
     if old_entry and (
         old_entry.get("key") != stored.key or old_entry.get("provider") != stored.provider
     ):
@@ -1359,7 +1397,7 @@ def salawat_upload():
             storage.delete_stored(old_entry)
         except Exception:
             app.logger.exception("salawat old delete failed")
-    return jsonify(ok=True, id=vid, source=stored.meta(), version=idx.get("version"))
+    return jsonify(ok=True, id=vid, source=stored.meta(), url=play, version=idx.get("version"))
 
 
 @app.delete("/api/admin/content/salawat/<vid>")

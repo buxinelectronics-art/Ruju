@@ -83,9 +83,9 @@
   // ---- your backend (copy ID and token from the dashboard; do not commit real secrets) ----
   #define BACKEND_HOST "ruju-zxb0.onrender.com"   // no https://, no slash
   // Set from Admin for THIS board — never commit real values to GitHub.
-  #define PRODUCT_ID   "QP-XXXXXXXX"
-  #define DEVICE_TOKEN "YOUR_DEVICE_TOKEN_HERE"
- #define FW_VERSION   "9.2.1" // GitHub Pages audio/lists; Pro cache 30d; Render not for content
+  #define PRODUCT_ID   "QP-4DECB7E7"
+  #define DEVICE_TOKEN "tkauNdTk5xpW3d-iXXYSrBjMv1gu1FQpvsP5Yv34gfc"
+ #define FW_VERSION   "9.2.2" // Wi-Fi required+sticky; clock lock; Salawat local prefs
   #define SALAWAT_FS_PATH "/salawat.mp3"
   #define SALAWAT_MAX_BYTES (150U * 1024U)
   // Default content site (dashboard can override per device). No trailing slash.
@@ -313,8 +313,9 @@
     SCR_ADHAN = 5, SCR_HURUF = 6, SCR_HADITH = 7, SCR_QA = 8, SCR_SONGS = 9,
     SCR_PRO = 10, SCR_CLAIM = 11, SCR_CLAIM_WAIT = 12, SCR_LINKED = 13,
     SCR_DEVINFO = 14, SCR_DEVQR = 15, SCR_AZKAR = 16, SCR_TASBIH = 17,
-    SCR_AYAH = 18, SCR_DUA = 19, SCR_NAMES = 20, SCR_WIFI = 21, SCR_WIFI_SAVED = 22
- };
+    SCR_AYAH = 18, SCR_DUA = 19, SCR_NAMES = 20, SCR_WIFI = 21, SCR_WIFI_SAVED = 22,
+    SCR_TIME = 23, SCR_SALAWAT_SET = 24
+};
  enum PlayMode : uint8_t { MODE_SURAH = 0, MODE_AYAH = 1 };
  enum BootPhase : uint8_t { BOOT_WIFI, BOOT_BISMILLAH, BOOT_DONE };
   enum PrayerId : uint8_t {
@@ -362,6 +363,12 @@
  static SemaphoreHandle_t mtx;
  static uint8_t ringBuf[RING_SIZE];
   static bool timeSynced = false;
+  static bool timeManualMode = false;   // Settings > Time Manual
+  static int32_t timeSkewSec = 0;       // wall = system_epoch + skew (manual)
+  static int timeEditHour = 12, timeEditMin = 0;
+  static bool timeEditPm = false;
+  static uint8_t timeMenuSel = 0;
+  static uint8_t salawatMenuSel = 0;
   static int prayerMin[PT_COUNT];     // minutes from local midnight
   static int prayerYday = -1;         // recomputed when the local day changes
   static int adhanScroll = 0;         // Adhan list scroll (0..1 for 6 rows / 4 visible)
@@ -374,7 +381,7 @@
   // Salawat reminder (companion Part 2)
   static bool salawatOn = true;
   static uint16_t salawatEveryMin = 5;   // [FIX-C1] default every 5 minutes
-  static uint8_t salawatQuietStart = 22, salawatQuietEnd = 6;
+  static uint8_t salawatQuietStart = 0, salawatQuietEnd = 0; // quiet off when equal
   static uint8_t salawatVol = 70;
   static char salawatUrl[128];
   static uint32_t lastSalawatMs = 0;
@@ -382,6 +389,8 @@
   static bool salawatPlaying = false;
   static bool salawatCacheWant = false;
   static float salawatPrevVol = -1.0f;
+  static bool salawatUserLock = false;   // device Settings; sync must not overwrite
+  static bool salawatFsFallback = false; // retry LittleFS after URL fail
   // [FIX-C1] fallback if companion URL missing; prefer backend-injected URL + LittleFS cache
   #ifndef SALAWAT_DEFAULT_URL
   #define SALAWAT_DEFAULT_URL CONTENT_BASE_URL "/salawat/salawat.mp3"
@@ -545,6 +554,8 @@
   static void ramadanTick();
   static void fastingTick();
   static void homeToastShow(const char* msg, uint32_t ms);
+  static void salawatBeginPlay();
+  static void companionSavePack();
   static void companionParseFeatures(const char* body);
   static void companionParseQuran(const char* body);
   static int parseHmToMin(const char* s);
@@ -1935,6 +1946,7 @@
  static void timeApplyZone();  // defined below
  
  static void timeApplyPhoneClock(long epoch, int utcOffsetMin) {
+   // Phone clock at Wi-Fi setup only: save TZ + set clock now. Never restore old pepoch later.
    if (utcOffsetMin >= -14 * 60 && utcOffsetMin <= 14 * 60) {
      posixFromUtcOffsetMin(utcOffsetMin, ds.timezone, sizeof(ds.timezone));
      Preferences p;
@@ -1950,14 +1962,38 @@
      tv.tv_sec = (time_t)epoch;
      tv.tv_usec = 0;
      settimeofday(&tv, nullptr);
+     // Do not persist pepoch as "current time" — NTP keeps accuracy after this.
      Preferences p;
      if (p.begin("deen", false)) {
-       p.putLong("pepoch", epoch);
+       p.remove("pepoch");
        p.end();
      }
      timeSynced = timeIsSynced();
      prayerYday = -1;
    }
+ }
+
+ static void timeSaveClockPrefs() {
+   Preferences p;
+   if (!p.begin("deen", false)) return;
+   p.putBool("tman", timeManualMode);
+   p.putInt("tskew", (int)timeSkewSec);
+   p.end();
+ }
+
+ static void timeLoadClockPrefs() {
+   Preferences p;
+   if (!p.begin("deen", true)) return;
+   timeManualMode = p.getBool("tman", false);
+   timeSkewSec = (int32_t)p.getInt("tskew", 0);
+   p.end();
+ }
+
+ // Wall clock for display / prayer / Salawat (manual = system + skew).
+ static time_t timeWallNow() {
+   time_t t = time(nullptr);
+   if (t > 1700000000L && timeManualMode) return t + (time_t)timeSkewSec;
+   return t;
  }
   
   static float jsonFloat(const char* json, const char* key, float fallback) {
@@ -2052,6 +2088,7 @@
   }
   
   static bool timeIsSynced() {
+    // Known time = NTP/phone has set a real epoch. Manual skew alone is not enough.
     time_t now = time(nullptr);
     timeSynced = (now > 1700000000L);
     return timeSynced;
@@ -2247,7 +2284,7 @@
   
   static bool prayerEnsureToday() {
     if (!timeIsSynced()) return false;
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     struct tm lt;
     localtime_r(&now, &lt);
     if (lt.tm_yday != prayerYday) prayerComputeForLocalDay(lt);
@@ -2255,7 +2292,7 @@
   }
   
   static int prayerNowMinutes() {
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     struct tm lt;
     localtime_r(&now, &lt);
     return lt.tm_hour * 60 + lt.tm_min;
@@ -2557,7 +2594,7 @@
  
   static bool silentPeriod() {
     if (!timeSynced || silentUntil == 0) return false;
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     return (uint32_t)now < silentUntil;
   }
  
@@ -2616,7 +2653,7 @@
  
   static void hijriFmt(char* out, size_t n) {
     if (!timeSynced || !out || n == 0) { if (out && n) snprintf(out, n, ""); return; }
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     struct tm lt; localtime_r(&now, &lt);
     int hy, hm, hd;
     gregToHijri(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, hy, hm, hd);
@@ -2633,7 +2670,7 @@
     if (tasbihTarget != 33 && tasbihTarget != 99 && tasbihTarget != 100) tasbihTarget = 33;
     p.end();
     if (timeSynced) {
-      time_t now = time(nullptr);
+      time_t now = timeWallNow();
       struct tm lt; localtime_r(&now, &lt);
       if (tasbihDayYday != lt.tm_yday) {
         tasbihCount = 0;
@@ -2784,7 +2821,7 @@
     hadithTitle[0] = hadithText[0] = hadithSource[0] = 0;
     itemAudioUrl[0] = 0;
     stopContentAudio();
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     struct tm lt; localtime_r(&now, &lt);
     dcDayItem = lt.tm_yday;
     if (!strcmp(kind, "dua")) {
@@ -2802,7 +2839,7 @@
  
   static void fridayTick() {
     if (!featFridayKahf || !timeSynced || !reminderMayStart()) return;
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     struct tm lt; localtime_r(&now, &lt);
     if (lt.tm_wday != 5) return;
     if (fridayKahfYday == lt.tm_yday) return;
@@ -2816,7 +2853,7 @@
  
   static void ramadanTick() {
     if (!featRamadan || !timeSynced) return;
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     struct tm lt; localtime_r(&now, &lt);
     int hy, hm, hd;
     gregToHijri(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, hy, hm, hd);
@@ -2837,7 +2874,7 @@
   static void fastingTick() {
     if (!timeSynced || (!featFastMonThu && !featFastWhite)) return;
     if (!reminderMayStart()) return;
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     struct tm lt; localtime_r(&now, &lt);
     if (fastingToastYday == lt.tm_yday) return;
     if (lt.tm_hour > 10) return;
@@ -2924,7 +2961,7 @@
     int b = prayerBit(id);
     if (b < 0) return;
     if (!prayerEnsureToday()) return;
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     struct tm lt; localtime_r(&now, &lt);
     if (adhanFiredYday != lt.tm_yday) {
       adhanFiredYday = lt.tm_yday;
@@ -2938,7 +2975,7 @@
     int b = prayerBit(id);
     if (b < 0) return true;
     if (!prayerEnsureToday()) return true;
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     struct tm lt; localtime_r(&now, &lt);
     if (adhanFiredYday != lt.tm_yday) return false;
     return (adhanFiredMask & (1u << b)) != 0;
@@ -2963,7 +3000,7 @@
   
   static bool proCacheValid() {
     if (!proCached) return false;
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     if (now > 1700000000L && proCachedEpoch > 1700000000UL)
       return ((uint32_t)now - proCachedEpoch) <= PRO_MAX_AGE_S;
     if (proCachedEpoch < 1700000000UL)
@@ -3040,7 +3077,7 @@
   
   static void proSet(bool on) {
     proCached = on;
-    time_t now = time(nullptr);
+    time_t now = timeWallNow();
     if (now > 1700000000L) proCachedEpoch = (uint32_t)now;
     else proCachedEpoch = millis() / 1000UL;
     proSavePrefs();
@@ -3195,6 +3232,7 @@
     Preferences p;
     if (!p.begin("comp", true)) return;
     companionVer = p.getUInt("ver", 0);
+    salawatUserLock = p.getBool("swlock", false);
     CompanionPack pk;
     size_t n = p.getBytesLength("pack");
     if (n == sizeof(pk) && p.getBytes("pack", &pk, sizeof(pk)) == sizeof(pk) &&
@@ -3326,9 +3364,12 @@
     }
     const char* sw = strstr(aiBody, "\"salawat\"");
     if (sw) {
-      salawatOn = jsonInt(sw, "\"on\"", salawatOn ? 1 : 0) != 0;
-      int ev = jsonInt(sw, "\"every\"", (int)salawatEveryMin);
-      if (ev >= 1 && ev <= 180) salawatEveryMin = (uint16_t)ev;
+      // Device Settings lock: do not overwrite On/interval from sync.
+      if (!salawatUserLock) {
+        salawatOn = jsonInt(sw, "\"on\"", salawatOn ? 1 : 0) != 0;
+        int ev = jsonInt(sw, "\"every\"", (int)salawatEveryMin);
+        if (ev >= 1 && ev <= 180) salawatEveryMin = (uint16_t)ev;
+      }
       int sv = jsonInt(sw, "\"vol\"", (int)salawatVol);
       if (sv >= 5 && sv <= 100) salawatVol = (uint8_t)sv;
       const char* qarr = strstr(sw, "\"quiet\"");
@@ -3550,26 +3591,7 @@
     proApplyHelloBody();                 // always refresh Pro / claim / link
     lightApplyHello(aiBody);
     wifiApplyHelloCmd(aiBody);
-    // [FIX-9.0] offset minutes win over any IANA leftover; phone epoch only if NTP not synced
-    {
-      int off = jsonInt(aiBody, "\"utc_offset_min\"", 99999);
-      long pe = (long)jsonInt(aiBody, "\"phone_epoch\"", 0);
-      if (off != 99999 && off >= -14 * 60 && off <= 14 * 60) {
-        char z[40];
-        posixFromUtcOffsetMin(off, z, sizeof(z));
-        if (strcmp(ds.timezone, z) != 0) {
-          snprintf(ds.timezone, sizeof(ds.timezone), "%s", z);
-          dsSavePrefs();
-          timeApplyZone();
-          prayerYday = -1;
-          LOGF("TZ from offset_min=%d -> %s\n", off, z);
-        }
-      }
-      if (pe > 1700000000L && !timeIsSynced()) {
-        timeApplyPhoneClock(pe, (off != 99999) ? off : 0);
-        LOGF("clock from phone_epoch=%ld\n", pe);
-      }
-    }
+    // [FIX-9.2.2] Server/app must never change device clock or timezone.
    uint32_t v = (uint32_t)jsonInt(aiBody, "\"config_version\"", 0);
     if (v == 0) v = 1;
     if (v == version && version != 0) return;     // apply only when changed
@@ -3585,11 +3607,8 @@
     char tmp[96];
     if (jsonFind(aiBody, "content_url", tmp, sizeof(tmp)) && tmp[0])
       snprintf(pending.contentUrl, sizeof(pending.contentUrl), "%s", tmp);
-    // Prefer current ds.timezone (offset-built); only take hello TZ if already POSIX (no '/')
-    if (jsonFind(aiBody, "timezone", tmp, sizeof(tmp)) && tmp[0] && !strchr(tmp, '/'))
-      snprintf(pending.timezone, sizeof(pending.timezone), "%s", tmp);
-    else
-      snprintf(pending.timezone, sizeof(pending.timezone), "%s", ds.timezone);
+    // Keep device timezone; cloud must not change it.
+    snprintf(pending.timezone, sizeof(pending.timezone), "%s", ds.timezone);
     if (jsonFind(aiBody, "method", tmp, sizeof(tmp))) pending.method = methodFromName(tmp);
     if (jsonFind(aiBody, "asr", tmp, sizeof(tmp))) pending.asr = asrFromName(tmp);
     if (jsonFind(aiBody, "high_lat", tmp, sizeof(tmp))) pending.highLat = highLatFromName(tmp);
@@ -4528,7 +4547,8 @@
  }
  
  static void wifiStartCmd(uint8_t op, const char* ssid, const char* pass) {
-   if (op == 3) { wifiDisconnectKeepLink(); return; }
+   // Remote disconnect never reaches here; keep guard anyway.
+   if (op == 3) return;
    wifiCmdOp = op;
    wifiPrevSsid[0] = 0;
    char usePass[WIFI_PASS_MAX + 1] = "";
@@ -4573,7 +4593,8 @@
    char ss[WIFI_SSID_MAX + 1] = "", pw[WIFI_PASS_MAX + 1] = "";
    jsonFind(wc, "ssid", ss, sizeof(ss));
    jsonFind(wc, "pass", pw, sizeof(pw));
-   // [FIX-9.2] a remote "disconnect" is ignored: only the player's Settings disconnects
+   // Only device Settings may disconnect. Ignore app/website/server disconnect.
+   if (!strcmp(op, "disconnect") || !strcmp(op, "off") || !strcmp(op, "hold")) return;
    if (!strcmp(op, "switch") && ss[0]) wifiStartCmd(1, ss, pw);
    else if (!strcmp(op, "add") && ss[0]) wifiStartCmd(2, ss, pw);
  }
@@ -4776,13 +4797,32 @@
        web.send(400, "text/plain", "Check the Wi-Fi name and password, then go back.");
        return;
      }
+     String pass = web.arg("p");
+     // Keep AP up (AP_STA). Try the password before saving so a bad try never erases NVS.
+     WiFi.setAutoReconnect(false);
+     WiFi.begin(name.c_str(), pass.c_str());
+     uint32_t t0 = millis();
+     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000UL) {
+       delay(100);
+       yield();
+     }
+     if (WiFi.status() != WL_CONNECTED) {
+       WiFi.disconnect(false, false);
+       web.send(200, "text/html",
+                "<meta name=viewport content='width=device-width'>"
+                "<h3 style='color:#b00'>Wrong password</h3>"
+                "<p>That network did not accept the password. "
+                "Your previous saved network was not changed.</p>"
+                "<p><a href='/'>Try again</a></p>");
+       return;
+     }
      wifiSetHold(false);
-     wifiUpsertSaved(name.c_str(), web.arg("p").c_str());
+     wifiUpsertSaved(name.c_str(), pass.c_str());
      long epoch = atol(web.arg("epoch").c_str());
      int tzoff = atoi(web.arg("tzoff").c_str());
      timeApplyPhoneClock(epoch, tzoff);
-     web.send(200, "text/html", "<meta name=viewport content='width=device-width'><h3>Saved. Connecting...</h3>"
-              "<p>If the password is wrong, the Quran Player Wi-Fi appears again in about 30 seconds.</p>");
+     web.send(200, "text/html", "<meta name=viewport content='width=device-width'><h3>Connected</h3>"
+              "<p>Saved. The player will restart and open Home.</p>");
      delay(1500);
      ESP.restart();
    });
@@ -4793,13 +4833,27 @@
    web.begin();
    drawWifiHotspotQr();
  
-   uint32_t quietSince = millis();
    uint32_t lastQr = 0;
+   uint32_t lastBgTry = 0;
+   uint8_t bgSlot = 0;
    for (;;) {
      dns.processNextRequest();
      web.handleClient();
-     if (WiFi.softAPgetStationNum() > 0) quietSince = millis();
-     if (haveSaved && millis() - quietSince > 180000UL) ESP.restart();
+     // Background STA retry only when no phone is on the setup hotspot.
+     if (haveSaved && WiFi.softAPgetStationNum() == 0) {
+       if (WiFi.status() == WL_CONNECTED) {
+         wifiSetHold(false);
+         ESP.restart();
+       } else if (millis() - lastBgTry > 20000UL) {
+         lastBgTry = millis();
+         char ss[WIFI_SSID_MAX + 1], pw[WIFI_PASS_MAX + 1] = "";
+         uint8_t n = wifiSavedCount();
+         if (n && wifiSavedGet(bgSlot++ % n, ss, sizeof(ss), pw, sizeof(pw))) {
+           WiFi.setAutoReconnect(true);
+           WiFi.begin(ss, pw);
+         }
+       }
+     }
      if (millis() - lastQr > 2000UL) {
        drawWifiHotspotQr();
        lastQr = millis();
@@ -4858,7 +4912,7 @@
  
    char tb[8];
     if (timeIsSynced()) {
-      time_t now = time(nullptr);
+      time_t now = timeWallNow();
       struct tm lt;
       localtime_r(&now, &lt);
       if (uiTime24) snprintf(tb, sizeof(tb), "%02d:%02d", lt.tm_hour, lt.tm_min);
@@ -4868,7 +4922,7 @@
         snprintf(tb, sizeof(tb), "%d:%02d%c", hp, lt.tm_min, lt.tm_hour >= 12 ? 'p' : 'a');
       }
     } else {
-      snprintf(tb, sizeof(tb), "NoTime");  // [FIX-9.0] clear unset state
+      snprintf(tb, sizeof(tb), "--:--");
     }
     u8g2.drawStr(0, 0, tb);
     if (featHijri && timeSynced) {
@@ -4924,24 +4978,22 @@
   // ---------------- HOME (scrolling menu) ----------------
   void drawHome() {
    drawStatusBar();
-   // [FIX-9.0] clear home clock; refuse timed audio until synced (reminders already gate on timeSynced)
+   // Same Home clock band; --:-- until real time is known.
    int menuY0 = 12;
-   if (!timeIsSynced()) {
-     u8g2.setFont(u8g2_font_6x10_tr);
-     txtC(14, "Time not set");
-     u8g2.setFont(u8g2_font_5x7_tr);
-     txtC(24, "Set via Wi-Fi page");
-     menuY0 = 34;
-   } else {
-     time_t now = time(nullptr);
-     struct tm lt;
-     localtime_r(&now, &lt);
+   {
      char big[10];
-     if (uiTime24) snprintf(big, sizeof(big), "%02d:%02d", lt.tm_hour, lt.tm_min);
-     else {
-       int hp = lt.tm_hour % 12;
-       if (hp == 0) hp = 12;
-       snprintf(big, sizeof(big), "%d:%02d", hp, lt.tm_min);
+     if (!timeIsSynced()) {
+       snprintf(big, sizeof(big), "--:--");
+     } else {
+       time_t now = timeWallNow();
+       struct tm lt;
+       localtime_r(&now, &lt);
+       if (uiTime24) snprintf(big, sizeof(big), "%02d:%02d", lt.tm_hour, lt.tm_min);
+       else {
+         int hp = lt.tm_hour % 12;
+         if (hp == 0) hp = 12;
+         snprintf(big, sizeof(big), "%d:%02d", hp, lt.tm_min);
+       }
      }
      u8g2.setFont(u8g2_font_10x20_tf);
      txtC(12, big);
@@ -4970,7 +5022,7 @@
       homeToast[0] = 0;
     }
     if (featRamadan && timeSynced && prayerEnsureToday()) {
-      time_t now = time(nullptr);
+      time_t now = timeWallNow();
       struct tm lt; localtime_r(&now, &lt);
       int hy, hm, hd;
       gregToHijri(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, hy, hm, hd);
@@ -5246,7 +5298,7 @@
   }
  
   static void azkarMarkFired(uint8_t bit) {
-    time_t nowt = time(nullptr);
+    time_t nowt = timeWallNow();
     struct tm lt; localtime_r(&nowt, &lt);
     if (azkarFiredYday != lt.tm_yday) {
       azkarFiredYday = lt.tm_yday;
@@ -5294,7 +5346,7 @@
     if (salawatPlaying) return;
     // Busy / Adhan / AI: leave mask clear so we play after they finish
     if (!reminderMayStart()) return;
-    time_t nowt = time(nullptr);
+    time_t nowt = timeWallNow();
     struct tm lt; localtime_r(&nowt, &lt);
     if (azkarFiredYday != lt.tm_yday) {
       azkarFiredYday = lt.tm_yday;
@@ -5360,7 +5412,7 @@
   }
  
   static void hadithDailyMarkFired(uint8_t slot) {
-    time_t nowt = time(nullptr);
+    time_t nowt = timeWallNow();
     struct tm lt; localtime_r(&nowt, &lt);
     if (hadithDailyFiredYday != lt.tm_yday) {
       hadithDailyFiredYday = lt.tm_yday;
@@ -5416,7 +5468,7 @@
     if (salawatPlaying) return;
     if (!proCacheValid()) return;
  
-    time_t nowt = time(nullptr);
+    time_t nowt = timeWallNow();
     struct tm lt; localtime_r(&nowt, &lt);
     if (hadithDailyFiredYday != lt.tm_yday) {
       hadithDailyFiredYday = lt.tm_yday;
@@ -6379,7 +6431,7 @@
    u8g2.setFont(u8g2_font_6x10_tr);
    u8g2.drawStr(18, 12, "Settings");
  
-   const int N = 5;
+   const int N = 7;
    if (setSel < setTop) setTop = setSel;
    if (setSel >= setTop + 3) setTop = setSel - 2;
    for (int row = 0; row < 3; row++) {
@@ -6406,12 +6458,71 @@
        u8g2.drawStr(5, y + 1, "Light");
        snprintf(buf, sizeof(buf), "%s", lightOn ? "On" : "Off");
        u8g2.drawStr(123 - u8g2.getStrWidth(buf), y + 1, buf);
+     } else if (i == 4) {
+       u8g2.drawStr(5, y + 1, "Time");
+       snprintf(buf, sizeof(buf), "%s", timeManualMode ? "Manual" : "Auto");
+       u8g2.drawStr(123 - u8g2.getStrWidth(buf), y + 1, buf);
+     } else if (i == 5) {
+       u8g2.drawStr(5, y + 1, "Salawat");
+       snprintf(buf, sizeof(buf), "%s", salawatOn ? "On" : "Off");
+       u8g2.drawStr(123 - u8g2.getStrWidth(buf), y + 1, buf);
      } else {
        u8g2.drawStr(5, y + 1, "Device Info");
      }
    }
-   const char* mid = (setSel == 2 || setSel == 4) ? "OK Open" : (setSel == 3 ? "OK Toggle" : "OK Row");
+   const char* mid = (setSel == 2 || setSel == 4 || setSel == 5 || setSel == 6) ? "OK Open"
+                     : (setSel == 3 ? "OK Toggle" : "OK Row");
    drawFooter("<Back", "1/2 change", mid);
+ }
+
+ void drawTimeSettings() {
+   char buf[32];
+   drawStatusBar();
+   u8g2.setFont(u8g2_font_6x10_tr);
+   u8g2.drawStr(0, 10, "Time");
+   const char* rows[5];
+   char r0[24], r1[24], r2[24], r3[24], r4[24];
+   snprintf(r0, sizeof(r0), "Mode: %s", timeManualMode ? "Manual" : "Automatic");
+   snprintf(r1, sizeof(r1), "Hour: %d", timeEditHour);
+   snprintf(r2, sizeof(r2), "Minute: %02d", timeEditMin);
+   snprintf(r3, sizeof(r3), "AM/PM: %s", timeEditPm ? "PM" : "AM");
+   snprintf(r4, sizeof(r4), "Save");
+   rows[0] = r0; rows[1] = r1; rows[2] = r2; rows[3] = r3; rows[4] = r4;
+   if (timeMenuSel > 4) timeMenuSel = 4;
+   for (int i = 0; i < 4; i++) {
+     int idx = timeMenuSel < 4 ? i : i + 1;
+     if (idx > 4) break;
+     int y = 20 + i * 9;
+     if (idx == timeMenuSel) u8g2.drawHLine(0, y + 7, 128);
+     u8g2.setFont(u8g2_font_5x7_tr);
+     u8g2.drawStr(2, y, rows[idx]);
+   }
+   if (!timeIsSynced()) {
+     u8g2.setFont(u8g2_font_5x7_tr);
+     txtC(56, "Need internet time base");
+   }
+   drawFooter("<Back", "1/2", "OK");
+   (void)buf;
+ }
+
+ void drawSalawatSettings() {
+   char buf[28];
+   drawStatusBar();
+   u8g2.setFont(u8g2_font_6x10_tr);
+   u8g2.drawStr(0, 10, "Salawat");
+   if (salawatMenuSel > 2) salawatMenuSel = 2;
+   const char* items[3];
+   char a[24], b[24];
+   snprintf(a, sizeof(a), "On/Off: %s", salawatOn ? "On" : "Off");
+   snprintf(b, sizeof(b), "Every: %u min", (unsigned)salawatEveryMin);
+   items[0] = a; items[1] = b; items[2] = "Play now";
+   for (int i = 0; i < 3; i++) {
+     int y = 22 + i * 10;
+     if (i == salawatMenuSel) u8g2.drawRFrame(0, y, 128, 10, 3);
+     u8g2.drawStr(4, y + 1, items[i]);
+   }
+   drawFooter("<Back", "1/2", "OK");
+   (void)buf;
  }
  
  void drawWifiMenu() {
@@ -6576,6 +6687,8 @@
         case SCR_NAMES:    drawDailyContent("99 Names"); break;
         case SCR_WIFI:     drawWifiMenu(); break;
         case SCR_WIFI_SAVED: drawWifiSaved(); break;
+        case SCR_TIME:     drawTimeSettings(); break;
+        case SCR_SALAWAT_SET: drawSalawatSettings(); break;
         case SCR_PRO:      drawPro();    break;
        case SCR_CLAIM:    drawClaim();  break;
        case SCR_CLAIM_WAIT: drawClaimWait(); break;
@@ -7014,7 +7127,8 @@
     unlockSh();
     if (!cfg) return;
   
-    bool zoneChanged = strcmp(ds.timezone, pending.timezone) != 0;
+    char keepTz[40];
+    snprintf(keepTz, sizeof(keepTz), "%s", ds.timezone);
     bool urlChanged = strcmp(ds.contentUrl, pending.contentUrl) != 0;
     bool placeChanged = (fabsf(ds.lat - pending.lat) > 0.0001f) ||
                         (fabsf(ds.lon - pending.lon) > 0.0001f) ||
@@ -7022,10 +7136,10 @@
                         ds.highLat != pending.highLat ||
                         memcmp(ds.adj, pending.adj, sizeof(ds.adj)) != 0;
     ds = pending;
+    snprintf(ds.timezone, sizeof(ds.timezone), "%s", keepTz);
     dsSavePrefs();
-    if (zoneChanged) timeApplyZone();
     if (urlChanged) contentParseUrl(ds.contentUrl);
-    if (placeChanged || zoneChanged) prayerYday = -1;
+    if (placeChanged) prayerYday = -1;
     if (cv >= 5 && cv <= 100) { volLevel = cv / 100.0f; playerVolume(volLevel); }
     if (cr >= 0 && cr < RECITER_COUNT) reciterIdx = cr;
     dirty = true;
@@ -7152,7 +7266,7 @@
  
   static bool salawatInAdhanWindow() {
     if (!prayerEnsureToday()) return false;
-    time_t nowt = time(nullptr);
+    time_t nowt = timeWallNow();
     struct tm lt; localtime_r(&nowt, &lt);
     int now = lt.tm_hour * 60 + lt.tm_min;
     static const int order[5] = { PT_FAJR, PT_DHUHR, PT_ASR, PT_MAGHRIB, PT_ISHA };
@@ -7166,7 +7280,7 @@
   }
  
   static bool salawatDayEnabled() {
-    time_t nowt = time(nullptr);
+    time_t nowt = timeWallNow();
     struct tm lt; localtime_r(&nowt, &lt);
     return (salawatDays & (uint8_t)(1u << lt.tm_wday)) != 0;
   }
@@ -7180,10 +7294,15 @@
     unlockSh();
     playerVolume((float)salawatVol / 100.0f);
     const char* playPath = nullptr;
-    if (WiFi.status() == WL_CONNECTED && salawatUrl[0]) {
+    // Prefer GitHub URL; on prior URL failure use LittleFS copy.
+    if (!salawatFsFallback && WiFi.status() == WL_CONNECTED && salawatUrl[0]) {
       playPath = salawatUrl;
     } else if (LittleFS.exists(SALAWAT_FS_PATH)) {
       playPath = SALAWAT_FS_PATH;
+      salawatFsFallback = false;
+    } else if (WiFi.status() == WL_CONNECTED && salawatUrl[0]) {
+      playPath = salawatUrl;
+      salawatFsFallback = false;
     } else {
       salawatPlaying = false;
       lastSalawatMs = millis();
@@ -7292,13 +7411,21 @@
     if (bootPhase != BOOT_DONE) return;
     if (salawatPlaying) {                       // finished or failed: restore the volume
       bool over = !session;
+      bool err = false;
       if (session) {
         Status s = playerStatus();
-        over = (s.gen == playGen && s.state == PS_ERROR);
+        err = (s.gen == playGen && s.state == PS_ERROR);
+        over = err;
       }
       if (over) {
         stopContentAudio();
         salawatPlaying = false;
+        if (err && !salawatFsFallback && LittleFS.exists(SALAWAT_FS_PATH)) {
+          salawatFsFallback = true;
+          salawatBeginPlay();
+          return;
+        }
+        salawatFsFallback = false;
         lastSalawatMs = millis();
       }
     }
@@ -7311,7 +7438,7 @@
     if (salawatPlaying) return;
     if (adhanRun != AR_IDLE) return;
  
-    time_t nowt = time(nullptr);
+    time_t nowt = timeWallNow();
     struct tm lt; localtime_r(&nowt, &lt);
     if (!salawatDayEnabled()) return;
     if (salawatInQuiet(lt.tm_hour)) return;
@@ -7334,11 +7461,8 @@
     if (lastSalawatMs == 0) lastSalawatMs = millis();
     if (millis() - lastSalawatMs < need) return;
  
-    // [FIX-9.0] sound order: if busy (AI/Adhan/user/Adhkar), skip this Salawat slot
-    if (!reminderMayStart()) {
-      lastSalawatMs = millis();
-      return;
-    }
+    // Busy: wait and play soon after — do not burn the interval slot.
+    if (!reminderMayStart()) return;
  
     salawatBeginPlay();
     lastSalawatMs = millis();
@@ -7380,7 +7504,7 @@
     if (adhanRun != AR_IDLE) return;
     if (!prayerEnsureToday()) return;
   
-    time_t nowt = time(nullptr);
+    time_t nowt = timeWallNow();
     struct tm lt; localtime_r(&nowt, &lt);
     if (adhanFiredYday != lt.tm_yday) {
       adhanFiredYday = lt.tm_yday;
@@ -7680,7 +7804,7 @@
  
      case SCR_TASBIH:
        if (timeSynced) {
-         time_t now = time(nullptr);
+         time_t now = timeWallNow();
          struct tm lt; localtime_r(&now, &lt);
          if (tasbihDayYday != lt.tm_yday) {
            tasbihCount = 0;
@@ -7916,8 +8040,23 @@
            if (!lightTs) lightTs = millis() / 1000UL + 1700000000UL;
            lightSavePrefs();
            lightApply();
-         } else if (setSel == 4) goScreen(SCR_DEVINFO);
-         else setSel = (setSel + 1) % 5;
+         } else if (setSel == 4) {
+           timeMenuSel = 0;
+           if (timeIsSynced()) {
+             time_t now = timeWallNow();
+             struct tm lt; localtime_r(&now, &lt);
+             int h = lt.tm_hour;
+             timeEditPm = h >= 12;
+             h = h % 12; if (h == 0) h = 12;
+             timeEditHour = h;
+             timeEditMin = lt.tm_min;
+           }
+           goScreen(SCR_TIME);
+         } else if (setSel == 5) {
+           salawatMenuSel = 0;
+           goScreen(SCR_SALAWAT_SET);
+         } else if (setSel == 6) goScreen(SCR_DEVINFO);
+         else setSel = (setSel + 1) % 7;
        } else if (setSel == 0) {
          reciterIdx = (reciterIdx + dir + RECITER_COUNT) % RECITER_COUNT;
        } else if (setSel == 1) {
@@ -7926,9 +8065,92 @@
          if (volLevel > 1.0f) volLevel = 1.0f;
          playerVolume(volLevel);
        } else {
-         setSel = (setSel + dir + 5) % 5;
+         setSel = (setSel + dir + 7) % 7;
        }
        dirty = true;
+       break;
+
+     case SCR_TIME:
+       if (k == KEY4) { goScreen(SCR_SETTINGS); break; }
+       if (k == KEY1 || k == KEY2) {
+         if (timeMenuSel == 0) {
+           // left/right change mode when on mode row via OK; here navigate rows
+           timeMenuSel = (uint8_t)((timeMenuSel + (k == KEY2 ? 1 : 4)) % 5);
+         } else {
+           timeMenuSel = (uint8_t)((timeMenuSel + (k == KEY2 ? 1 : 4)) % 5);
+         }
+         dirty = true;
+         break;
+       }
+       if (k == KEY3) {
+         if (timeMenuSel == 0) {
+           timeManualMode = !timeManualMode;
+           if (!timeManualMode) timeSkewSec = 0;
+           timeSaveClockPrefs();
+         } else if (timeMenuSel == 1) {
+           timeEditHour++;
+           if (timeEditHour > 12) timeEditHour = 1;
+         } else if (timeMenuSel == 2) {
+           timeEditMin = (timeEditMin + 1) % 60;
+         } else if (timeMenuSel == 3) {
+           timeEditPm = !timeEditPm;
+         } else if (timeMenuSel == 4) {
+           if (!timeIsSynced()) {
+             homeToastShow("Wait for time", 2500);
+           } else {
+             time_t sys = time(nullptr);
+             struct tm lt; localtime_r(&sys, &lt);
+             int h24 = timeEditHour % 12;
+             if (timeEditPm) h24 += 12;
+             lt.tm_hour = h24;
+             lt.tm_min = timeEditMin;
+             lt.tm_sec = 0;
+             time_t want = mktime(&lt);
+             timeSkewSec = (int32_t)(want - sys);
+             timeManualMode = true;
+             timeSaveClockPrefs();
+             prayerYday = -1;
+             homeToastShow("Time saved", 2000);
+             goScreen(SCR_SETTINGS);
+           }
+         }
+         dirty = true;
+       }
+       break;
+
+     case SCR_SALAWAT_SET:
+       if (k == KEY4) { goScreen(SCR_SETTINGS); break; }
+       if (k == KEY1 || k == KEY2) {
+         salawatMenuSel = (uint8_t)((salawatMenuSel + (k == KEY2 ? 1 : 2)) % 3);
+         dirty = true;
+         break;
+       }
+       if (k == KEY3) {
+         salawatUserLock = true;
+         if (salawatMenuSel == 0) {
+           salawatOn = !salawatOn;
+         } else if (salawatMenuSel == 1) {
+           static const uint16_t opts[] = { 5, 10, 15, 30, 60 };
+           int cur = 0;
+           for (int i = 0; i < 5; i++) if (opts[i] == salawatEveryMin) cur = i;
+           salawatEveryMin = opts[(cur + 1) % 5];
+         } else {
+           if (reminderMayStart() || !session) {
+             lastSalawatMs = 0;
+             salawatBeginPlay();
+           } else {
+             homeToastShow("Busy — soon", 2000);
+             lastSalawatMs = 0;
+           }
+         }
+         Preferences p;
+         if (p.begin("comp", false)) {
+           p.putBool("swlock", salawatUserLock);
+           p.end();
+         }
+         companionSavePack();
+         dirty = true;
+       }
        break;
  
      case SCR_WIFI:
@@ -7941,7 +8163,7 @@
        if (k == KEY3) {
          if (wifiMenuSel == 0) {
            wifiDisconnectKeepLink();
-           homeToastShow("Wi-Fi off", 2500);
+           runWifiSetup(true);  // stay on setup until connected again
          } else if (wifiMenuSel == 1) {
            runWifiSetup(wifiSavedCount() > 0);  // never returns
          } else {
@@ -8062,8 +8284,9 @@
    String ssid = prefs.getString("ssid", "");
    String pass = prefs.getString("pass", "");
    prefs.end();
-   // no saved Wi-Fi, or KEY4 held at power-on -> setup (existing shortcut)
-   if (!ssid.length() || digitalRead(BTN[3]) == LOW) runWifiSetup(ssid.length() > 0);
+   // No Wi-Fi, user Disconnect (hold), or KEY4 held -> setup until connected.
+   if (!ssid.length() || wifiHold || digitalRead(BTN[3]) == LOW)
+     runWifiSetup(ssid.length() > 0);
   
     if (!LittleFS.begin(true)) LOGF("LittleFS mount failed\n");
     dsLoadPrefs();
@@ -8071,16 +8294,15 @@
     proLoadPrefs();
     contentParseUrl(ds.contentUrl);
     timeApplyZone();
-    // [FIX-9.0] restore phone clock from Wi-Fi setup if NTP not ready yet
+    timeLoadClockPrefs();
+    // Restore saved timezone only — never restore an old phone epoch as "now".
     {
       Preferences p;
-      if (p.begin("deen", true)) {
-        long pe = p.getLong("pepoch", 0);
+      if (p.begin("deen", false)) {
+        p.remove("pepoch");
         int off = p.getInt("tzoff", 99999);
         p.end();
-        if (!timeIsSynced() && pe > 1700000000L)
-          timeApplyPhoneClock(pe, (off != 99999) ? off : 0);
-        else if (off != 99999 && off >= -14 * 60 && off <= 14 * 60) {
+        if (off != 99999 && off >= -14 * 60 && off <= 14 * 60) {
           char z[40];
           posixFromUtcOffsetMin(off, z, sizeof(z));
           if (strcmp(ds.timezone, z) != 0) {
@@ -8150,13 +8372,9 @@
      do { handleKey(ev); } while (xQueueReceive(keyQueue, &ev, 0) == pdTRUE);
    }
  
-   // ---- boot: Wi-Fi -> Bismillah -> Home ----
+   // ---- boot: Wi-Fi required -> Bismillah -> Home (never skip without Wi-Fi) ----
    if (bootPhase == BOOT_WIFI) {
-     if (wifiHold && audioOk && millis() - bootStart > 400) {
-       finishBoot();                            // user disconnected in Settings
-       status = "Wi-Fi off";
-       dirty = true;
-     } else if (WiFi.status() == WL_CONNECTED && audioOk) {
+     if (WiFi.status() == WL_CONNECTED && audioOk) {
        bootPhase = BOOT_BISMILLAH;
        playMode = MODE_AYAH;
        surah = 1;
@@ -8167,9 +8385,8 @@
        status = "No audio mem";
        dirty = true;
      } else if (millis() - bootStart > BOOT_WIFI_MS) {
-       finishBoot();                            // offline Home; Wi-Fi keeps retrying
-       status = "No WiFi";
-       dirty = true;
+       // Still no Wi-Fi: stay on setup QR until connected (never open Home).
+       runWifiSetup(wifiSavedCount() > 0);
      }
    }
  

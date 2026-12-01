@@ -286,9 +286,9 @@ def _companion_defaults_row() -> dict:
     if not row or not row[0]:
         return {
             "salawat_on": True,
-            "salawat_every_min": 10,
-            "salawat_quiet_start": 22,
-            "salawat_quiet_end": 6,
+            "salawat_every_min": 5,
+            "salawat_quiet_start": 0,
+            "salawat_quiet_end": 0,
             "daily_hadith_count": 1,
         }
     try:
@@ -317,7 +317,7 @@ def companion_defaults_patch():
         if k in d:
             cur[k] = d[k]
     if "salawat_every_min" in cur:
-        cur["salawat_every_min"] = max(1, min(180, int(cur["salawat_every_min"] or 10)))
+        cur["salawat_every_min"] = max(1, min(180, int(cur["salawat_every_min"] or 5)))
     for hk in ("salawat_quiet_start", "salawat_quiet_end", "daily_hadith_count"):
         if hk in cur:
             cur[hk] = int(cur[hk])

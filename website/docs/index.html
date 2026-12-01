@@ -232,9 +232,10 @@
         <label class="row"><span>Every (minutes)</span>
           <input type="number" name="salawat_every_min" min="1" max="180" value="5"></label>
         <label class="row"><span>Quiet start (hour)</span>
-          <input type="number" name="salawat_quiet_start" min="0" max="23" value="22"></label>
+          <input type="number" name="salawat_quiet_start" min="0" max="23" value="0"></label>
         <label class="row"><span>Quiet end (hour)</span>
-          <input type="number" name="salawat_quiet_end" min="0" max="23" value="6"></label>
+          <input type="number" name="salawat_quiet_end" min="0" max="23" value="0"></label>
+        <p class="hint">Quiet hours off when start and end are both 0. Use 22 and 6 to mute overnight.</p>
         <label class="row"><span>Daily Hadith count (0–5)</span>
           <input type="number" name="daily_hadith_count" min="0" max="5" value="1"></label>
         <p class="hint">Hadith reminder times are set per device in the app (Pro). Count 0 disables daily Hadith.</p>
@@ -675,14 +676,16 @@ function makeAudioPlayer(url) {
     wrap.appendChild(el("p", { class: "err", text: "Audio not working: no URL" }));
     return wrap;
   }
-  // Direct play from GitHub/permanent link — no Render proxy required.
+  // Play GitHub/Pages URL directly. Do not set crossorigin — it breaks some hosts.
+  // On error, retry once through the Render media proxy.
   const a = el("audio", { controls: "controls", preload: "metadata" });
   a.setAttribute("referrerpolicy", "no-referrer");
-  a.setAttribute("crossorigin", "anonymous");
   let reason = "blocked by the host or not an MP3";
   if (/zobj\.net|special=/i.test(src)) reason = "expired temporary download link";
   const fail = el("p", { class: "err", text: "Audio not working: " + reason });
   fail.style.display = "none";
+  let usedProxy = false;
+  const proxyUrl = API + "/api/media/proxy?url=" + encodeURIComponent(src);
   a.src = src;
   a.addEventListener("play", () => {
     document.querySelectorAll("audio").forEach((other) => {
@@ -690,6 +693,12 @@ function makeAudioPlayer(url) {
     });
   });
   a.addEventListener("error", () => {
+    if (!usedProxy && src.indexOf("/api/media/proxy") < 0) {
+      usedProxy = true;
+      a.src = proxyUrl;
+      a.load();
+      return;
+    }
     a.style.display = "none";
     fail.style.display = "block";
   });
@@ -1413,8 +1422,8 @@ async function loadSalawat() {
     const row = defs.defaults || {};
     if (f.elements.salawat_on) f.elements.salawat_on.checked = !!row.salawat_on;
     if (f.elements.salawat_every_min) f.elements.salawat_every_min.value = row.salawat_every_min ?? 5;
-    if (f.elements.salawat_quiet_start) f.elements.salawat_quiet_start.value = row.salawat_quiet_start ?? 22;
-    if (f.elements.salawat_quiet_end) f.elements.salawat_quiet_end.value = row.salawat_quiet_end ?? 6;
+    if (f.elements.salawat_quiet_start) f.elements.salawat_quiet_start.value = row.salawat_quiet_start ?? 0;
+    if (f.elements.salawat_quiet_end) f.elements.salawat_quiet_end.value = row.salawat_quiet_end ?? 0;
     if (f.elements.daily_hadith_count) f.elements.daily_hadith_count.value = row.daily_hadith_count ?? 1;
   } catch (e) { /* ignore */ }
 }

@@ -30,9 +30,9 @@ DEFAULT_COMPANION: dict[str, Any] = {
     },
     "adhan_vol": 80,
     "salawat": {
-        # [FIX-C1] default every 5 minutes (was 10)
+        # Default every 5 minutes; quiet off when start==end
         "on": 1, "every": 5, "voice": "default", "vol": 70,
-        "quiet": [22, 6], "days": [1, 1, 1, 1, 1, 1, 1],
+        "quiet": [0, 0], "days": [1, 1, 1, 1, 1, 1, 1],
     },
     "azkar": {
         # Per-session: on, time (HH:MM), item id (chosen reciter/recording), vol.

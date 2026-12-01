@@ -465,9 +465,9 @@ def migrate(existing_store: dict | None = None) -> None:
                             (
                                 json.dumps({
                                     "salawat_on": True,
-                                    "salawat_every_min": 10,
-                                    "salawat_quiet_start": 22,
-                                    "salawat_quiet_end": 6,
+                                    "salawat_every_min": 5,
+                                    "salawat_quiet_start": 0,
+                                    "salawat_quiet_end": 0,
                                     "daily_hadith_count": 1,
                                 }),
                             ),
