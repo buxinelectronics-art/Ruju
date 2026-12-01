@@ -847,47 +847,47 @@ def add_device():
         save()
     claim = ""
     claim_url = ""
+    sticker = ""
+    sticker_url = ""
+    wifi_qr = "WIFI:S:Quran Player;T:nopass;;"
     if app_db and app_db.available():
         try:
             claim = app_db.new_claim_code()
+            sticker = app_db.new_sticker_code()
             settings = {k: v for k, v in DEVICE_DEFAULTS.items()}
             app_db.execute(
                 """INSERT INTO devices_meta
-                   (product_id, name, token_hash, token_enc, claim_code_hash, claim_code_hint, settings_json)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s)
+                   (product_id, name, token_hash, token_enc, claim_code_hash, claim_code_hint,
+                    settings_json, sticker_code_hash, sticker_code_plain)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT (product_id) DO UPDATE SET
                      name=EXCLUDED.name, token_hash=EXCLUDED.token_hash,
                      token_enc=EXCLUDED.token_enc,
-                     claim_code_hash=EXCLUDED.claim_code_hash, claim_code_hint=EXCLUDED.claim_code_hint""",
+                     claim_code_hash=EXCLUDED.claim_code_hash, claim_code_hint=EXCLUDED.claim_code_hint,
+                     sticker_code_hash=COALESCE(NULLIF(devices_meta.sticker_code_hash,''), EXCLUDED.sticker_code_hash),
+                     sticker_code_plain=COALESCE(NULLIF(devices_meta.sticker_code_plain,''), EXCLUDED.sticker_code_plain)""",
                 (pid, name, token_hash, token_enc, app_db.hashlib_sha(claim), claim[:4] + "…",
-                 json.dumps(settings)),
+                 json.dumps(settings), app_db.hashlib_sha(sticker), sticker),
             )
             claim_url = app_db.claim_qr_url(claim)
+            sticker_url = app_db.sticker_qr_url(sticker)
+            wifi_qr = app_db.wifi_setup_qr_payload()
             app_db.audit("admin", "add_device", pid)
         except Exception:
-            # Older DB without token_enc column — migrate then retry once
+            app.logger.exception("devices_meta insert failed")
             try:
-                app_db.execute(
-                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS token_enc TEXT NOT NULL DEFAULT ''"
-                )
-                claim = claim or app_db.new_claim_code()
-                settings = {k: v for k, v in DEVICE_DEFAULTS.items()}
-                app_db.execute(
-                    """INSERT INTO devices_meta
-                       (product_id, name, token_hash, token_enc, claim_code_hash, claim_code_hint, settings_json)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s)
-                       ON CONFLICT (product_id) DO UPDATE SET
-                         name=EXCLUDED.name, token_hash=EXCLUDED.token_hash,
-                         token_enc=EXCLUDED.token_enc,
-                         claim_code_hash=EXCLUDED.claim_code_hash, claim_code_hint=EXCLUDED.claim_code_hint""",
-                    (pid, name, token_hash, token_enc, app_db.hashlib_sha(claim), claim[:4] + "…",
-                     json.dumps(settings)),
-                )
-                claim_url = app_db.claim_qr_url(claim)
-                app_db.audit("admin", "add_device", pid)
+                for stmt in (
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS token_enc TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_hash TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_plain TEXT NOT NULL DEFAULT ''",
+                ):
+                    app_db.execute(stmt)
             except Exception:
-                app.logger.exception("devices_meta insert failed")
-    return jsonify(product_id=pid, token=token, claim_code=claim, claim_url=claim_url, qr_text=claim_url)
+                pass
+    return jsonify(
+        product_id=pid, token=token, claim_code=claim, claim_url=claim_url, qr_text=claim_url,
+        sticker_code=sticker, sticker_url=sticker_url, wifi_qr=wifi_qr,
+    )
 
 
 @app.get("/api/admin/devices/<pid>/credentials")
@@ -954,6 +954,98 @@ def device_credentials_set(pid):
             pass
     return jsonify(ok=True, product_id=pid, token=token, has_token=True,
                    arduino=f'#define PRODUCT_ID   "{pid}"\n#define DEVICE_TOKEN "{token}"')
+
+
+def _ensure_sticker(pid: str, *, replace: bool = False) -> dict:
+    """Return sticker fields; create if missing. Never returns device token."""
+    if not app_db or not app_db.available():
+        return {
+            "product_id": pid,
+            "wifi_qr": "WIFI:S:Quran Player;T:nopass;;",
+            "wifi_label": "1. Scan to connect Wi-Fi",
+            "sticker_code": "",
+            "sticker_url": "",
+            "app_label": "2. Scan to open app",
+        }
+    try:
+        app_db.execute(
+            "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_hash TEXT NOT NULL DEFAULT ''"
+        )
+        app_db.execute(
+            "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_plain TEXT NOT NULL DEFAULT ''"
+        )
+    except Exception:
+        pass
+    row = app_db.execute(
+        "SELECT sticker_code_plain, owner_user_id FROM devices_meta WHERE product_id=%s",
+        (pid,), fetch="one",
+    )
+    if not row:
+        return {"product_id": pid, "error": "Unknown device"}
+    code = (row[0] or "").strip().upper()
+    if replace or not code:
+        code = app_db.new_sticker_code()
+        app_db.execute(
+            """UPDATE devices_meta SET sticker_code_hash=%s, sticker_code_plain=%s
+               WHERE product_id=%s""",
+            (app_db.hashlib_sha(code), code, pid),
+        )
+        app_db.audit("admin", "sticker_replace" if replace else "sticker_create", pid)
+    return {
+        "product_id": pid,
+        "wifi_qr": app_db.wifi_setup_qr_payload(),
+        "wifi_hint": "Use when the device shows Wi-Fi Setup. If the page does not open, go to 192.168.4.1",
+        "wifi_label": "1. Scan to connect Wi-Fi",
+        "sticker_code": code,
+        "sticker_url": app_db.sticker_qr_url(code),
+        "app_label": "2. Scan to open app",
+        "linked": bool(row[1]),
+    }
+
+
+@app.get("/api/admin/devices/<pid>/stickers")
+def device_stickers(pid):
+    """Admin-only sticker payloads (no DEVICE_TOKEN)."""
+    with lock:
+        reload()
+        if pid not in data["devices"]:
+            return error("Unknown device", 404)
+    out = _ensure_sticker(pid, replace=False)
+    if out.get("error"):
+        return error(out["error"], 404)
+    return jsonify(out)
+
+
+@app.post("/api/admin/devices/<pid>/stickers/replace")
+def device_stickers_replace(pid):
+    """Admin replaces a leaked permanent sticker code."""
+    with lock:
+        reload()
+        if pid not in data["devices"]:
+            return error("Unknown device", 404)
+    out = _ensure_sticker(pid, replace=True)
+    return jsonify(ok=True, **out)
+
+
+@app.post("/api/admin/devices/stickers/batch")
+def device_stickers_batch():
+    """Admin: stickers for many product IDs (print sheet). No tokens."""
+    d = body()
+    ids = d.get("product_ids") or d.get("ids") or []
+    if not isinstance(ids, list) or not ids:
+        return error("Provide product_ids[]", 400)
+    items = []
+    for raw in ids[:100]:
+        pid = str(raw or "").strip().upper()
+        if not pid:
+            continue
+        with lock:
+            reload()
+            if pid not in data["devices"]:
+                continue
+        items.append(_ensure_sticker(pid, replace=False))
+    return jsonify(items=items, wifi_qr="WIFI:S:Quran Player;T:nopass;;")
+
 
 @app.post("/api/admin/devices/<pid>/settings")
 def device_settings(pid):

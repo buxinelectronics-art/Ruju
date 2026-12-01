@@ -250,12 +250,20 @@
     const [view, query] = hash.split("?");
     const params = new URLSearchParams(query || "");
     const qs = new URLSearchParams(location.search);
-    ["token", "pid", "code", "claim", "claim_code", "c", "g", "s"].forEach((k) => {
+    ["token", "pid", "code", "claim", "claim_code", "c", "g", "s", "sticker"].forEach((k) => {
       if (qs.get(k) && !params.get(k)) params.set(k, qs.get(k));
     });
+    // Permanent sticker: ?s=LONGCODE (len>=12). Keep ?s=1 as subscribe shortcut.
+    const rawS = (params.get("s") || params.get("sticker") || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (rawS.length >= 12) {
+      sessionStorage.setItem("ruju_sticker_code", rawS.slice(0, 24));
+      sessionStorage.removeItem("ruju_claim_code");
+    } else if (sessionStorage.getItem("ruju_sticker_code") && !params.get("c")) {
+      /* keep existing sticker in session */
+    }
     const code = params.get("c") || params.get("code") || params.get("claim") || params.get("claim_code")
       || sessionStorage.getItem("ruju_claim_code") || "";
-    if (code) {
+    if (code && rawS.length < 12) {
       sessionStorage.setItem("ruju_claim_code", code.replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 6));
     }
     if (params.get("pid")) {
@@ -523,7 +531,7 @@
       "daily-ayah", "daily-dua", "names99", "quran-tools",
     ]);
     if (open.has(view)) return false;
-    if (claimFromStorage().code) {
+    if (hasPendingClaim()) {
       setRoute("add");
       return true;
     }
@@ -549,12 +557,19 @@
   function claimFromStorage() {
     return {
       code: sessionStorage.getItem("ruju_claim_code") || "",
+      sticker: sessionStorage.getItem("ruju_sticker_code") || "",
       product_id: sessionStorage.getItem("ruju_claim_product_id") || "",
     };
   }
 
+  function hasPendingClaim() {
+    const c = claimFromStorage();
+    return Boolean(c.code || c.sticker);
+  }
+
   function clearClaimStorage() {
     sessionStorage.removeItem("ruju_claim_code");
+    sessionStorage.removeItem("ruju_sticker_code");
     sessionStorage.removeItem("ruju_claim_product_id");
   }
 
@@ -591,7 +606,7 @@
         state.user = data.user;
         await bootAuthed();
         maybeGoClaim();
-        setRoute(claimFromStorage().code ? "add" : "devices");
+        setRoute(hasPendingClaim() ? "add" : "devices");
       } catch (err) {
         setBusy(btn, false);
         toast(err.message, "error");
@@ -635,7 +650,7 @@
         state.user = data.user;
         toast("Account created. Check your email to verify.", "ok");
         maybeGoClaim();
-        setRoute(claimFromStorage().code ? "add" : "devices");
+        setRoute(hasPendingClaim() ? "add" : "devices");
       } catch (err) {
         setBusy(btn, false);
         toast(err.message, "error");
@@ -739,7 +754,7 @@
         const data = await api("/api/user/me", { method: "PATCH", body: formData(e.target) });
         state.user = data.user || state.user;
         toast("Profile saved.", "ok");
-        setRoute(claimFromStorage().code ? "add" : "devices");
+        setRoute(hasPendingClaim() ? "add" : "devices");
       } catch (err) {
         toast(err.message, "error");
       }
@@ -919,12 +934,17 @@
   function renderAdd() {
     screenTitle.textContent = MAIN_TITLES.add;
     const claim = claimFromStorage();
+    const prefill = claim.sticker || claim.code || "";
+    const isSticker = (claim.sticker || "").length >= 12;
     app.innerHTML = `
       <div class="screen">
-        <p class="lead">Enter the 6-character claim code shown on the device. Product ID is optional.</p>
+        <p class="lead">${isSticker
+          ? "Sticker QR detected — tap Claim to link this device."
+          : "Scan the sticker QR, or enter the 6-character code shown on the device."}</p>
         <form id="claim-form">
-          <div class="field"><label>Claim code</label><input name="claim_code" required autocomplete="off" maxlength="8"
-            value="${esc(claim.code)}" placeholder="e.g. AB12CD"></div>
+          <div class="field"><label>Claim / sticker code</label>
+            <input name="claim_code" required autocomplete="off" maxlength="24"
+            value="${esc(prefill)}" placeholder="From sticker QR or device screen"></div>
           <div class="field"><label>Product ID (optional)</label><input name="product_id" autocomplete="off"
             value="${esc(claim.product_id)}" placeholder="QP-XXXXXXXX"></div>
           <button type="submit" class="btn btn-primary">Claim device</button>
@@ -934,12 +954,15 @@
     $("#claim-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const { claim_code, product_id } = formData(e.target);
-      const body = { claim_code: claim_code.trim() };
+      const raw = (claim_code || "").trim().replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+      const body = raw.length >= 12
+        ? { sticker_code: raw }
+        : { claim_code: raw };
       if (product_id && product_id.trim()) body.product_id = product_id.trim();
       try {
         const data = await api("/api/user/devices/claim", { method: "POST", body });
         clearClaimStorage();
-        toast("Device linked.", "ok");
+        toast(data.already_linked ? "Already linked to your account." : "Device linked.", "ok");
         const id = (data && data.device && data.device.id) || "";
         renderPostClaim(id);
       } catch (err) {
@@ -1196,7 +1219,7 @@
         setRoute("complete-profile");
       } else {
         maybeGoClaim();
-        setRoute(claimFromStorage().code ? "add" : "devices");
+        setRoute(hasPendingClaim() ? "add" : "devices");
       }
     } catch (err) {
       toast(err.message, "error");
@@ -1224,7 +1247,7 @@
       setNavVisible(false);
       const ok = await loadUser();
       if (!ok) {
-        setRoute(claimFromStorage().code ? "register" : "login");
+        setRoute(hasPendingClaim() ? "register" : "login");
         return;
       }
     }
@@ -1237,7 +1260,7 @@
     if (state.user && AUTH_VIEWS.has(view) && view !== "complete-profile" && view !== "verify" && view !== "reset") {
       setNavVisible(true);
       syncNav("devices");
-      setRoute(claimFromStorage().code ? "add" : "devices");
+      setRoute(hasPendingClaim() ? "add" : "devices");
       return;
     }
     const authed = Boolean(state.user);

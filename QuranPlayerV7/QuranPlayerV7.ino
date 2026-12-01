@@ -84,8 +84,8 @@
  #define BACKEND_HOST "ruju-zxb0.onrender.com"   // no https://, no slash
  // Set from Admin for THIS board — never commit real values to GitHub.
  #define PRODUCT_ID   "QP-XXXXXXXX"
- #define DEVICE_TOKEN "PASTE_DEVICE_TOKEN_HERE"
- #define FW_VERSION   "9.0"   // [FIX] final device version — id parse, time, prayers, reminders
+ #define DEVICE_TOKEN "YOUR_DEVICE_TOKEN_HERE"
+ #define FW_VERSION   "9.1"   // [FIX] Wi-Fi scan + hotspot QR + stickers
  #define SALAWAT_FS_PATH "/salawat.mp3"
  #define SALAWAT_MAX_BYTES (150U * 1024U)
  // Default content site (dashboard can override per device). No trailing slash.
@@ -4575,56 +4575,180 @@ static String htmlSafe(String t) {
   return t;
 }
 
+// [FIX-9.1] Wi-Fi setup: keep hotspot up, scan with retries, live Refresh list, phone clock, OLED Wi-Fi QR
+static char wifiScanSsids[24][33];
+static int wifiScanCount = 0;
+static volatile bool wifiScanBusy = false;
+
+static void wifiSetupFillScan() {
+  wifiScanBusy = true;
+  wifiScanCount = 0;
+  // Stop any STA association so the radio can scan cleanly; keep AP if already up.
+  WiFi.disconnect(false, false);
+  delay(50);
+  WiFi.scanDelete();
+  int found = WiFi.scanNetworks(/*async*/ false, /*show_hidden*/ true);
+  if (found < 0) {
+    delay(200);
+    found = WiFi.scanNetworks(false, true);
+  }
+  for (int i = 0; i < found && wifiScanCount < 24; i++) {
+    String ss = WiFi.SSID(i);
+    if (!ss.length() || ss.length() > 32) continue;
+    // de-dupe
+    bool dup = false;
+    for (int j = 0; j < wifiScanCount; j++) {
+      if (ss == wifiScanSsids[j]) { dup = true; break; }
+    }
+    if (dup) continue;
+    snprintf(wifiScanSsids[wifiScanCount], sizeof(wifiScanSsids[0]), "%s", ss.c_str());
+    wifiScanCount++;
+  }
+  WiFi.scanDelete();
+  wifiScanBusy = false;
+}
+
+static String wifiSetupBuildPage() {
+  String page;
+  page.reserve(2800);
+  page += F("<!doctype html><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'><title>Quran Player</title>"
+            "<style>body{font-family:sans-serif;max-width:360px;margin:auto;padding:20px}"
+            "input,select,button{width:100%;box-sizing:border-box;padding:12px;margin:6px 0;font-size:16px}"
+            ".hint{color:#555;font-size:14px}</style>"
+            "<h2>Quran Player Wi-Fi</h2>"
+            "<p class=hint>Only 2.4 GHz Wi-Fi is supported.</p>"
+            "<form method=post action=/save id=wf>"
+            "<label>Choose your Wi-Fi</label><select name=s id=ssidList>");
+  page += F("<option value=\"\">— Select a network —</option>");
+  for (int i = 0; i < wifiScanCount; i++) {
+    page += "<option value=\"";
+    page += htmlSafe(String(wifiScanSsids[i]));
+    page += "\">";
+    page += htmlSafe(String(wifiScanSsids[i]));
+    page += "</option>";
+  }
+  page += F("</select>"
+            "<button type=button id=refreshWifi>Refresh Wi-Fi list</button>"
+            "<p id=scanStatus class=hint></p>"
+            "<label>Or type the Wi-Fi name (including hidden networks)</label>"
+            "<input name=o id=ssidManual maxlength=32 placeholder='Network name' autocomplete=off>"
+            "<input name=p type=password maxlength=64 placeholder='Wi-Fi password' autocomplete=new-password>"
+            "<input type=hidden name=epoch id=epoch value=0>"
+            "<input type=hidden name=tzoff id=tzoff value=0>"
+            "<button>Connect</button></form>"
+            "<p class=hint>Backup: open http://192.168.4.1 if this page did not open by itself.</p>"
+            "<script>(function(){"
+            "var e=document.getElementById('epoch'),o=document.getElementById('tzoff');"
+            "function tick(){if(e)e.value=Math.floor(Date.now()/1000);if(o)o.value=String(-new Date().getTimezoneOffset());}"
+            "tick();setInterval(tick,1000);"
+            "function fill(list){var s=document.getElementById('ssidList');if(!s)return;"
+            "var cur=s.value;s.innerHTML='<option value=\"\">— Select a network —</option>';"
+            "(list||[]).forEach(function(n){var op=document.createElement('option');op.value=n;op.textContent=n;s.appendChild(op);});"
+            "if(cur)s.value=cur;}"
+            "function refresh(){var st=document.getElementById('scanStatus');if(st)st.textContent='Searching...';"
+            "fetch('/scan').then(function(r){return r.json();}).then(function(j){fill(j.networks||[]);"
+            "if(st)st.textContent=(j.networks&&j.networks.length)?(j.networks.length+' networks'):'No networks found — type the name below';})"
+            ".catch(function(){if(st)st.textContent='Scan failed — type the name below';});}"
+            "var b=document.getElementById('refreshWifi');if(b)b.onclick=refresh;"
+            "setTimeout(refresh,400);"
+            "})();</script>");
+  return page;
+}
+
+static void drawWifiHotspotQr() {
+  // Large clear QR: join open hotspot "Quran Player"
+  const char* payload = "WIFI:S:Quran Player;T:nopass;;";
+  uint8_t qbuf[qrcode_getBufferSize(3)];
+  QRCode qr;
+  u8g2.clearBuffer();
+  if (qrcode_initText(&qr, qbuf, 3, ECC_LOW, payload) != 0) {
+    u8g2.setFont(u8g2_font_6x10_tf);
+    txtC(20, "Wi-Fi Setup");
+    txtC(36, SETUP_AP_NAME);
+    txtC(52, "192.168.4.1");
+    u8g2.sendBuffer();
+    return;
+  }
+  const int border = 2, scale = 2;
+  int dim = (qr.size + border * 2) * scale;
+  int ox = (128 - dim) / 2;
+  int oy = 0;
+  if (oy + dim > 54) oy = 0;
+  u8g2.setDrawColor(1);
+  u8g2.drawBox(ox, oy, dim, dim);
+  u8g2.setDrawColor(0);
+  for (uint8_t y = 0; y < qr.size; y++) {
+    for (uint8_t x = 0; x < qr.size; x++) {
+      if (qrcode_getModule(&qr, x, y))
+        u8g2.drawBox(ox + (x + border) * scale, oy + (y + border) * scale, scale, scale);
+    }
+  }
+  u8g2.setDrawColor(1);
+  u8g2.setFont(u8g2_font_5x7_tr);
+  txtC(56, "Scan Wi-Fi / 192.168.4.1");
+  u8g2.sendBuffer();
+}
+
 // Opens a hotspot with a sign-in page. Never returns: it restarts the device.
 static void runWifiSetup(bool haveSaved) {
   static WebServer web(80);
   static DNSServer dns;
-  static String page;
 
-  auto screenText = [](const char* a, const char* b, const char* c, const char* d) {
-    u8g2.clearBuffer();
-    u8g2.setFont(u8g2_font_6x10_tf);
-    txtC(11, a); txtC(28, b); txtC(43, c); txtC(60, d);
-    u8g2.sendBuffer();
-  };
-  screenText("Wi-Fi Setup", "Searching...", "", "");
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  txtC(20, "Wi-Fi Setup");
+  txtC(36, "Searching...");
+  u8g2.sendBuffer();
 
-  WiFi.disconnect();
-  WiFi.mode(WIFI_STA);
-  int found = WiFi.scanNetworks();
-   // [FIX-9.0] capture phone epoch + UTC offset (minutes east) — no app required
-   page = F("<!doctype html><meta charset=utf-8>"
-           "<meta name=viewport content='width=device-width,initial-scale=1'><title>Quran Player</title>"
-           "<style>body{font-family:sans-serif;max-width:360px;margin:auto;padding:20px}"
-           "input,select,button{width:100%;box-sizing:border-box;padding:12px;margin:6px 0;font-size:16px}</style>"
-           "<h2>Quran Player Wi-Fi</h2><form method=post action=/save id=wf>Choose your Wi-Fi<select name=s>");
-  for (int i = 0; i < found && i < 20; i++)
-    if (WiFi.SSID(i).length()) page += "<option>" + htmlSafe(WiFi.SSID(i)) + "</option>";
-  page += F("</select><input name=o maxlength=32 placeholder='Or type a hidden network name'>"
-            "<input name=p type=password maxlength=64 placeholder='Wi-Fi password'>"
-            "<input type=hidden name=epoch id=epoch value=0>"
-            "<input type=hidden name=tzoff id=tzoff value=0>"
-            "<button>Connect</button></form><p>Only 2.4 GHz Wi-Fi works.</p>"
-            "<script>(function(){var e=document.getElementById('epoch'),o=document.getElementById('tzoff');"
-            "function u(){if(e)e.value=Math.floor(Date.now()/1000);if(o)o.value=String(-new Date().getTimezoneOffset());}"
-            "u();setInterval(u,1000);})();</script>");
-  WiFi.scanDelete();
-
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(SETUP_AP_NAME);
+  // Hotspot first so the phone can join while we scan (AP+STA).
+  WiFi.persistent(false);
+  WiFi.disconnect(true, true);
   delay(100);
-  dns.start(53, "*", WiFi.softAPIP());     // makes the phone open the page by itself
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(SETUP_AP_NAME);   // open AP — matches sticker QR WIFI:T:nopass
+  delay(150);
+  dns.start(53, "*", WiFi.softAPIP());
 
-  web.on("/", []() { web.send(200, "text/html", page); });
+  // Scan with retries while AP stays up
+  for (int attempt = 0; attempt < 3 && wifiScanCount == 0; attempt++) {
+    wifiSetupFillScan();
+    if (wifiScanCount == 0) delay(300);
+  }
+
+  web.on("/", []() {
+    web.send(200, "text/html", wifiSetupBuildPage());
+  });
+  web.on("/scan", HTTP_GET, []() {
+    if (!wifiScanBusy) wifiSetupFillScan();
+    String json = "{\"networks\":[";
+    for (int i = 0; i < wifiScanCount; i++) {
+      if (i) json += ',';
+      json += '"';
+      // JSON-escape minimal
+      for (const char* p = wifiScanSsids[i]; *p; p++) {
+        if (*p == '"' || *p == '\\') json += '\\';
+        json += *p;
+      }
+      json += '"';
+    }
+    json += "]}";
+    web.send(200, "application/json", json);
+  });
   web.on("/save", HTTP_POST, []() {
-    String name = web.arg("o").length() ? web.arg("o") : web.arg("s");
+    String name = web.arg("o");
+    name.trim();
+    if (!name.length()) {
+      name = web.arg("s");
+      name.trim();
+    }
+    // Allow spaces / special chars in SSID (ESP32 max 32 bytes)
     if (!name.length() || name.length() > 32 || web.arg("p").length() > 64) {
       web.send(400, "text/plain", "Check the Wi-Fi name and password, then go back.");
       return;
     }
     wifiSetHold(false);
     wifiUpsertSaved(name.c_str(), web.arg("p").c_str());
-    // [FIX-9.0] apply phone clock + offset immediately (survives restart via NVS)
     long epoch = atol(web.arg("epoch").c_str());
     int tzoff = atoi(web.arg("tzoff").c_str());
     timeApplyPhoneClock(epoch, tzoff);
@@ -4638,15 +4762,19 @@ static void runWifiSetup(bool haveSaved) {
     web.send(302, "text/plain", "");
   });
   web.begin();
-  screenText("Wi-Fi Setup", "On phone join Wi-Fi:", SETUP_AP_NAME, "or open 192.168.4.1");
+  drawWifiHotspotQr();
 
   uint32_t quietSince = millis();
+  uint32_t lastQr = 0;
   for (;;) {
     dns.processNextRequest();
     web.handleClient();
     if (WiFi.softAPgetStationNum() > 0) quietSince = millis();
-    // router may simply have been slow after a power cut: try it again
-    if (haveSaved && millis() - quietSince > 180000) ESP.restart();
+    if (haveSaved && millis() - quietSince > 180000UL) ESP.restart();
+    if (millis() - lastQr > 2000UL) {
+      drawWifiHotspotQr();
+      lastQr = millis();
+    }
     delay(2);
   }
 }

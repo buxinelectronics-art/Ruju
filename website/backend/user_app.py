@@ -648,11 +648,14 @@ def list_devices():
 def claim_device():
     d = request.get_json(silent=True) or {}
     pid = str(d.get("product_id") or "").strip().upper()
-    code = str(d.get("claim_code") or "").strip().upper()
+    # Temporary on-device code (?c=) or permanent sticker (?s=)
+    code = str(
+        d.get("sticker_code") or d.get("claim_code") or d.get("code") or ""
+    ).strip().upper()
     code = re.sub(r"[^A-Z0-9]", "", code)
     ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
     uid = g.user["id"]
-    # Strict rate limits (6-char codes): per IP, per account, overall.
+    # Strict rate limits: per IP, per account, overall.
     ip_n = db.execute(
         "SELECT COUNT(*) FROM device_claim_attempts WHERE ip=%s AND created_at > NOW() - INTERVAL '15 minutes'",
         (ip,), fetch="one",
@@ -671,26 +674,38 @@ def claim_device():
     )
     if all_n and all_n[0] >= 200:
         return _json_error("Claim temporarily unavailable. Try again later.", 429)
-    if len(code) != 6:
+    is_sticker = len(code) >= 12
+    if not is_sticker and len(code) != 6:
         db.execute(
             "INSERT INTO device_claim_attempts (product_id, claim_code_hint, ip, user_id, ok) VALUES (%s,%s,%s,%s,FALSE)",
             (pid or None, code[:4], ip, uid),
         )
-        return _json_error("Enter the 6-character claim code (Device ID alone cannot claim)")
+        return _json_error("Enter the claim code from the device or scan the sticker QR")
 
     code_hash = db.hashlib_sha(code)
     row = None
-    # Temp QR claim (10 min)
-    temp = db.execute(
-        "SELECT product_id FROM device_temp_claims WHERE code_hash=%s AND expires_at > NOW()",
-        (code_hash,), fetch="one",
-    )
-    if temp:
+    # 1) Permanent sticker (printed) — preferred for packaging
+    if is_sticker:
         row = db.execute(
-            "SELECT product_id, name, owner_user_id, trial_used FROM devices_meta WHERE product_id=%s",
-            (temp[0],), fetch="one",
+            """SELECT product_id, name, owner_user_id, trial_used FROM devices_meta
+               WHERE sticker_code_hash=%s""",
+            (code_hash,), fetch="one",
         )
-    if not row:
+        if pid and row and row[0] != pid:
+            row = None
+    # 2) Temp QR claim (10 min) — on-device screen
+    if not row and not is_sticker:
+        temp = db.execute(
+            "SELECT product_id FROM device_temp_claims WHERE code_hash=%s AND expires_at > NOW()",
+            (code_hash,), fetch="one",
+        )
+        if temp:
+            row = db.execute(
+                "SELECT product_id, name, owner_user_id, trial_used FROM devices_meta WHERE product_id=%s",
+                (temp[0],), fetch="one",
+            )
+    # 3) Legacy permanent 6-char claim_code_hash on devices_meta
+    if not row and not is_sticker:
         q = "SELECT product_id, name, owner_user_id, trial_used FROM devices_meta WHERE claim_code_hash=%s"
         args: tuple = (code_hash,)
         if pid:
@@ -702,9 +717,12 @@ def claim_device():
         (pid or (row[0] if row else None), code[:4], ip, uid, bool(row)),
     )
     if not row:
-        return _json_error("Wrong claim code or Device ID", 404)
+        return _json_error("Wrong code or Device ID", 404)
+    # Already linked: never reveal owner; no takeover
     if row[2] and row[2] != uid:
-        return _json_error("Device already linked to another account", 409)
+        return _json_error("This device is already linked", 409)
+    if row[2] and row[2] == uid:
+        return jsonify(ok=True, already_linked=True, device={"id": row[0], "name": row[1]})
 
     plan = db.plan_row()
     trial_days = int(plan.get("trial_days") or 0)

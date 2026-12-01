@@ -363,6 +363,17 @@ def migrate(existing_store: dict | None = None) -> None:
                 "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
                 # Encrypted DEVICE_TOKEN so admin View can copy it again (Fernet via SECRET_KEY)
                 "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS token_enc TEXT NOT NULL DEFAULT ''",
+                # Permanent printed sticker code (not the temporary on-device claim QR)
+                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_hash TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_plain TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    conn.execute(stmt)
+                except Exception:
+                    pass
+            for stmt in (
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_sticker_hash "
+                "ON devices_meta (sticker_code_hash) WHERE sticker_code_hash <> ''",
             ):
                 try:
                     conn.execute(stmt)
@@ -480,9 +491,20 @@ def app_url() -> str:
 
 
 def claim_qr_url(code: str) -> str:
-    """QR payload: APP site root + ?c=CODE. Never put the device token here."""
+    """Temporary on-device QR: APP site root + ?c=CODE. Never put the device token here."""
     code = (code or "").strip().upper()
     return f"{site_url()}/?c={code}"
+
+
+def sticker_qr_url(code: str) -> str:
+    """Permanent printed sticker QR — long code, not the temp claim."""
+    code = (code or "").strip().upper()
+    return f"{site_url()}/?s={code}"
+
+
+def wifi_setup_qr_payload() -> str:
+    """Phone joins open hotspot 'Quran Player' (no password)."""
+    return "WIFI:S:Quran Player;T:nopass;;"
 
 
 def new_claim_code() -> str:
@@ -490,6 +512,12 @@ def new_claim_code() -> str:
     # https://buxinelectronics-art.github.io/Ruju/?c=XXXXXX at 53 bytes (QR v3 L).
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     return "".join(secrets.choice(alphabet) for _ in range(6))
+
+
+def new_sticker_code() -> str:
+    """Long permanent sticker code (16 chars) — unique per device until admin replaces."""
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    return "".join(secrets.choice(alphabet) for _ in range(16))
 
 
 def audit(actor: str, action: str, detail: str = "") -> None:

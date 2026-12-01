@@ -5,11 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Admin Dashboard</title>
 <script>
-/* Claim QR lands on site root (?c=CODE). Forward into the PWA; keep admin when no claim. */
+/* Claim / sticker QR lands on site root. Forward into the PWA; keep admin when no claim. */
 (function () {
   try {
     var q = new URLSearchParams(location.search);
     var c = (q.get("c") || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    var s = (q.get("s") || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (s.length >= 12) {
+      sessionStorage.setItem("ruju_sticker_code", s.slice(0, 24));
+      sessionStorage.removeItem("ruju_claim_code");
+      location.replace("app/#/add?s=" + encodeURIComponent(s.slice(0, 24)));
+      return;
+    }
     if (c) {
       sessionStorage.setItem("ruju_claim_code", c);
       location.replace("app/#/add?code=" + encodeURIComponent(c));
@@ -23,6 +30,14 @@
 </script>
 <style>
   body { font-family: system-ui, sans-serif; max-width: 640px; margin: auto; padding: 14px; }
+  .sticker-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .sticker-cell { text-align: center; background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 10px; }
+  .sticker-cell img { width: 100%; max-width: 220px; height: auto; image-rendering: pixelated; background: #fff; border: 8px solid #fff; box-sizing: border-box; }
+  .sticker-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .sticker-actions button { width: auto; margin: 0; }
+  .sticker-size { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+  .sticker-size input { width: 90px; margin: 0; }
+  .device-pick { width: auto; margin: 0; flex-shrink: 0; }
   input, textarea, select, button { box-sizing: border-box; font: inherit; padding: 9px; margin: 4px 0; }
   input, textarea, select { width: 100%; }
   button { cursor: pointer; }
@@ -120,7 +135,9 @@
     <div class="box device-toolbar">
       <input id="deviceSearch" type="search" placeholder="Search name or product ID" autocomplete="off">
       <button type="button" id="refreshDevices">Refresh status</button>
+      <button type="button" id="printAllStickers">Print stickers (selected)</button>
     </div>
+    <p class="hint">Tick devices below, then “Print stickers” for a sheet. Each sticker has Wi‑Fi QR + app QR (no tokens).</p>
     <div id="list"></div>
   </section>
 
@@ -559,6 +576,7 @@ let songsPending = []; // {file, link, title, artist, status, error, client_id}
 let storageInfo = { default: "github", providers: [] };
 let devicesCache = [];
 let checkingPid = null;
+const selectedStickerPids = new Set();
 let usersCache = [];
 let selectedUserId = null;
 let paymentsCache = null;
@@ -703,23 +721,199 @@ function fmtIso(v) {
   if (!v) return "—";
   try { return new Date(v).toLocaleString(); } catch (_) { return String(v); }
 }
-function qrImg(data) {
+function qrUrl(data, px) {
+  const size = Math.max(160, Math.min(800, px || 320));
+  return "https://api.qrserver.com/v1/create-qr-code/?size=" + size + "x" + size
+    + "&margin=2&ecc=M&data=" + encodeURIComponent(data || "");
+}
+function qrImg(data, px) {
+  const size = px || 160;
   return el("img", {
     alt: "QR code",
-    width: "160",
-    height: "160",
-    src: "https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=" + encodeURIComponent(data || ""),
-    style: "display:block;margin:8px 0;background:#fff;border:1px solid #ccc"
+    width: String(size),
+    height: String(size),
+    src: qrUrl(data, size),
+    style: "display:block;margin:8px auto;background:#fff;border:8px solid #fff;box-sizing:content-box"
   });
 }
 function claimBlock(claimCode, claimUrl, qrText) {
   const wrap = el("div", { class: "box", style: "margin:8px 0;background:#f7f7f7" });
-  wrap.appendChild(el("b", { text: "Claim code (shown once)" }));
+  wrap.appendChild(el("b", { text: "Temp claim code (device screen / 10 min)" }));
   if (claimCode) wrap.appendChild(el("p", { text: "Code: " + claimCode }));
   if (claimUrl) wrap.appendChild(el("p", { text: "URL: " + claimUrl }));
   const data = qrText || claimUrl || claimCode;
   if (data) wrap.appendChild(qrImg(data));
   return wrap;
+}
+function stickerMm() {
+  const n = Number(($("stickerMm") && $("stickerMm").value) || 30);
+  return Math.max(25, Math.min(80, n || 30));
+}
+function stickerHtml(item, mm) {
+  const size = Math.max(25, mm || 30);
+  const px = Math.round(size * 12); // ~300 dpi-ish for print sharpness
+  const wifi = item.wifi_qr || "WIFI:S:Quran Player;T:nopass;;";
+  const app = item.sticker_url || "";
+  const pid = item.product_id || "";
+  return `
+    <div class="sticker-sheet" style="break-inside:avoid;page-break-inside:avoid;border:1px dashed #999;padding:10px;margin:8px 0;width:${Math.round(size * 2 + 16)}mm;box-sizing:border-box">
+      <div style="font:700 11px system-ui;margin-bottom:4px">Product ID: ${pid}</div>
+      <div style="display:flex;gap:8px;align-items:flex-start">
+        <div style="flex:1;text-align:center">
+          <div style="font:600 10px system-ui;margin-bottom:4px">1. Scan to connect Wi-Fi</div>
+          <img src="${qrUrl(wifi, px)}" width="${px}" height="${px}"
+            style="width:${size}mm;height:${size}mm;background:#fff;border:2mm solid #fff;image-rendering:pixelated" alt="Wi-Fi QR">
+          <div style="font:9px system-ui;color:#333;margin-top:4px">Use when the device shows Wi-Fi Setup. If the page does not open, go to 192.168.4.1</div>
+        </div>
+        <div style="flex:1;text-align:center">
+          <div style="font:600 10px system-ui;margin-bottom:4px">2. Scan to open app</div>
+          <img src="${qrUrl(app, px)}" width="${px}" height="${px}"
+            style="width:${size}mm;height:${size}mm;background:#fff;border:2mm solid #fff;image-rendering:pixelated" alt="App QR">
+          <div style="font:9px system-ui;color:#333;margin-top:4px">Sign in and link this device</div>
+        </div>
+      </div>
+    </div>`;
+}
+function openStickerPrint(items, mm) {
+  const html = `<!doctype html><html><head><meta charset=utf-8><title>Device stickers</title>
+    <style>@page{margin:8mm} body{font-family:system-ui,sans-serif;margin:0;padding:8mm}
+    @media print{.no-print{display:none}}</style></head><body>
+    <p class="no-print"><button onclick="window.print()">Print</button>
+      Sticker QR size: ${Math.max(25, mm || 30)} mm (min 25). No device tokens on stickers.</p>
+    ${(items || []).map(it => stickerHtml(it, mm)).join("")}
+    </body></html>`;
+  const w = window.open("", "_blank");
+  if (!w) { setMsg("Allow pop-ups to print stickers.", false); return; }
+  w.document.write(html);
+  w.document.close();
+}
+async function downloadStickerPng(item) {
+  const wifi = item.wifi_qr || "WIFI:S:Quran Player;T:nopass;;";
+  const app = item.sticker_url || "";
+  const pid = item.product_id || "device";
+  const mm = stickerMm();
+  const qrPx = Math.round(mm * 12);
+  const load = (src) => new Promise((res, rej) => {
+    const im = new Image();
+    im.crossOrigin = "anonymous";
+    im.onload = () => res(im);
+    im.onerror = () => rej(new Error("QR image failed"));
+    im.src = src;
+  });
+  try {
+    const [img1, img2] = await Promise.all([load(qrUrl(wifi, qrPx)), load(qrUrl(app, qrPx))]);
+    const pad = 24, gap = 20, labelH = 28, hintH = 48, titleH = 28;
+    const cell = qrPx + pad * 2;
+    const canvas = document.createElement("canvas");
+    canvas.width = cell * 2 + gap + pad;
+    canvas.height = titleH + labelH + cell + hintH + pad;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#111";
+    ctx.font = "bold 18px system-ui,sans-serif";
+    ctx.fillText("Product ID: " + pid, pad, 22);
+    ctx.font = "600 14px system-ui,sans-serif";
+    ctx.fillText("1. Scan to connect Wi-Fi", pad, titleH + 18);
+    ctx.fillText("2. Scan to open app", pad + cell + gap, titleH + 18);
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(pad, titleH + labelH, cell, cell);
+    ctx.fillRect(pad + cell + gap, titleH + labelH, cell, cell);
+    ctx.drawImage(img1, pad + pad / 2, titleH + labelH + pad / 2, qrPx, qrPx);
+    ctx.drawImage(img2, pad + cell + gap + pad / 2, titleH + labelH + pad / 2, qrPx, qrPx);
+    ctx.fillStyle = "#333";
+    ctx.font = "11px system-ui,sans-serif";
+    const wrap = (text, x, y, maxW) => {
+      const words = text.split(" ");
+      let line = "", yy = y;
+      for (const w of words) {
+        const t = line ? line + " " + w : w;
+        if (ctx.measureText(t).width > maxW && line) {
+          ctx.fillText(line, x, yy); yy += 14; line = w;
+        } else line = t;
+      }
+      if (line) ctx.fillText(line, x, yy);
+    };
+    wrap("Use when the device shows Wi-Fi Setup. If the page does not open, go to 192.168.4.1",
+      pad, titleH + labelH + cell + 16, cell);
+    wrap("Sign in and link this device", pad + cell + gap, titleH + labelH + cell + 16, cell);
+    const a = document.createElement("a");
+    a.href = canvas.toDataURL("image/png");
+    a.download = "sticker-" + pid + ".png";
+    a.click();
+  } catch (e) {
+    // Fallback: open high-res print sheet
+    openStickerPrint([item], mm);
+    setMsg("PNG export blocked by QR CDN; opened print sheet instead.", false);
+  }
+}
+function downloadStickerPdf(items) {
+  openStickerPrint(items, stickerMm());
+  setMsg("Use the print dialog → Save as PDF for a PDF sticker.", true);
+}
+function stickerPanel(item) {
+  const box = el("div", { class: "box" });
+  box.appendChild(el("h3", { text: "Device stickers (admin only)" }));
+  box.appendChild(el("p", {
+    class: "hint",
+    text: "Permanent printed codes — not the temporary on-device claim QR. Never includes DEVICE_TOKEN."
+  }));
+  box.appendChild(credRow("PRODUCT_ID", item.product_id || "", true));
+  if (item.linked) {
+    box.appendChild(el("p", {
+      class: "hint",
+      text: "Already linked — sticker still prints, but claiming will refuse takeover until unlinked."
+    }));
+  }
+  const sizeRow = el("div", { class: "sticker-size" });
+  sizeRow.appendChild(el("span", { class: "hint", text: "QR size (mm, min 25)" }));
+  const sizeIn = el("input", {
+    id: "stickerMm", type: "number", min: "25", max: "80", step: "1", value: String(stickerMm())
+  });
+  sizeRow.appendChild(sizeIn);
+  box.appendChild(sizeRow);
+
+  const grid = el("div", { class: "sticker-grid" });
+  const c1 = el("div", { class: "sticker-cell" });
+  c1.appendChild(el("b", { text: item.wifi_label || "1. Scan to connect Wi-Fi" }));
+  c1.appendChild(qrImg(item.wifi_qr || "WIFI:S:Quran Player;T:nopass;;", 220));
+  c1.appendChild(el("p", {
+    class: "hint",
+    text: item.wifi_hint || "Use when the device shows Wi-Fi Setup. If the page does not open, go to 192.168.4.1"
+  }));
+  const c2 = el("div", { class: "sticker-cell" });
+  c2.appendChild(el("b", { text: item.app_label || "2. Scan to open app" }));
+  c2.appendChild(qrImg(item.sticker_url || "", 220));
+  c2.appendChild(el("p", { class: "hint", text: "Sign in / sign up and link this device" }));
+  grid.append(c1, c2);
+  box.appendChild(grid);
+
+  const actions = el("div", { class: "sticker-actions" });
+  const png = el("button", { type: "button", text: "Download PNG" });
+  png.onclick = () => run(async () => { await downloadStickerPng(item); setMsg("PNG downloaded.", true); });
+  const pdf = el("button", { type: "button", text: "Download PDF sticker" });
+  pdf.onclick = () => downloadStickerPdf([item]);
+  const printBtn = el("button", { type: "button", text: "Print" });
+  printBtn.onclick = () => openStickerPrint([item], stickerMm());
+  const replace = el("button", { type: "button", text: "Replace sticker code" });
+  replace.onclick = () => confirm(
+    "Replace the permanent sticker code? Old printed stickers will stop linking. Only use if a sticker leaked."
+  ) && run(async () => {
+    const r = await call("/devices/" + encodeURIComponent(item.product_id) + "/stickers/replace", "POST", {});
+    setMsg("New sticker code created. Re-print stickers.", true);
+    box.replaceWith(stickerPanel(r));
+  });
+  actions.append(png, pdf, printBtn, replace);
+  box.appendChild(actions);
+  return box;
+}
+async function loadDeviceStickers(pid, box) {
+  try {
+    const d = await call("/devices/" + encodeURIComponent(pid) + "/stickers");
+    box.replaceWith(stickerPanel(d));
+  } catch (e) {
+    box.replaceChildren(el("p", { class: "err", text: e.message || "Failed to load stickers" }));
+  }
 }
 function copyText(text, btn) {
   const t = String(text || "");
@@ -770,13 +964,17 @@ function openDeviceModal(device) {
   $("deviceModalSub").textContent =
     `${device.id} — ${fmtSeen(device)} (cfg v${device.config_version})`;
   const body = $("deviceModalBody");
+  const stickerBox = el("div", { class: "box" });
+  stickerBox.appendChild(el("h3", { text: "Device stickers" }));
+  stickerBox.appendChild(el("p", { class: "hint", text: "Loading sticker QR codes…" }));
   const credBox = el("div", { class: "box" });
   credBox.appendChild(el("h3", { text: "Arduino credentials" }));
   credBox.appendChild(el("p", { class: "hint", text: "Loading Product ID and Device Token…" }));
   const ownerBox = el("div", { class: "box" });
   ownerBox.appendChild(el("p", { class: "hint", text: "Loading owner…" }));
-  body.replaceChildren(credBox, ownerBox, deviceSettingsForm(device));
+  body.replaceChildren(stickerBox, credBox, ownerBox, deviceSettingsForm(device));
   $("deviceModalBg").classList.add("open");
+  loadDeviceStickers(device.id, stickerBox);
   loadDeviceCredentials(device.id, credBox);
   loadDeviceOwnerPanel(device.id, ownerBox);
 }
@@ -970,6 +1168,15 @@ function deviceSettingsForm(device) {
 }
 function deviceCard(device) {
   const box = el("div", { class: "box device-row" });
+  const pick = el("input", {
+    type: "checkbox", class: "device-pick", "data-pid": device.id,
+    title: "Select for sticker print"
+  });
+  if (selectedStickerPids.has(device.id)) pick.checked = true;
+  pick.onchange = () => {
+    if (pick.checked) selectedStickerPids.add(device.id);
+    else selectedStickerPids.delete(device.id);
+  };
   const info = el("div", { class: "info" });
   info.appendChild(el("strong", { text: device.name || "(unnamed)" }));
   const status = el("span", {
@@ -986,17 +1193,20 @@ function deviceCard(device) {
   connect.onclick = () => checkDeviceOnline(device.id, connect);
   const view = el("button", { type: "button", text: "View" });
   view.onclick = () => openDeviceModal(device);
+  const stickers = el("button", { type: "button", text: "Stickers" });
+  stickers.onclick = () => openDeviceModal(device);
   const remove = el("button", { type: "button", text: "Remove" });
   remove.onclick = () => confirm("Remove “" + (device.name || device.id) + "”? This cannot be undone.") && run(async () => {
     await call("/devices/" + device.id, "DELETE");
     closeDeviceModal();
     devicesCache = devicesCache.filter(d => d.id !== device.id);
+    selectedStickerPids.delete(device.id);
     renderDevices();
     setMsg("Device removed.", true);
     await loadDevices();
   });
-  actions.append(connect, view, remove);
-  box.append(info, actions);
+  actions.append(connect, view, stickers, remove);
+  box.append(pick, info, actions);
   return box;
 }
 function renderDevices() {
@@ -2503,6 +2713,16 @@ if (password) {
     enterApp();
   });
 }
+$("printAllStickers").onclick = () => run(async () => {
+  const ids = [...selectedStickerPids];
+  if (!ids.length) {
+    setMsg("Tick one or more devices, then Print stickers.", false);
+    return;
+  }
+  const r = await call("/devices/stickers/batch", "POST", { product_ids: ids });
+  openStickerPrint(r.items || [], stickerMm());
+  setMsg("Opened sticker sheet for " + (r.items || []).length + " device(s).", true);
+});
 $("add").onsubmit = e => {
   e.preventDefault();
   run(async () => {
@@ -2519,6 +2739,18 @@ $("add").onsubmit = e => {
       `#define PRODUCT_ID   "${d.product_id}"\n#define DEVICE_TOKEN "${d.token}"`, both
     );
     out.appendChild(both);
+    if (d.sticker_url || d.wifi_qr) {
+      out.appendChild(stickerPanel({
+        product_id: d.product_id,
+        wifi_qr: d.wifi_qr || "WIFI:S:Quran Player;T:nopass;;",
+        wifi_hint: "Use when the device shows Wi-Fi Setup. If the page does not open, go to 192.168.4.1",
+        wifi_label: "1. Scan to connect Wi-Fi",
+        sticker_code: d.sticker_code || "",
+        sticker_url: d.sticker_url || "",
+        app_label: "2. Scan to open app",
+        linked: false,
+      }));
+    }
     if (d.claim_code || d.claim_url) {
       out.appendChild(claimBlock(d.claim_code, d.claim_url, d.claim_url || d.claim_code));
     }
