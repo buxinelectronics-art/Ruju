@@ -85,7 +85,7 @@
  // Set from Admin for THIS board — never commit real values to GitHub.
  #define PRODUCT_ID   "QP-XXXXXXXX"
  #define DEVICE_TOKEN "PASTE_DEVICE_TOKEN_HERE"
- #define FW_VERSION   "8.6"   // [FIX] final memory/Empty/time/settings pass
+ #define FW_VERSION   "9.0"   // [FIX] final device version — id parse, time, prayers, reminders
  #define SALAWAT_FS_PATH "/salawat.mp3"
  #define SALAWAT_MAX_BYTES (150U * 1024U)
  // Default content site (dashboard can override per device). No trailing slash.
@@ -598,7 +598,7 @@ static uint32_t playErrUntil = 0;
  int hadithLines = 0, hadithScroll = 0;
  static int azkarFiredYday = -1;
  static bool azkarMorningOn = true, azkarAfternoonOn = true, azkarNightOn = true;
- static bool azkarAfterPrayerOn = false, azkarWakingOn = false, azkarSpeak = true;
+ static bool azkarAfterPrayerOn = false, azkarWakingOn = true, azkarSpeak = true;  // [FIX-9.0] waking ON
  static uint8_t azkarItemLimit = 5;
  static int azkarMorningMin = 6 * 60 + 30, azkarAfternoonMin = 16 * 60 + 30;
  static int azkarNightMin = 21 * 60 + 30, azkarWakingMin = 5 * 60 + 30;
@@ -1895,6 +1895,56 @@ static int jsonInt(const char* json, const char* key, int fallback) {
   const char* p = strstr(json, key);
   if (!p || !(p = strchr(p, ':'))) return fallback;
   return atoi(p + 1);
+}
+
+// [FIX-9.0] After finding "\"id\"", skip to the numeric value ("id":3 → 3, not atoi(":3")==0).
+static int jsonParseIdAt(const char* p) {
+  if (!p) return 0;
+  const char* k = strstr(p, "\"id\"");
+  if (!k) return 0;
+  const char* colon = strchr(k + 4, ':');
+  if (!colon) return 0;
+  return atoi(colon + 1);
+}
+
+ // Build POSIX TZ from minutes east of UTC (India +330 → "UTC-5:30"). Never store IANA names.
+static void posixFromUtcOffsetMin(int offMin, char* out, size_t n) {
+  if (!out || n < 4) return;
+  if (offMin < -14 * 60 || offMin > 14 * 60) offMin = 0;
+  if (offMin == 0) { snprintf(out, n, "UTC0"); return; }
+  char sign = (offMin >= 0) ? '-' : '+';
+  int absm = offMin >= 0 ? offMin : -offMin;
+  int h = absm / 60, m = absm % 60;
+  if (m) snprintf(out, n, "UTC%c%d:%02d", sign, h, m);
+  else snprintf(out, n, "UTC%c%d", sign, h);
+}
+
+static void timeApplyZone();  // defined below
+
+static void timeApplyPhoneClock(long epoch, int utcOffsetMin) {
+  if (utcOffsetMin >= -14 * 60 && utcOffsetMin <= 14 * 60) {
+    posixFromUtcOffsetMin(utcOffsetMin, ds.timezone, sizeof(ds.timezone));
+    Preferences p;
+    if (p.begin("deen", false)) {
+      p.putString("tz", ds.timezone);
+      p.putInt("tzoff", utcOffsetMin);
+      p.end();
+    }
+    timeApplyZone();
+  }
+  if (epoch > 1700000000L) {
+    struct timeval tv;
+    tv.tv_sec = (time_t)epoch;
+    tv.tv_usec = 0;
+    settimeofday(&tv, nullptr);
+    Preferences p;
+    if (p.begin("deen", false)) {
+      p.putLong("pepoch", epoch);
+      p.end();
+    }
+    timeSynced = timeIsSynced();
+    prayerYday = -1;
+  }
 }
  
  static float jsonFloat(const char* json, const char* key, float fallback) {
@@ -3207,7 +3257,7 @@ static int jsonInt(const char* json, const char* key, int fallback) {
    LOGF("companion apply heap=%u maxblk=%u minEver=%u\n",
         (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (unsigned)heapMinEver);
 #endif
-   // Prefer nested \"fajr\":{\"on\": — scan for "\"on\":" after each prayer name inside prayers
+   // Prefer nested \"fajr\":{\"on\": — scan within each prayer object only (no cross-bleed)
    static const char* names[5] = { "\"fajr\"", "\"dhuhr\"", "\"asr\"", "\"maghrib\"", "\"isha\"" };
    const char* prayers = strstr(aiBody, "\"prayers\"");
    if (prayers) {
@@ -3215,34 +3265,42 @@ static int jsonInt(const char* json, const char* key, int fallback) {
      for (int i = 0; i < 5; i++) {
        const char* p = strstr(prayers, names[i]);
        if (!p) continue;
+       const char* next = nullptr;
+       for (int j = i + 1; j < 5; j++) {
+         next = strstr(p + 1, names[j]);
+         if (next) break;
+       }
+       const char* end = next ? next : (p + 180);
        const char* on = strstr(p, "\"on\"");
-       if (on && on - p < 48) {
+       if (on && on < end && on - p < 48) {
          int v = jsonInt(on, "\"on\"", ds.prayerOn[i] ? 1 : 0);
          ds.prayerOn[i] = (v != 0);
        }
        const char* adj = strstr(p, "\"adj\"");
-       if (adj && adj - p < 64) {
+       if (adj && adj < end && adj - p < 64) {
          int a = jsonInt(adj, "\"adj\"", ds.adj[i < 5 ? (i == 0 ? 0 : i + 1) : 0]);
-         // ds.adj: Fajr,Sunrise,Dhuhr,Asr,Maghrib,Isha
          int idx = (i == 0) ? 0 : (i + 1);
          if (idx < 6) ds.adj[idx] = (int8_t)a;
        }
-       // [FIX-B5] "manual":"HH:MM" or null
+       // [FIX-9.0] manual HH:MM — must stay inside this prayer's slice
        const char* man = strstr(p, "\"manual\"");
-       if (man && man - p < 96) {
-         const char* colon = strchr(man, ':');
-         if (colon) {
-           while (*colon == ':' || *colon == ' ') colon++;
+       if (man && man < end && man - p < 120) {
+         const char* colon = strchr(man + 8, ':');  // after "manual"
+         if (colon && colon < end) {
+           colon++;
+           while (*colon == ' ') colon++;
            if (*colon == '"') {
              char tbuf[8] = "";
              jsonString(colon + 1, tbuf, sizeof(tbuf));
              int tm = parseHmToMin(tbuf);
              if (tm >= 0) { prayerManualMin[i] = (int16_t)tm; anyManual = true; }
              else prayerManualMin[i] = -1;
-           } else if (*colon == 'n') { // null
-             prayerManualMin[i] = -1;
+           } else {
+             prayerManualMin[i] = -1;  // null / false
            }
          }
+       } else {
+         prayerManualMin[i] = -1;
        }
      }
      prayerManualMode = anyManual;
@@ -3476,16 +3534,23 @@ static void helloStep() {
    proApplyHelloBody();                 // always refresh Pro / claim / link
    lightApplyHello(aiBody);
    wifiApplyHelloCmd(aiBody);
-   // [FIX-B4] phone epoch fallback when NTP not yet synced
+   // [FIX-9.0] offset minutes win over any IANA leftover; phone epoch only if NTP not synced
    {
+     int off = jsonInt(aiBody, "\"utc_offset_min\"", 99999);
      long pe = (long)jsonInt(aiBody, "\"phone_epoch\"", 0);
+     if (off != 99999 && off >= -14 * 60 && off <= 14 * 60) {
+       char z[40];
+       posixFromUtcOffsetMin(off, z, sizeof(z));
+       if (strcmp(ds.timezone, z) != 0) {
+         snprintf(ds.timezone, sizeof(ds.timezone), "%s", z);
+         dsSavePrefs();
+         timeApplyZone();
+         prayerYday = -1;
+         LOGF("TZ from offset_min=%d -> %s\n", off, z);
+       }
+     }
      if (pe > 1700000000L && !timeIsSynced()) {
-       struct timeval tv;
-       tv.tv_sec = (time_t)pe;
-       tv.tv_usec = 0;
-       settimeofday(&tv, nullptr);
-       timeSynced = timeIsSynced();
-       prayerYday = -1;
+       timeApplyPhoneClock(pe, (off != 99999) ? off : 0);
        LOGF("clock from phone_epoch=%ld\n", pe);
      }
    }
@@ -3504,8 +3569,11 @@ static void helloStep() {
    char tmp[96];
    if (jsonFind(aiBody, "content_url", tmp, sizeof(tmp)) && tmp[0])
      snprintf(pending.contentUrl, sizeof(pending.contentUrl), "%s", tmp);
-   if (jsonFind(aiBody, "timezone", tmp, sizeof(tmp)) && tmp[0])
+   // Prefer current ds.timezone (offset-built); only take hello TZ if already POSIX (no '/')
+   if (jsonFind(aiBody, "timezone", tmp, sizeof(tmp)) && tmp[0] && !strchr(tmp, '/'))
      snprintf(pending.timezone, sizeof(pending.timezone), "%s", tmp);
+   else
+     snprintf(pending.timezone, sizeof(pending.timezone), "%s", ds.timezone);
    if (jsonFind(aiBody, "method", tmp, sizeof(tmp))) pending.method = methodFromName(tmp);
    if (jsonFind(aiBody, "asr", tmp, sizeof(tmp))) pending.asr = asrFromName(tmp);
    if (jsonFind(aiBody, "high_lat", tmp, sizeof(tmp))) pending.highLat = highLatFromName(tmp);
@@ -4524,16 +4592,22 @@ static void runWifiSetup(bool haveSaved) {
   WiFi.disconnect();
   WiFi.mode(WIFI_STA);
   int found = WiFi.scanNetworks();
-  page = F("<!doctype html><meta charset=utf-8>"
+   // [FIX-9.0] capture phone epoch + UTC offset (minutes east) — no app required
+   page = F("<!doctype html><meta charset=utf-8>"
            "<meta name=viewport content='width=device-width,initial-scale=1'><title>Quran Player</title>"
            "<style>body{font-family:sans-serif;max-width:360px;margin:auto;padding:20px}"
            "input,select,button{width:100%;box-sizing:border-box;padding:12px;margin:6px 0;font-size:16px}</style>"
-           "<h2>Quran Player Wi-Fi</h2><form method=post action=/save>Choose your Wi-Fi<select name=s>");
+           "<h2>Quran Player Wi-Fi</h2><form method=post action=/save id=wf>Choose your Wi-Fi<select name=s>");
   for (int i = 0; i < found && i < 20; i++)
     if (WiFi.SSID(i).length()) page += "<option>" + htmlSafe(WiFi.SSID(i)) + "</option>";
   page += F("</select><input name=o maxlength=32 placeholder='Or type a hidden network name'>"
             "<input name=p type=password maxlength=64 placeholder='Wi-Fi password'>"
-            "<button>Connect</button></form><p>Only 2.4 GHz Wi-Fi works.</p>");
+            "<input type=hidden name=epoch id=epoch value=0>"
+            "<input type=hidden name=tzoff id=tzoff value=0>"
+            "<button>Connect</button></form><p>Only 2.4 GHz Wi-Fi works.</p>"
+            "<script>(function(){var e=document.getElementById('epoch'),o=document.getElementById('tzoff');"
+            "function u(){if(e)e.value=Math.floor(Date.now()/1000);if(o)o.value=String(-new Date().getTimezoneOffset());}"
+            "u();setInterval(u,1000);})();</script>");
   WiFi.scanDelete();
 
   WiFi.mode(WIFI_AP);
@@ -4550,6 +4624,10 @@ static void runWifiSetup(bool haveSaved) {
     }
     wifiSetHold(false);
     wifiUpsertSaved(name.c_str(), web.arg("p").c_str());
+    // [FIX-9.0] apply phone clock + offset immediately (survives restart via NVS)
+    long epoch = atol(web.arg("epoch").c_str());
+    int tzoff = atoi(web.arg("tzoff").c_str());
+    timeApplyPhoneClock(epoch, tzoff);
     web.send(200, "text/html", "<meta name=viewport content='width=device-width'><h3>Saved. Connecting...</h3>"
              "<p>If the password is wrong, the Quran Player Wi-Fi appears again in about 30 seconds.</p>");
     delay(1500);
@@ -4633,7 +4711,7 @@ void drawStatusBar() {
        snprintf(tb, sizeof(tb), "%d:%02d%c", hp, lt.tm_min, lt.tm_hour >= 12 ? 'p' : 'a');
      }
    } else {
-     snprintf(tb, sizeof(tb), "--:--");
+     snprintf(tb, sizeof(tb), "NoTime");  // [FIX-9.0] clear unset state
    }
    u8g2.drawStr(0, 0, tb);
    if (featHijri && timeSynced) {
@@ -4689,14 +4767,39 @@ void drawBootSplash() {
  // ---------------- HOME (scrolling menu) ----------------
  void drawHome() {
   drawStatusBar();
+  // [FIX-9.0] clear home clock; refuse timed audio until synced (reminders already gate on timeSynced)
+  int menuY0 = 12;
+  if (!timeIsSynced()) {
+    u8g2.setFont(u8g2_font_6x10_tr);
+    txtC(14, "Time not set");
+    u8g2.setFont(u8g2_font_5x7_tr);
+    txtC(24, "Set via Wi-Fi page");
+    menuY0 = 34;
+  } else {
+    time_t now = time(nullptr);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    char big[10];
+    if (uiTime24) snprintf(big, sizeof(big), "%02d:%02d", lt.tm_hour, lt.tm_min);
+    else {
+      int hp = lt.tm_hour % 12;
+      if (hp == 0) hp = 12;
+      snprintf(big, sizeof(big), "%d:%02d", hp, lt.tm_min);
+    }
+    u8g2.setFont(u8g2_font_10x20_tf);
+    txtC(12, big);
+    menuY0 = 34;
+  }
   u8g2.setFont(u8g2_font_6x10_tr);
    if (homeSel >= (int)uiVisibleCount) homeSel = uiVisibleCount > 0 ? uiVisibleCount - 1 : 0;
    if (homeSel < homeTop) homeTop = homeSel;
-   if (homeSel >= homeTop + HOME_VISIBLE) homeTop = homeSel - HOME_VISIBLE + 1;
-   for (int i = 0; i < HOME_VISIBLE; i++) {
+   // fewer visible rows when clock band is shown
+   const int homeVis = (menuY0 > 12) ? 2 : HOME_VISIBLE;
+   if (homeSel >= homeTop + homeVis) homeTop = homeSel - homeVis + 1;
+   for (int i = 0; i < homeVis; i++) {
      int idx = homeTop + i;
      if (idx >= (int)uiVisibleCount) break;
-     int y = 12 + i * 10;
+     int y = menuY0 + i * 10;
      uint8_t mk = uiVisibleKeys[idx];
      if (mk >= MK_COUNT) continue;
      if (idx == homeSel) u8g2.drawRFrame(0, y, 128, 10, 3);
@@ -5413,8 +5516,8 @@ static const int AZKAR_SESS_COUNT = 6;
        const char* p = buf;
        // Browse up to 32 items (all reciters). Reminder auto-play still uses enabled-first order from API.
        while (azkarCount < 32 && (p = strstr(p, "\"id\"")) != nullptr) {
-         p += 4;
-         int id = atoi(p);
+         int id = jsonParseIdAt(p);
+         p += 4;  // advance past this "id" key so we find the next
          if (id > 0) azkarIds[azkarCount++] = (uint32_t)id;
        }
        if (azkarCount <= 0) {
@@ -5467,8 +5570,8 @@ static const int AZKAR_SESS_COUNT = 6;
        dcCount = 0;
        const char* p = buf;
        while (dcCount < 64 && (p = strstr(p, "\"id\"")) != nullptr) {
+         int id = jsonParseIdAt(p);
          p += 4;
-         int id = atoi(p);
          if (id > 0) dcIds[dcCount++] = (uint32_t)id;
        }
        if (dcCount <= 0 && !strcmp(dcKind, "ayah")) {
@@ -6998,7 +7101,6 @@ void finishBoot() {
    }
 
    if (salawatPlaying) return;
-   if (!reminderMayStart()) return;
    if (adhanRun != AR_IDLE) return;
 
    time_t nowt = time(nullptr);
@@ -7023,6 +7125,12 @@ void finishBoot() {
    uint32_t need = (uint32_t)every * 60000UL;
    if (lastSalawatMs == 0) lastSalawatMs = millis();
    if (millis() - lastSalawatMs < need) return;
+
+   // [FIX-9.0] sound order: if busy (AI/Adhan/user/Adhkar), skip this Salawat slot
+   if (!reminderMayStart()) {
+     lastSalawatMs = millis();
+     return;
+   }
 
    salawatBeginPlay();
    lastSalawatMs = millis();
@@ -7742,6 +7850,25 @@ void setup() {
    proLoadPrefs();
    contentParseUrl(ds.contentUrl);
    timeApplyZone();
+   // [FIX-9.0] restore phone clock from Wi-Fi setup if NTP not ready yet
+   {
+     Preferences p;
+     if (p.begin("deen", true)) {
+       long pe = p.getLong("pepoch", 0);
+       int off = p.getInt("tzoff", 99999);
+       p.end();
+       if (!timeIsSynced() && pe > 1700000000L)
+         timeApplyPhoneClock(pe, (off != 99999) ? off : 0);
+       else if (off != 99999 && off >= -14 * 60 && off <= 14 * 60) {
+         char z[40];
+         posixFromUtcOffsetMin(off, z, sizeof(z));
+         if (strcmp(ds.timezone, z) != 0) {
+           snprintf(ds.timezone, sizeof(ds.timezone), "%s", z);
+           timeApplyZone();
+         }
+       }
+     }
+   }
    adhanLoadFired();
    azkarLoadFired();
    hadithDailyLoadPrefs();

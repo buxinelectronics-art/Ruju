@@ -404,15 +404,24 @@
     }
   }
 
-  // [FIX-B] push phone clock + IANA TZ (+ optional GPS) so device matches app time
-  async function syncPhoneTimeToDevices() {
-    if (!state.sessionToken) return;
+  // [FIX-9.0] owner app only — push browser offset→POSIX (never IANA to device)
+  async function syncPhoneTimeToDevices(opts) {
+    if (!state.sessionToken) return null;
+    const o = opts || {};
     try {
-      const iana = (Intl.DateTimeFormat().resolvedOptions().timeZone || "").trim();
-      const utcOffsetMin = -new Date().getTimezoneOffset(); // minutes east of UTC
+      const iana = (o.iana || Intl.DateTimeFormat().resolvedOptions().timeZone || "").trim();
+      const utcOffsetMin = o.utc_offset_min != null
+        ? Number(o.utc_offset_min)
+        : -new Date().getTimezoneOffset();
       const epoch = Math.floor(Date.now() / 1000);
-      const body = { timezone: iana, utc_offset_min: utcOffsetMin, epoch };
-      if (navigator.geolocation) {
+      const body = {
+        timezone: iana,
+        utc_offset_min: utcOffsetMin,
+        epoch,
+        mode: o.mode || "auto",
+      };
+      if (o.pid) body.product_id = o.pid;
+      if (!o.skipGeo && navigator.geolocation) {
         await new Promise((resolve) => {
           navigator.geolocation.getCurrentPosition(
             (pos) => {
@@ -425,9 +434,10 @@
           );
         });
       }
-      await api("/api/user/time-sync", { method: "POST", body });
+      const res = await api("/api/user/time-sync", { method: "POST", body });
+      return res;
     } catch (_) {
-      /* non-fatal — device still has NTP */
+      return null;
     }
   }
 
@@ -1432,7 +1442,26 @@
 
     app.innerHTML = `
       <div class="screen">
-        <p class="lead">Personalise this device. Settings sync on the next check-in.</p>
+        <p class="lead">Personalise this device. Settings sync within about a minute when online.</p>
+        <div class="card" id="tz-card">
+          <h2>Device time zone</h2>
+          <p class="meta" id="tz-status">Loading…</p>
+          <label class="field row"><input type="radio" name="tz-mode" value="auto" checked> Automatic (from this phone/laptop)</label>
+          <label class="field row"><input type="radio" name="tz-mode" value="manual"> Manual</label>
+          <div class="field" id="tz-manual-wrap" style="display:none">
+            <label>Time zone</label>
+            <select id="tz-iana">
+              <option value="Africa/Banjul">Africa/Banjul (UTC+0)</option>
+              <option value="Asia/Kolkata">Asia/Kolkata (UTC+5:30)</option>
+              <option value="Asia/Kathmandu">Asia/Kathmandu (UTC+5:45)</option>
+              <option value="America/New_York">America/New_York (DST)</option>
+              <option value="Europe/London">Europe/London (DST)</option>
+              <option value="Asia/Dubai">Asia/Dubai (UTC+4)</option>
+            </select>
+            <p class="meta">The server converts this to a device offset (never sends the city name to the player).</p>
+          </div>
+          <button type="button" class="btn btn-secondary" id="tz-save">Save time zone</button>
+        </div>
         <div class="card" id="wifi-card"><p class="meta">Loading Wi-Fi…</p></div>
         <div class="card">
           <h2>Light</h2>
@@ -1461,11 +1490,90 @@
         <a class="link link-block" href="#/devices">Back to Home</a>
       </div>`;
 
+    const syncTzUi = (w) => {
+      const st = $("#tz-status");
+      if (!st) return;
+      const mode = String((w && w.timezone_mode) || "auto");
+      const posix = (w && w.timezone) || "—";
+      const iana = (w && w.timezone_iana) || "";
+      st.textContent = "Device time zone: " + posix
+        + (iana ? " (" + iana + ")" : "")
+        + " · mode " + mode;
+      app.querySelectorAll('input[name="tz-mode"]').forEach((r) => {
+        r.checked = r.value === mode;
+      });
+      const wrap = $("#tz-manual-wrap");
+      if (wrap) wrap.style.display = mode === "manual" ? "" : "none";
+      const sel = $("#tz-iana");
+      if (sel && iana) {
+        const opt = Array.from(sel.options).find((o) => o.value === iana);
+        if (opt) sel.value = iana;
+      }
+    };
+    app.querySelectorAll('input[name="tz-mode"]').forEach((r) => {
+      r.onchange = () => {
+        const wrap = $("#tz-manual-wrap");
+        if (wrap) wrap.style.display = r.value === "manual" && r.checked ? "" : "none";
+        if (r.value === "auto" && r.checked) {
+          const wrap2 = $("#tz-manual-wrap");
+          if (wrap2) wrap2.style.display = "none";
+        }
+        if (r.value === "manual" && r.checked) {
+          const wrap2 = $("#tz-manual-wrap");
+          if (wrap2) wrap2.style.display = "";
+        }
+      };
+    });
+    const tzSave = $("#tz-save");
+    if (tzSave) {
+      tzSave.onclick = async () => {
+        const modeEl = app.querySelector('input[name="tz-mode"]:checked');
+        const mode = modeEl ? modeEl.value : "auto";
+        setBusy(tzSave, true, "Saving…");
+        try {
+          let res;
+          if (mode === "manual") {
+            const iana = ($("#tz-iana") && $("#tz-iana").value) || "";
+            // Approximate offset from a Date in that zone via Intl
+            let off = -new Date().getTimezoneOffset();
+            try {
+              const fmt = new Intl.DateTimeFormat("en-US", { timeZone: iana, timeZoneName: "shortOffset" });
+              const parts = fmt.formatToParts(new Date());
+              const raw = (parts.find((p) => p.type === "timeZoneName") || {}).value || "";
+              const m = raw.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/i);
+              if (m) {
+                const sign = m[1] === "-" ? -1 : 1;
+                off = sign * (Number(m[2]) * 60 + Number(m[3] || 0));
+              }
+            } catch (_) {}
+            res = await syncPhoneTimeToDevices({ mode: "manual", iana, utc_offset_min: off, pid, skipGeo: true });
+          } else {
+            res = await syncPhoneTimeToDevices({ mode: "auto", pid });
+          }
+          setBusy(tzSave, false);
+          if (res && res.changed && res.changed.length) {
+            toast("Time zone updated on device (" + res.timezone_posix + ").", "ok");
+          } else {
+            toast("Time zone saved (" + ((res && res.timezone_posix) || "") + ").", "ok");
+          }
+          syncTzUi({
+            timezone: res && res.timezone_posix,
+            timezone_iana: res && res.timezone_iana,
+            timezone_mode: mode,
+          });
+        } catch (err) {
+          setBusy(tzSave, false);
+          toast(err.message || "Time zone save failed", "error");
+        }
+      };
+    }
+
     (async () => {
       const card = $("#wifi-card");
       if (!card) return;
       try {
         const w = await api("/api/user/devices/" + encodeURIComponent(pid) + "/wifi");
+        syncTzUi(w);
         const st = String(w.status || "offline");
         const label = st === "online" ? "Online" : st === "no_internet" ? "No internet" : "Not connected";
         const seen = w.last_seen_at ? new Date(w.last_seen_at).toLocaleString() : "—";
@@ -1722,8 +1830,8 @@
       app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
       return;
     }
-    const sw = companion.salawat || { on: 1, every: 10, voice: "salawat", vol: 70, quiet: [22, 6], days: [1, 1, 1, 1, 1, 1, 1] };
-    const every = Number(sw.every) || 10;
+    const sw = companion.salawat || { on: 1, every: 5, voice: "salawat", vol: 70, quiet: [22, 6], days: [1, 1, 1, 1, 1, 1, 1] };
+    const every = Number(sw.every) || 5;
     const preset = SALAWAT_EVERY.includes(every) ? String(every) : "custom";
     const quiet = sw.quiet || [22, 6];
     const days = Array.isArray(sw.days) && sw.days.length >= 7 ? sw.days : [1, 1, 1, 1, 1, 1, 1];
@@ -1767,7 +1875,7 @@
       setBusy(btn, true, "Saving…");
       let everyMin = Number(presetEl.value);
       if (presetEl.value === "custom") {
-        everyMin = Number($("#sw-every-custom").value) || 10;
+        everyMin = Number($("#sw-every-custom").value) || 5;
       }
       everyMin = Math.max(1, Math.min(180, everyMin));
       const dayArr = [];

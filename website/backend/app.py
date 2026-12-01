@@ -509,10 +509,11 @@ def hello_payload(d, pid=None):
                         off_i = int(off) if off is not None and str(off).strip() != "" else None
                     except (TypeError, ValueError):
                         off_i = None
-                    if sj.get("timezone") not in (None, ""):
-                        out["timezone"] = to_posix(str(sj.get("timezone")), off_i)
-                    elif off_i is not None:
+                    # offset minutes always win (DST-correct); never send IANA to device
+                    if off_i is not None:
                         out["timezone"] = to_posix("", off_i)
+                    elif sj.get("timezone") not in (None, ""):
+                        out["timezone"] = to_posix(str(sj.get("timezone")), None)
                     if off_i is not None:
                         out["utc_offset_min"] = off_i
                     pe = sj.get("phone_epoch")
@@ -1412,8 +1413,12 @@ def _import_hadith_existing_job(jid):
                SET index_json=EXCLUDED.index_json, version=EXCLUDED.version, updated_at=NOW()""",
             (json.dumps(index), version),
         )
+        note = "Public Pages files kept — remove only after you verify"
+        if len(meta) == 0:
+            note = "Imported 0 items — check website/docs/hadith/index.json and JSON files on GitHub"
         _job_set(jid, status="done", ok=True, progress="done", done=len(meta),
-                 version=version, imported=len(meta), note="Public Pages files kept — remove only after you verify")
+                 version=version, imported=len(meta), count=len(meta), note=note,
+                 error=None if meta else "No hadith items imported")
     except Exception as ex:
         app.logger.exception("hadith import failed")
         _job_set(jid, status="error", error=str(ex), progress="failed")

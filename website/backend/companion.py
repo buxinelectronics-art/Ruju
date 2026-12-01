@@ -39,7 +39,7 @@ DEFAULT_COMPANION: dict[str, Any] = {
         "morning": {"on": 1, "time": "06:30", "item": 0, "vol": 70},
         "afternoon": {"on": 1, "time": "16:30", "item": 0, "vol": 70},
         "night": {"on": 1, "time": "21:30", "item": 0, "vol": 70},
-        "waking": {"on": 0, "time": "05:30", "item": 0, "vol": 70},
+        "waking": {"on": 1, "time": "05:30", "item": 0, "vol": 70},
         "after_prayer": 0,
         "speak": 1, "count": 1, "trigger": "time",
     },
@@ -400,11 +400,21 @@ def build_payload(pid: str, *, include_days: bool = True) -> dict[str, Any]:
     }
     sw = out.get("salawat")
     if isinstance(sw, dict):
+        sw = dict(sw)
+        # [FIX-9.0] migrate legacy default every=10 → 5; keep explicit user choices
+        try:
+            ev = int(sw.get("every") or 5)
+        except (TypeError, ValueError):
+            ev = 5
+        if ev == 10 and not sw.get("every_user"):
+            ev = 5
+            sw["every"] = 5
+        else:
+            sw["every"] = max(1, min(180, ev))
         url = _salawat_play_url(str(sw.get("voice") or "default"))
         if url:
-            sw = dict(sw)
             sw["url"] = url
-            out["salawat"] = sw
+        out["salawat"] = sw
     if include_days:
         # Location from device settings_json or owner profile.
         lat, lon, tz_name, method, asr = 13.45, -16.58, "Africa/Banjul", "MWL", "Shafi"
@@ -514,6 +524,10 @@ def save_companion(pid: str, patch: dict[str, Any], *, actor: str = "user") -> d
         if "light_ts" not in patch:
             patch["light_ts"] = int(time.time())
     merged = _merge(cur, patch)
+    if isinstance(patch.get("salawat"), dict) and "every" in patch["salawat"]:
+        sal = dict(merged.get("salawat") or {})
+        sal["every_user"] = 1  # [FIX-9.0] keep explicit choice (do not migrate 10→5)
+        merged["salawat"] = sal
     if "azkar" in patch or isinstance(merged.get("azkar"), dict):
         merged["azkar"] = _normalize_azkar(merged.get("azkar"))
     if "hadith_daily" in patch or "hadith_daily" in merged:

@@ -464,13 +464,16 @@ def google_login():
 @require_user
 @require_csrf
 def time_sync():
-    """[FIX-B] App auto-pushes phone clock + timezone (IANA→POSIX) to all owned devices."""
+    """Owner app only: push phone clock + offset→POSIX TZ. Admin never calls this."""
     d = request.get_json(silent=True) or {}
     try:
         from tz_posix import to_posix
     except Exception:
         return _json_error("Timezone helper missing", 500)
     iana = str(d.get("timezone") or d.get("iana") or "").strip()[:80]
+    mode = str(d.get("mode") or "auto").strip().lower()
+    if mode not in ("auto", "manual"):
+        mode = "auto"
     try:
         off = int(d.get("utc_offset_min")) if d.get("utc_offset_min") is not None else None
     except (TypeError, ValueError):
@@ -479,6 +482,7 @@ def time_sync():
         epoch = int(d.get("epoch") or d.get("phone_epoch") or 0)
     except (TypeError, ValueError):
         epoch = 0
+    # Manual mode may send a chosen IANA name; still convert via offset when present.
     posix = to_posix(iana, off)
     lat_f = lon_f = None
     if d.get("latitude") is not None or d.get("lat") is not None:
@@ -491,7 +495,6 @@ def time_sync():
             lon_f = float(d.get("longitude", d.get("lon")))
         except (TypeError, ValueError):
             lon_f = None
-    # Update user profile timezone (keep IANA for display; devices get POSIX via settings_json)
     if lat_f is not None and lon_f is not None:
         db.execute(
             "UPDATE app_users SET timezone=%s, lat=%s, lon=%s WHERE id=%s",
@@ -502,18 +505,37 @@ def time_sync():
             "UPDATE app_users SET timezone=%s WHERE id=%s",
             (iana or posix, g.user["id"]),
         )
+    only_pid = str(d.get("product_id") or d.get("pid") or "").strip()
     rows = db.execute(
         "SELECT product_id, settings_json, config_version FROM devices_meta WHERE owner_user_id=%s",
         (g.user["id"],), fetch="all",
     ) or []
     updated = 0
+    skipped_manual = 0
+    changed = []
     for r in rows:
         pid, raw, cfgv = r[0], r[1], r[2]
+        if only_pid and pid != only_pid:
+            continue
         try:
             sj = json.loads(raw or "{}")
         except Exception:
             sj = {}
+        prev_tz = str(sj.get("timezone") or "")
+        # Auto sync must not overwrite a user-locked manual timezone
+        if mode == "auto" and str(sj.get("timezone_mode") or "auto") == "manual":
+            if epoch > 1700000000:
+                sj["phone_epoch"] = epoch
+                ver = int(cfgv or 1) + 1
+                db.execute(
+                    "UPDATE devices_meta SET settings_json=%s, config_version=%s WHERE product_id=%s",
+                    (json.dumps(sj), ver, pid),
+                )
+            skipped_manual += 1
+            continue
+        sj["timezone_mode"] = mode
         sj["timezone"] = posix
+        sj["timezone_iana"] = iana
         if off is not None:
             sj["utc_offset_min"] = off
         if epoch > 1700000000:
@@ -527,8 +549,13 @@ def time_sync():
             (json.dumps(sj), ver, pid),
         )
         updated += 1
-    return jsonify(ok=True, timezone_posix=posix, timezone_iana=iana, devices=updated,
-                   phone_epoch=epoch if epoch > 1700000000 else 0)
+        if prev_tz and prev_tz != posix:
+            changed.append({"product_id": pid, "from": prev_tz, "to": posix})
+    return jsonify(
+        ok=True, timezone_posix=posix, timezone_iana=iana, mode=mode,
+        devices=updated, skipped_manual=skipped_manual, changed=changed,
+        phone_epoch=epoch if epoch > 1700000000 else 0,
+    )
 
 
 @bp.patch("/api/user/me")
@@ -1004,6 +1031,10 @@ def device_wifi_status(pid):
         wifi_updated_at=sj.get("wifi_updated_at"),
         can_control=online and status == "online",
         saved_hint=str(sj.get("wifi_ssid") or ""),
+        timezone=str(sj.get("timezone") or ""),
+        timezone_iana=str(sj.get("timezone_iana") or ""),
+        timezone_mode=str(sj.get("timezone_mode") or "auto"),
+        utc_offset_min=sj.get("utc_offset_min"),
     )
 
 

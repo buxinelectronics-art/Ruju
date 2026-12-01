@@ -213,7 +213,7 @@
         <label class="row"><span>Salawat on</span>
           <input type="checkbox" name="salawat_on" checked></label>
         <label class="row"><span>Every (minutes)</span>
-          <input type="number" name="salawat_every_min" min="1" max="180" value="10"></label>
+          <input type="number" name="salawat_every_min" min="1" max="180" value="5"></label>
         <label class="row"><span>Quiet start (hour)</span>
           <input type="number" name="salawat_quiet_start" min="0" max="23" value="22"></label>
         <label class="row"><span>Quiet end (hour)</span>
@@ -1055,6 +1055,10 @@ async function loadSalawat() {
   root.replaceChildren();
   // One clip only — prefer default, else first present voice.
   const voices = d.voices || [];
+  const anyPresent = voices.some((x) => x.present);
+  if (!anyPresent) {
+    setMsg("Warning: no Salawat voice uploaded — devices cannot play Salawat until you upload one.", false);
+  }
   const v = voices.find((x) => x.default && x.present)
     || voices.find((x) => x.present)
     || voices[0]
@@ -1100,7 +1104,7 @@ async function loadSalawat() {
     const f = $("salawatDefaults");
     const row = defs.defaults || {};
     if (f.elements.salawat_on) f.elements.salawat_on.checked = !!row.salawat_on;
-    if (f.elements.salawat_every_min) f.elements.salawat_every_min.value = row.salawat_every_min ?? 10;
+    if (f.elements.salawat_every_min) f.elements.salawat_every_min.value = row.salawat_every_min ?? 5;
     if (f.elements.salawat_quiet_start) f.elements.salawat_quiet_start.value = row.salawat_quiet_start ?? 22;
     if (f.elements.salawat_quiet_end) f.elements.salawat_quiet_end.value = row.salawat_quiet_end ?? 6;
     if (f.elements.daily_hadith_count) f.elements.daily_hadith_count.value = row.daily_hadith_count ?? 1;
@@ -1112,7 +1116,7 @@ $("salawatDefaults").onsubmit = e => {
   run(async () => {
     await call("/companion-defaults", "PATCH", {
       salawat_on: fd.get("salawat_on") === "on",
-      salawat_every_min: Number(fd.get("salawat_every_min")) || 10,
+      salawat_every_min: Number(fd.get("salawat_every_min")) || 5,
       salawat_quiet_start: Number(fd.get("salawat_quiet_start")),
       salawat_quiet_end: Number(fd.get("salawat_quiet_end")),
       daily_hadith_count: Math.max(0, Math.min(5, Number(fd.get("daily_hadith_count")) || 0)),
