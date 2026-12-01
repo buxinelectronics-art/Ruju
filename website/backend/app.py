@@ -155,7 +155,8 @@ DEVICE_DEFAULTS = {
 # ---------- storage: one JSON document in Neon, or a local file ----------
 def database(sql, args=()):
     import psycopg
-    with psycopg.connect(DATABASE_URL) as c:
+    # Must use connect_timeout: a hung Neon connect at import blocks gunicorn port bind.
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as c:
         c.execute("CREATE TABLE IF NOT EXISTS store (id INT PRIMARY KEY, data TEXT NOT NULL)")
         cur = c.execute(sql, args)
         return cur.fetchone() if cur.description else None
@@ -216,9 +217,18 @@ def normalize_device(raw):
 ONLINE_SEC = 660  # device counts as online if hello within this window
 
 def load():
+    text = None
     if DATABASE_URL:
-        row = database("SELECT data FROM store WHERE id=1")
-        text = row[0] if row else None
+        try:
+            row = database("SELECT data FROM store WHERE id=1")
+            text = row[0] if row else None
+        except Exception:
+            # Never hang boot: empty store; later requests can reload.
+            try:
+                app.logger.exception("load() database failed — empty store for boot")
+            except Exception:
+                pass
+            text = None
     else:
         text = open("data.json").read() if os.path.exists("data.json") else None
     saved = json.loads(text) if text else {}
@@ -567,20 +577,30 @@ data = {
     "devices": _boot.get("devices", {}),
 }
 last_seen = dict(_boot.get("last_seen") or {})
-# One-time Neon schema + import devices from JSON store (must not block boot).
-try:
-    if app_db and app_db.available():
-        app_db.migrate(_boot)
-except Exception as ex:
-    # Never log DATABASE_URL / password / host; db module already redacts.
-    try:
-        from db import DatabaseUnavailable, _safe_db_log
-        if not isinstance(ex, DatabaseUnavailable):
-            _safe_db_log(ex)
-    except Exception:
-        pass
-    app.logger.error("database migrate failed at startup — DB routes will return Database unavailable, try again")
+# Migrate in a daemon thread so gunicorn can bind $PORT immediately.
+# A synchronous Neon migrate was timing out Render ("No open ports detected").
+_boot_for_migrate = _boot
 del _boot
+
+def _run_startup_migrate():
+    try:
+        if app_db and app_db.available():
+            app_db.migrate(_boot_for_migrate)
+    except Exception as ex:
+        try:
+            from db import DatabaseUnavailable, _safe_db_log
+            if not isinstance(ex, DatabaseUnavailable):
+                _safe_db_log(ex)
+        except Exception:
+            pass
+        try:
+            app.logger.error(
+                "database migrate failed at startup — DB routes will return Database unavailable, try again"
+            )
+        except Exception:
+            pass
+
+threading.Thread(target=_run_startup_migrate, name="db-migrate", daemon=True).start()
 lock = threading.Lock()
 hits, audio_store = {}, {}
 
