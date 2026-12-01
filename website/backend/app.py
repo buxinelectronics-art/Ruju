@@ -207,6 +207,10 @@ def normalize_device(raw):
         out["config_version"] = max(1, int(out.get("config_version", 1)))
     except (TypeError, ValueError):
         out["config_version"] = 1
+    # Keep encrypted DEVICE_TOKEN for admin re-copy (never expose in device_public)
+    enc = str(raw.get("token_enc") or "")
+    if enc:
+        out["token_enc"] = enc[:500]
     return out
 
 ONLINE_SEC = 660  # device counts as online if hello within this window
@@ -776,6 +780,53 @@ def configure():
         save()
     return jsonify(ok=True)
 
+def _encrypt_device_token(token: str) -> str:
+    return fernet.encrypt(token.encode()).decode()
+
+
+def _decrypt_device_token(token_enc):
+    if not token_enc:
+        return None
+    try:
+        return fernet.decrypt(token_enc.encode()).decode()
+    except Exception:
+        return None
+
+
+def _store_device_token(pid, token, name=None):
+    """Persist hash + encrypted token in JSON store and Neon (admin can re-copy later)."""
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    token_enc = _encrypt_device_token(token)
+    with lock:
+        reload()
+        if pid not in data["devices"]:
+            return False, "Unknown device"
+        if name is not None:
+            data["devices"][pid]["name"] = name
+        data["devices"][pid]["hash"] = token_hash
+        data["devices"][pid]["token_enc"] = token_enc
+        data["devices"][pid] = normalize_device(data["devices"][pid])
+        save()
+    if app_db and app_db.available():
+        try:
+            app_db.execute(
+                """UPDATE devices_meta SET token_hash=%s, token_enc=%s WHERE product_id=%s""",
+                (token_hash, token_enc, pid),
+            )
+        except Exception:
+            try:
+                app_db.execute(
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS token_enc TEXT NOT NULL DEFAULT ''"
+                )
+                app_db.execute(
+                    """UPDATE devices_meta SET token_hash=%s, token_enc=%s WHERE product_id=%s""",
+                    (token_hash, token_enc, pid),
+                )
+            except Exception:
+                app.logger.exception("token_enc persist failed")
+    return True, None
+
+
 @app.post("/api/admin/devices")
 def add_device():
     name = str(body().get("name", "")).strip()[:60]
@@ -783,6 +834,7 @@ def add_device():
         return error("Enter a device name", 400)
     pid, token = "QP-" + secrets.token_hex(4).upper(), secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode()).hexdigest()
+    token_enc = _encrypt_device_token(token)
     with lock:
         reload()
         data["devices"][pid] = normalize_device({
@@ -790,6 +842,8 @@ def add_device():
             "name": name,
             "hash": token_hash,
         })
+        data["devices"][pid]["hash"] = token_hash
+        data["devices"][pid]["token_enc"] = token_enc
         save()
     claim = ""
     claim_url = ""
@@ -799,19 +853,107 @@ def add_device():
             settings = {k: v for k, v in DEVICE_DEFAULTS.items()}
             app_db.execute(
                 """INSERT INTO devices_meta
-                   (product_id, name, token_hash, claim_code_hash, claim_code_hint, settings_json)
-                   VALUES (%s,%s,%s,%s,%s,%s)
+                   (product_id, name, token_hash, token_enc, claim_code_hash, claim_code_hint, settings_json)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT (product_id) DO UPDATE SET
                      name=EXCLUDED.name, token_hash=EXCLUDED.token_hash,
+                     token_enc=EXCLUDED.token_enc,
                      claim_code_hash=EXCLUDED.claim_code_hash, claim_code_hint=EXCLUDED.claim_code_hint""",
-                (pid, name, token_hash, app_db.hashlib_sha(claim), claim[:4] + "…",
+                (pid, name, token_hash, token_enc, app_db.hashlib_sha(claim), claim[:4] + "…",
                  json.dumps(settings)),
             )
             claim_url = app_db.claim_qr_url(claim)
             app_db.audit("admin", "add_device", pid)
         except Exception:
-            app.logger.exception("devices_meta insert failed")
+            # Older DB without token_enc column — migrate then retry once
+            try:
+                app_db.execute(
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS token_enc TEXT NOT NULL DEFAULT ''"
+                )
+                claim = claim or app_db.new_claim_code()
+                settings = {k: v for k, v in DEVICE_DEFAULTS.items()}
+                app_db.execute(
+                    """INSERT INTO devices_meta
+                       (product_id, name, token_hash, token_enc, claim_code_hash, claim_code_hint, settings_json)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT (product_id) DO UPDATE SET
+                         name=EXCLUDED.name, token_hash=EXCLUDED.token_hash,
+                         token_enc=EXCLUDED.token_enc,
+                         claim_code_hash=EXCLUDED.claim_code_hash, claim_code_hint=EXCLUDED.claim_code_hint""",
+                    (pid, name, token_hash, token_enc, app_db.hashlib_sha(claim), claim[:4] + "…",
+                     json.dumps(settings)),
+                )
+                claim_url = app_db.claim_qr_url(claim)
+                app_db.audit("admin", "add_device", pid)
+            except Exception:
+                app.logger.exception("devices_meta insert failed")
     return jsonify(product_id=pid, token=token, claim_code=claim, claim_url=claim_url, qr_text=claim_url)
+
+
+@app.get("/api/admin/devices/<pid>/credentials")
+def device_credentials(pid):
+    """Admin-only: Product ID + Device Token for Arduino paste (token stays available)."""
+    token = None
+    with lock:
+        reload()
+        if pid not in data["devices"]:
+            return error("Unknown device", 404)
+        enc = data["devices"][pid].get("token_enc") or ""
+        token = _decrypt_device_token(enc)
+    if not token and app_db and app_db.available():
+        try:
+            row = app_db.execute(
+                "SELECT token_enc FROM devices_meta WHERE product_id=%s", (pid,), fetch="one",
+            )
+            if row and row[0]:
+                token = _decrypt_device_token(row[0])
+                if token:
+                    with lock:
+                        reload()
+                        if pid in data["devices"]:
+                            data["devices"][pid]["token_enc"] = row[0]
+                            save()
+        except Exception:
+            app.logger.exception("credentials db read failed")
+    return jsonify(
+        product_id=pid,
+        token=token or "",
+        has_token=bool(token),
+        arduino=(
+            f'#define PRODUCT_ID   "{pid}"\n#define DEVICE_TOKEN "{token}"'
+            if token else f'#define PRODUCT_ID   "{pid}"\n#define DEVICE_TOKEN "PASTE_DEVICE_TOKEN_HERE"'
+        ),
+    )
+
+
+@app.post("/api/admin/devices/<pid>/credentials")
+def device_credentials_set(pid):
+    """Save a pasted token (legacy devices) or regenerate a new one."""
+    d = body()
+    regenerate = bool(d.get("regenerate"))
+    pasted = str(d.get("token") or "").strip()
+    with lock:
+        reload()
+        if pid not in data["devices"]:
+            return error("Unknown device", 404)
+    if regenerate:
+        token = secrets.token_urlsafe(32)
+    elif pasted:
+        if len(pasted) < 16 or len(pasted) > 200:
+            return error("Token looks invalid", 400)
+        token = pasted
+    else:
+        return error("Provide token or regenerate=true", 400)
+    ok, err = _store_device_token(pid, token)
+    if not ok:
+        return error(err or "Failed", 400)
+    if app_db and app_db.available():
+        try:
+            app_db.audit("admin", "device_credentials_set", pid)
+        except Exception:
+            pass
+    return jsonify(ok=True, product_id=pid, token=token, has_token=True,
+                   arduino=f'#define PRODUCT_ID   "{pid}"\n#define DEVICE_TOKEN "{token}"')
 
 @app.post("/api/admin/devices/<pid>/settings")
 def device_settings(pid):

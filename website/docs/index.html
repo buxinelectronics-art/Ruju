@@ -721,16 +721,112 @@ function claimBlock(claimCode, claimUrl, qrText) {
   if (data) wrap.appendChild(qrImg(data));
   return wrap;
 }
+function copyText(text, btn) {
+  const t = String(text || "");
+  const done = () => {
+    if (!btn) return;
+    const old = btn.textContent;
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(t).then(done).catch(() => {
+      const ta = document.createElement("textarea");
+      ta.value = t;
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); } catch (_) {}
+      ta.remove();
+      done();
+    });
+  } else {
+    const ta = document.createElement("textarea");
+    ta.value = t;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (_) {}
+    ta.remove();
+    done();
+  }
+}
+function credRow(label, value, monospace) {
+  const row = el("div", { style: "margin:8px 0" });
+  row.appendChild(el("div", { class: "hint", text: label }));
+  const line = el("div", { class: "device-row", style: "align-items:center;gap:8px" });
+  const val = el("code", {
+    text: value || "—",
+    style: "flex:1;display:block;padding:8px;background:#111;color:#eee;border-radius:6px;word-break:break-all;"
+      + (monospace ? "font-family:ui-monospace,Consolas,monospace;font-size:12px" : ""),
+  });
+  const btn = el("button", { type: "button", text: "Copy" });
+  btn.onclick = () => copyText(value, btn);
+  btn.disabled = !value;
+  line.append(val, btn);
+  row.appendChild(line);
+  return row;
+}
 function openDeviceModal(device) {
   $("deviceModalTitle").textContent = device.name || "Device";
   $("deviceModalSub").textContent =
     `${device.id} — ${fmtSeen(device)} (cfg v${device.config_version})`;
   const body = $("deviceModalBody");
+  const credBox = el("div", { class: "box" });
+  credBox.appendChild(el("h3", { text: "Arduino credentials" }));
+  credBox.appendChild(el("p", { class: "hint", text: "Loading Product ID and Device Token…" }));
   const ownerBox = el("div", { class: "box" });
   ownerBox.appendChild(el("p", { class: "hint", text: "Loading owner…" }));
-  body.replaceChildren(ownerBox, deviceSettingsForm(device));
+  body.replaceChildren(credBox, ownerBox, deviceSettingsForm(device));
   $("deviceModalBg").classList.add("open");
+  loadDeviceCredentials(device.id, credBox);
   loadDeviceOwnerPanel(device.id, ownerBox);
+}
+async function loadDeviceCredentials(pid, box) {
+  try {
+    const d = await call("/devices/" + encodeURIComponent(pid) + "/credentials");
+    box.replaceChildren();
+    box.appendChild(el("h3", { text: "Arduino credentials" }));
+    box.appendChild(el("p", {
+      class: "hint",
+      text: "Paste these into QuranPlayerV7.ino. They stay here so you can copy them again anytime."
+    }));
+    box.appendChild(credRow("PRODUCT_ID", d.product_id || pid, true));
+    box.appendChild(credRow("DEVICE_TOKEN", d.token || "", true));
+    const bothBtn = el("button", { type: "button", text: "Copy both #defines" });
+    bothBtn.onclick = () => copyText(d.arduino || "", bothBtn);
+    bothBtn.disabled = !d.has_token;
+    box.appendChild(bothBtn);
+
+    if (!d.has_token) {
+      box.appendChild(el("p", {
+        class: "err",
+        text: "No saved token for this older device. Paste the token from your sketch below, or generate a new one (then update the device)."
+      }));
+      const paste = el("input", {
+        type: "text", placeholder: "Paste existing DEVICE_TOKEN",
+        style: "width:100%;box-sizing:border-box;margin:6px 0"
+      });
+      const savePaste = el("button", { type: "button", text: "Save pasted token" });
+      savePaste.onclick = () => run(async () => {
+        const r = await call("/devices/" + encodeURIComponent(pid) + "/credentials", "POST", {
+          token: paste.value.trim(),
+        });
+        setMsg("Device token saved. You can copy it anytime from View.", true);
+        await loadDeviceCredentials(pid, box);
+        void r;
+      });
+      const regen = el("button", { type: "button", text: "Generate new token" });
+      regen.onclick = () => confirm(
+        "Generate a new DEVICE_TOKEN? You must flash the new token to the device."
+      ) && run(async () => {
+        await call("/devices/" + encodeURIComponent(pid) + "/credentials", "POST", { regenerate: true });
+        setMsg("New token generated — copy it into the firmware and flash.", true);
+        await loadDeviceCredentials(pid, box);
+      });
+      box.append(paste, savePaste, regen);
+    }
+  } catch (e) {
+    box.replaceChildren(el("p", { class: "err", text: e.message || "Failed to load credentials" }));
+  }
 }
 async function loadDeviceOwnerPanel(pid, box) {
   try {
@@ -2414,8 +2510,15 @@ $("add").onsubmit = e => {
     const out = $("newDevice");
     out.replaceChildren();
     out.appendChild(el("p", {
-      text: `Copy into Arduino now (token shown once):\n\n#define PRODUCT_ID   "${d.product_id}"\n#define DEVICE_TOKEN "${d.token}"`
+      text: "Saved. Copy into Arduino (also available anytime under View → Arduino credentials):"
     }));
+    out.appendChild(credRow("PRODUCT_ID", d.product_id, true));
+    out.appendChild(credRow("DEVICE_TOKEN", d.token, true));
+    const both = el("button", { type: "button", text: "Copy both #defines" });
+    both.onclick = () => copyText(
+      `#define PRODUCT_ID   "${d.product_id}"\n#define DEVICE_TOKEN "${d.token}"`, both
+    );
+    out.appendChild(both);
     if (d.claim_code || d.claim_url) {
       out.appendChild(claimBlock(d.claim_code, d.claim_url, d.claim_url || d.claim_code));
     }

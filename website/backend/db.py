@@ -361,6 +361,8 @@ def migrate(existing_store: dict | None = None) -> None:
                 "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_json TEXT NOT NULL DEFAULT '{}'",
                 "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_version INT NOT NULL DEFAULT 1",
                 "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS companion_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+                # Encrypted DEVICE_TOKEN so admin View can copy it again (Fernet via SECRET_KEY)
+                "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS token_enc TEXT NOT NULL DEFAULT ''",
             ):
                 try:
                     conn.execute(stmt)
