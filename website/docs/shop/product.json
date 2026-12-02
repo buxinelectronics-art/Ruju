@@ -2,8 +2,8 @@
   "version": 1,
   "name": "Ruju Quran Player",
   "description": "",
-  "price_gmd": 4500.0,
-  "price_usd": 79.0,
+  "price_gmd": 4500,
+  "price_usd": 79,
   "currency_gmd": "GMD",
   "currency_usd": "USD",
   "box_contents": [
@@ -20,5 +20,5 @@
   ],
   "enabled": true,
   "mode": "test",
-  "updated_at": "2026-12-02T05:44:20Z"
+  "updated_at": "2026-12-02T05:59:18Z"
 }

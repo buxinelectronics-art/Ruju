@@ -10,8 +10,8 @@
   ],
   "modem_enabled": true,
   "paypal_enabled": true,
-  "modem_monthly_gmd": 150.0,
-  "modem_yearly_gmd": 1500.0,
+  "modem_monthly_gmd": 150,
+  "modem_yearly_gmd": 1500,
   "paypal_monthly_usd": 4.99,
   "paypal_yearly_usd": 49.99,
   "paypal_client_id": "AYPKcKQTqcEapfoCvwWuKv03Kw9FEuiIbUN4QvWsMI4bSLBw4DEGj0W15IVuzUy5L6K2OgmfAtyikT6b",
@@ -22,5 +22,5 @@
   "worker_base": "https://ruju.buxinelectronics.workers.dev",
   "grace_days": 3,
   "modem_renewal_mode": "manual_period",
-  "updated_at": "2026-12-02T05:44:20Z"
+  "updated_at": "2026-12-02T05:59:18Z"
 }
