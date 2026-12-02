@@ -108,8 +108,9 @@
   <nav>
     <button type="button" data-tab="devices" class="on">Devices</button>
     <button type="button" data-tab="users">Users</button>
-    <button type="button" data-tab="billing">Billing</button>
-    <button type="button" data-tab="subscriptions">Subscriptions</button>
+    <button type="button" data-tab="billing">Subscription prices</button>
+    <button type="button" data-tab="subscriptions">Subscribers</button>
+    <button type="button" data-tab="orders">Orders</button>
     <button type="button" data-tab="payments">Payments</button>
     <button type="button" data-tab="analysis">Analysis</button>
     <button type="button" data-tab="audit">Audit</button>
@@ -152,17 +153,30 @@
   <section id="tab-billing" hidden>
     <div class="box" id="payProviders"></div>
     <form id="paySettings" class="box">
-      <b>Plan &amp; pricing</b>
-      <label class="row"><span>Business country</span><input id="pay_business_country" name="business_country"></label>
+      <b>Subscription prices</b>
+      <p class="hint">App shows these prices. Modem Pay = GMD period purchase (30/365 days). PayPal = auto-renew USD plans.</p>
+      <label class="row"><span>Modem Pay On</span><input id="pay_modem_enabled" type="checkbox" checked></label>
+      <label class="row"><span>PayPal On</span><input id="pay_paypal_enabled" type="checkbox" checked></label>
+      <label class="row"><span>Grace days after end</span><input id="pay_grace_days" name="grace_days" type="number" min="0" max="30" value="3"></label>
       <label class="row"><span>Trial days</span><input id="pay_trial_days" name="trial_days" type="number" min="0" step="1"></label>
-      <label class="row"><span>ModemPay monthly (GMD)</span><input id="pay_modem_monthly_gmd" name="modem_monthly_gmd" type="number" min="0" step="any"></label>
-      <label class="row"><span>ModemPay yearly (GMD)</span><input id="pay_modem_yearly_gmd" name="modem_yearly_gmd" type="number" min="0" step="any"></label>
+      <label class="row"><span>Business country</span><input id="pay_business_country" name="business_country"></label>
+      <label class="row"><span>Modem monthly (GMD)</span><input id="pay_modem_monthly_gmd" name="modem_monthly_gmd" type="number" min="0" step="any"></label>
+      <label class="row"><span>Modem yearly (GMD)</span><input id="pay_modem_yearly_gmd" name="modem_yearly_gmd" type="number" min="0" step="any"></label>
       <label class="row"><span>PayPal monthly (USD)</span><input id="pay_paypal_monthly_usd" name="paypal_monthly_usd" type="number" min="0" step="any"></label>
       <label class="row"><span>PayPal yearly (USD)</span><input id="pay_paypal_yearly_usd" name="paypal_yearly_usd" type="number" min="0" step="any"></label>
       <label class="row"><span>AI daily limit</span><input id="pay_ai_daily_limit" name="ai_daily_limit" type="number" min="0" step="1"></label>
       <label class="row"><span>PayPal plan ID (monthly)</span><input id="pay_paypal_plan_monthly_id" name="paypal_plan_monthly_id"></label>
       <label class="row"><span>PayPal plan ID (yearly)</span><input id="pay_paypal_plan_yearly_id" name="paypal_plan_yearly_id"></label>
       <label class="row"><span>Pro features (comma-separated)</span><input id="pay_pro_features" name="pro_features" placeholder="ai, hadith, qa"></label>
+      <label class="row"><span>Also create new PayPal plans now</span><input id="pay_sync_paypal_plans" type="checkbox"></label>
+      <p class="hint">Changing PayPal prices creates new plans for new buyers. Existing PayPal subscribers keep their old price until they cancel and subscribe again.</p>
+      <hr>
+      <b>Shop (device one-time sale)</b>
+      <label class="row"><span>Shop On</span><input id="pay_shop_enabled" type="checkbox" checked></label>
+      <label class="row"><span>Product name</span><input id="pay_shop_name" name="shop_name"></label>
+      <label class="row"><span>Description</span><textarea id="pay_shop_description" name="shop_description" rows="3"></textarea></label>
+      <label class="row"><span>Shop price (GMD)</span><input id="pay_shop_price_gmd" name="shop_price_gmd" type="number" min="0" step="any"></label>
+      <label class="row"><span>Shop price (USD)</span><input id="pay_shop_price_usd" name="shop_price_usd" type="number" min="0" step="any"></label>
       <button>Save pricing</button>
     </form>
   </section>
@@ -172,8 +186,19 @@
       <button type="button" id="refreshSubs" style="width:auto;margin:0">Refresh</button>
     </div>
     <div class="box">
-      <b>Subscriptions</b>
+      <b>Subscribers</b>
+      <p class="hint">User, device, method, status, end date. Grant or revoke Pro from a device’s owner view.</p>
       <div id="paySubs"></div>
+    </div>
+  </section>
+
+  <section id="tab-orders" hidden>
+    <div class="box device-toolbar">
+      <button type="button" id="refreshOrders" style="width:auto;margin:0">Refresh</button>
+    </div>
+    <div class="box">
+      <b>Shop orders</b>
+      <div id="shopOrders"></div>
     </div>
   </section>
 
@@ -2465,6 +2490,7 @@ function showTab(name) {
   if (name === "users") loadUsers().catch(e => setMsg(e.message, false));
   if (name === "billing") loadBilling().catch(e => setMsg(e.message, false));
   if (name === "subscriptions") loadSubscriptionsTab().catch(e => setMsg(e.message, false));
+  if (name === "orders") loadOrdersTab().catch(e => setMsg(e.message, false));
   if (name === "payments") loadPaymentsTab().catch(e => setMsg(e.message, false));
   if (name === "analysis") loadAnalysisTab().catch(e => setMsg(e.message, false));
   if (name === "audit") loadAudit().catch(e => setMsg(e.message, false));
@@ -2559,6 +2585,9 @@ function fillPaySettings(plans) {
   const p = plans || {};
   $("pay_business_country").value = p.business_country || "";
   $("pay_trial_days").value = p.trial_days != null ? p.trial_days : "";
+  $("pay_grace_days").value = p.grace_days != null ? p.grace_days : 3;
+  $("pay_modem_enabled").checked = p.modem_enabled !== false;
+  $("pay_paypal_enabled").checked = p.paypal_enabled !== false;
   $("pay_modem_monthly_gmd").value = p.modem_monthly_gmd != null ? p.modem_monthly_gmd : "";
   $("pay_modem_yearly_gmd").value = p.modem_yearly_gmd != null ? p.modem_yearly_gmd : "";
   $("pay_paypal_monthly_usd").value = p.paypal_monthly_usd != null ? p.paypal_monthly_usd : "";
@@ -2567,6 +2596,11 @@ function fillPaySettings(plans) {
   $("pay_paypal_plan_monthly_id").value = p.paypal_plan_monthly_id || "";
   $("pay_paypal_plan_yearly_id").value = p.paypal_plan_yearly_id || "";
   $("pay_pro_features").value = Array.isArray(p.pro_features) ? p.pro_features.join(", ") : "";
+  $("pay_shop_enabled").checked = p.shop_enabled !== false;
+  $("pay_shop_name").value = p.shop_name || "";
+  $("pay_shop_description").value = p.shop_description || "";
+  $("pay_shop_price_gmd").value = p.shop_price_gmd != null ? p.shop_price_gmd : "";
+  $("pay_shop_price_usd").value = p.shop_price_usd != null ? p.shop_price_usd : "";
 }
 async function fetchPaymentsData(force) {
   if (!force && paymentsCache) return paymentsCache;
@@ -2598,16 +2632,74 @@ function renderProviders(d) {
   }
 }
 function renderSubs(d) {
-  const subs = d.subscriptions || [];
+  const subs = d.subscribers || d.subscriptions || [];
   const subBox = $("paySubs");
   subBox.replaceChildren();
-  if (!subs.length) subBox.appendChild(el("p", { class: "hint", text: "No subscriptions." }));
-  else subBox.appendChild(previewTable(subs.map(s => ({
-    id: s.id, user: s.user_id, device: s.product_id, provider: s.provider,
-    period: s.period, status: s.status,
-    ends: fmtIso(s.current_period_end),
-    cancel: s.cancel_at_period_end ? "yes" : ""
-  })), ["id", "user", "device", "provider", "period", "status", "ends", "cancel"]));
+  if (!subs.length) subBox.appendChild(el("p", { class: "hint", text: "No subscribers yet." }));
+  else {
+    const table = previewTable(subs.map(s => ({
+      user: s.user_email || s.user_name || s.user_id || "—",
+      device: s.product_id || s.device || "—",
+      method: s.method || s.provider || "—",
+      status: s.status || s.plan || "—",
+      ends: fmtIso(s.plan_expires_at || s.current_period_end),
+    })), ["user", "device", "method", "status", "ends"]);
+    subBox.appendChild(table);
+    subs.forEach(s => {
+      const pid = s.product_id;
+      if (!pid) return;
+      const row = el("div", { class: "actions", style: "margin:6px 0" });
+      row.appendChild(el("span", { class: "hint", text: pid + " " }));
+      const grant = el("button", { type: "button", text: "Give Pro 30d" });
+      grant.onclick = () => run(async () => {
+        await call("/devices/" + encodeURIComponent(pid) + "/grant-pro", "POST", { days: 30 });
+        setMsg("Pro granted on " + pid, true);
+        await loadSubscriptionsTab();
+      });
+      const rev = el("button", { type: "button", text: "Remove Pro" });
+      rev.onclick = () => confirm("Remove Pro on " + pid + "?") && run(async () => {
+        await call("/devices/" + encodeURIComponent(pid) + "/revoke-pro", "POST", {});
+        setMsg("Pro removed on " + pid, true);
+        await loadSubscriptionsTab();
+      });
+      row.append(grant, rev);
+      subBox.appendChild(row);
+    });
+  }
+}
+async function loadOrdersTab() {
+  const d = await call("/shop/orders");
+  const box = $("shopOrders");
+  box.replaceChildren();
+  const orders = d.orders || [];
+  if (!orders.length) {
+    box.appendChild(el("p", { class: "hint", text: "No shop orders yet." }));
+    return;
+  }
+  orders.forEach(o => {
+    const card = el("div", { class: "box" });
+    card.appendChild(el("b", { text: o.id }));
+    card.appendChild(el("p", { text: (o.customer_name || "") + " · " + (o.customer_phone || "") }));
+    card.appendChild(el("p", { class: "hint", text: o.customer_address || "" }));
+    card.appendChild(el("p", {
+      text: o.quantity + " × · " + o.amount + " " + o.currency + " · " + o.provider
+        + " · " + (o.paid ? "PAID" : o.status) + " · " + fmtIso(o.created_at),
+    }));
+    const sel = el("select");
+    ["new", "packed", "shipped", "delivered"].forEach(v => {
+      const opt = el("option", { value: v, text: v });
+      if (v === o.fulfillment) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    const btn = el("button", { type: "button", text: "Update status" });
+    btn.onclick = () => run(async () => {
+      await call("/shop/orders/" + encodeURIComponent(o.id), "PATCH", { fulfillment: sel.value });
+      setMsg("Order updated.", true);
+      await loadOrdersTab();
+    });
+    card.append(sel, btn);
+    box.appendChild(card);
+  });
 }
 function renderPayList(d) {
   const pays = d.payments || [];
@@ -2656,7 +2748,7 @@ async function loadBilling() {
   fillPaySettings(d.plans || {});
 }
 async function loadSubscriptionsTab() {
-  const d = await fetchPaymentsData(true);
+  const d = await call("/subscribers");
   renderSubs(d);
 }
 async function loadPaymentsTab() {
@@ -2687,6 +2779,9 @@ $("paySettings").onsubmit = e => {
   const body = {
     business_country: $("pay_business_country").value.trim() || null,
     trial_days: $("pay_trial_days").value === "" ? null : Number($("pay_trial_days").value),
+    grace_days: $("pay_grace_days").value === "" ? null : Number($("pay_grace_days").value),
+    modem_enabled: $("pay_modem_enabled").checked,
+    paypal_enabled: $("pay_paypal_enabled").checked,
     modem_monthly_gmd: $("pay_modem_monthly_gmd").value === "" ? null : Number($("pay_modem_monthly_gmd").value),
     modem_yearly_gmd: $("pay_modem_yearly_gmd").value === "" ? null : Number($("pay_modem_yearly_gmd").value),
     paypal_monthly_usd: $("pay_paypal_monthly_usd").value === "" ? null : Number($("pay_paypal_monthly_usd").value),
@@ -2695,12 +2790,19 @@ $("paySettings").onsubmit = e => {
     paypal_plan_monthly_id: $("pay_paypal_plan_monthly_id").value.trim() || null,
     paypal_plan_yearly_id: $("pay_paypal_plan_yearly_id").value.trim() || null,
     pro_features: features,
+    sync_paypal_plans: $("pay_sync_paypal_plans").checked,
+    shop_enabled: $("pay_shop_enabled").checked,
+    shop_name: $("pay_shop_name").value.trim() || null,
+    shop_description: $("pay_shop_description").value.trim() || null,
+    shop_price_gmd: $("pay_shop_price_gmd").value === "" ? null : Number($("pay_shop_price_gmd").value),
+    shop_price_usd: $("pay_shop_price_usd").value === "" ? null : Number($("pay_shop_price_usd").value),
   };
   run(async () => {
     const r = await call("/payments/settings", "POST", body);
     paymentsCache = null;
     fillPaySettings(r.plans || body);
-    setMsg("Payment settings saved.", true);
+    $("pay_sync_paypal_plans").checked = false;
+    setMsg(r.note || "Payment settings saved.", true);
     await loadBilling();
   });
 };
@@ -2723,6 +2825,7 @@ $("payExportCsv").onclick = () => run(async () => {
   setMsg("CSV downloaded.", true);
 });
 $("refreshSubs").onclick = () => run(async () => { paymentsCache = null; await loadSubscriptionsTab(); });
+$("refreshOrders").onclick = () => run(async () => { await loadOrdersTab(); });
 $("refreshPays").onclick = () => run(async () => { paymentsCache = null; await loadPaymentsTab(); });
 $("refreshAnalysis").onclick = () => run(async () => { paymentsCache = null; await loadAnalysisTab(); });
 $("refreshAudit").onclick = () => run(async () => {

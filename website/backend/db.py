@@ -132,6 +132,32 @@ CREATE TABLE IF NOT EXISTS plan_settings (
   ai_daily_limit INT NOT NULL DEFAULT 40,
   paypal_plan_monthly_id TEXT NOT NULL DEFAULT '',
   paypal_plan_yearly_id TEXT NOT NULL DEFAULT '',
+  grace_days INT NOT NULL DEFAULT 3,
+  modem_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  paypal_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  paypal_product_id TEXT NOT NULL DEFAULT '',
+  shop_name TEXT NOT NULL DEFAULT 'Ruju Quran Player',
+  shop_description TEXT NOT NULL DEFAULT 'A calm Quran player for the home. Includes the device, USB cable, and quick start guide.',
+  shop_price_gmd NUMERIC(12,2) NOT NULL DEFAULT 4500,
+  shop_price_usd NUMERIC(12,2) NOT NULL DEFAULT 79,
+  shop_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS shop_orders (
+  id TEXT PRIMARY KEY,
+  customer_name TEXT NOT NULL,
+  customer_phone TEXT NOT NULL DEFAULT '',
+  customer_address TEXT NOT NULL DEFAULT '',
+  quantity INT NOT NULL DEFAULT 1,
+  provider TEXT NOT NULL,
+  amount NUMERIC(12,2) NOT NULL,
+  currency TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  fulfillment TEXT NOT NULL DEFAULT 'new',
+  provider_ref TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -412,6 +438,31 @@ def migrate(existing_store: dict | None = None) -> None:
                     "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS token_enc TEXT NOT NULL DEFAULT ''",
                     "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_hash TEXT NOT NULL DEFAULT ''",
                     "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS sticker_code_plain TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS grace_days INT NOT NULL DEFAULT 3",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS modem_enabled BOOLEAN NOT NULL DEFAULT TRUE",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_enabled BOOLEAN NOT NULL DEFAULT TRUE",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_product_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_name TEXT NOT NULL DEFAULT 'Ruju Quran Player'",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_description TEXT NOT NULL DEFAULT 'A calm Quran player for the home. Includes the device, USB cable, and quick start guide.'",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_price_gmd NUMERIC(12,2) NOT NULL DEFAULT 4500",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_price_usd NUMERIC(12,2) NOT NULL DEFAULT 79",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_enabled BOOLEAN NOT NULL DEFAULT TRUE",
+                    """CREATE TABLE IF NOT EXISTS shop_orders (
+                      id TEXT PRIMARY KEY,
+                      customer_name TEXT NOT NULL,
+                      customer_phone TEXT NOT NULL DEFAULT '',
+                      customer_address TEXT NOT NULL DEFAULT '',
+                      quantity INT NOT NULL DEFAULT 1,
+                      provider TEXT NOT NULL,
+                      amount NUMERIC(12,2) NOT NULL,
+                      currency TEXT NOT NULL,
+                      status TEXT NOT NULL DEFAULT 'pending',
+                      fulfillment TEXT NOT NULL DEFAULT 'new',
+                      provider_ref TEXT,
+                      metadata_json TEXT NOT NULL DEFAULT '{}',
+                      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )""",
                 ):
                     try:
                         conn.execute(stmt)
@@ -591,30 +642,67 @@ def audit(actor: str, action: str, detail: str = "") -> None:
 
 
 def plan_row() -> dict[str, Any]:
-    row = execute("SELECT * FROM plan_settings WHERE id=1", fetch="one")
+    row = execute(
+        """SELECT business_country, trial_days, modem_monthly_gmd, modem_yearly_gmd,
+                  paypal_monthly_usd, paypal_yearly_usd, pro_features_json, ai_daily_limit,
+                  paypal_plan_monthly_id, paypal_plan_yearly_id,
+                  COALESCE(grace_days, 3), COALESCE(modem_enabled, TRUE), COALESCE(paypal_enabled, TRUE),
+                  COALESCE(paypal_product_id, ''),
+                  COALESCE(shop_name, 'Ruju Quran Player'),
+                  COALESCE(shop_description, ''),
+                  COALESCE(shop_price_gmd, 4500), COALESCE(shop_price_usd, 79),
+                  COALESCE(shop_enabled, TRUE)
+           FROM plan_settings WHERE id=1""",
+        fetch="one",
+    )
     if not row:
         return {
             "business_country": "GM",
             "trial_days": 7,
-            "modem_monthly_gmd": 150,
-            "modem_yearly_gmd": 1500,
+            "modem_monthly_gmd": 150.0,
+            "modem_yearly_gmd": 1500.0,
             "paypal_monthly_usd": 4.99,
             "paypal_yearly_usd": 49.99,
             "pro_features": ["ai", "hadith", "qa"],
             "ai_daily_limit": 40,
             "paypal_plan_monthly_id": "",
             "paypal_plan_yearly_id": "",
+            "grace_days": 3,
+            "modem_enabled": True,
+            "paypal_enabled": True,
+            "paypal_product_id": "",
+            "shop_name": "Ruju Quran Player",
+            "shop_description": (
+                "A calm Quran player for the home. Includes the device, USB cable, and quick start guide."
+            ),
+            "shop_price_gmd": 4500.0,
+            "shop_price_usd": 79.0,
+            "shop_enabled": True,
+            "modem_renewal_mode": "manual_period",
         }
-    keys = [
-        "id", "business_country", "trial_days", "modem_monthly_gmd", "modem_yearly_gmd",
-        "paypal_monthly_usd", "paypal_yearly_usd", "pro_features_json", "ai_daily_limit",
-        "paypal_plan_monthly_id", "paypal_plan_yearly_id", "updated_at",
-    ]
-    d = dict(zip(keys, row))
+    d = {
+        "business_country": row[0],
+        "trial_days": int(row[1] or 0),
+        "modem_monthly_gmd": float(row[2]),
+        "modem_yearly_gmd": float(row[3]),
+        "paypal_monthly_usd": float(row[4]),
+        "paypal_yearly_usd": float(row[5]),
+        "ai_daily_limit": int(row[7] or 40),
+        "paypal_plan_monthly_id": row[8] or "",
+        "paypal_plan_yearly_id": row[9] or "",
+        "grace_days": int(row[10] or 3),
+        "modem_enabled": bool(row[11]),
+        "paypal_enabled": bool(row[12]),
+        "paypal_product_id": row[13] or "",
+        "shop_name": row[14] or "Ruju Quran Player",
+        "shop_description": row[15] or "",
+        "shop_price_gmd": float(row[16] or 0),
+        "shop_price_usd": float(row[17] or 0),
+        "shop_enabled": bool(row[18]),
+        "modem_renewal_mode": "manual_period",
+    }
     try:
-        d["pro_features"] = json.loads(d.pop("pro_features_json") or "[]")
+        d["pro_features"] = json.loads(row[6] or "[]")
     except Exception:
         d["pro_features"] = ["ai", "hadith", "qa"]
-    for k in ("modem_monthly_gmd", "modem_yearly_gmd", "paypal_monthly_usd", "paypal_yearly_usd"):
-        d[k] = float(d[k])
     return d

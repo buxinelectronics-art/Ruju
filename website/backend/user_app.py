@@ -175,20 +175,28 @@ def _device_online(last_seen) -> bool:
     return (_now() - last_seen).total_seconds() < 660
 
 
+def _grace_days() -> int:
+    try:
+        return max(0, min(30, int((db.plan_row() or {}).get("grace_days") or 3)))
+    except Exception:
+        return 3
+
+
 def _effective_plan(dev: dict) -> tuple[str, Any]:
     plan = (dev.get("plan") or "free").lower()
     exp = dev.get("plan_expires_at")
     trial_end = dev.get("trial_ends_at")
+    grace = timedelta(days=_grace_days())
     if plan == "pro" and exp:
         if exp.tzinfo is None:
             exp = exp.replace(tzinfo=timezone.utc)
-        if exp > _now():
+        if exp + grace > _now():
             return "pro", exp
         return "free", exp
     if trial_end:
         if trial_end.tzinfo is None:
             trial_end = trial_end.replace(tzinfo=timezone.utc)
-        if trial_end > _now():
+        if trial_end + grace > _now():
             return "pro", trial_end
     return "free", exp
 
@@ -253,7 +261,15 @@ def legal(page):
 
 @bp.get("/pay/success")
 def pay_success():
-    return redirect(f"{APP_URL()}/#/devices?paid=1", code=302)
+    order = str(request.args.get("order") or "")
+    # Shop one-time PayPal: capture on return if still pending.
+    if order.startswith("shop_"):
+        try:
+            _maybe_capture_shop_paypal(order)
+        except Exception:
+            current_app.logger.exception("shop paypal capture")
+        return redirect(f"{db.site_url()}/shop/thanks.html?order={order}", code=302)
+    return redirect(f"{APP_URL()}/#/subscribe?paid=1&order={order}", code=302)
 
 
 @bp.get("/pay/cancel")
@@ -616,7 +632,36 @@ def delete_me():
 
 @bp.get("/api/user/plans")
 def plans():
-    return jsonify(plans=db.plan_row() if db.available() else {}, providers=billing.provider_status())
+    plan = db.plan_row() if db.available() else {}
+    providers = billing.provider_status()
+    # Honour admin On/Off switches (secrets alone are not enough).
+    if providers.get("modempay"):
+        providers["modempay"] = dict(providers["modempay"])
+        providers["modempay"]["enabled"] = bool(plan.get("modem_enabled", True))
+        providers["modempay"]["configured"] = bool(
+            providers["modempay"].get("configured") and providers["modempay"]["enabled"]
+        )
+        providers["modempay"]["renewal_mode"] = "manual_period"
+    if providers.get("paypal"):
+        providers["paypal"] = dict(providers["paypal"])
+        providers["paypal"]["enabled"] = bool(plan.get("paypal_enabled", True))
+        providers["paypal"]["configured"] = bool(
+            providers["paypal"].get("configured") and providers["paypal"]["enabled"]
+        )
+        providers["paypal"]["renewal_mode"] = "automatic"
+    return jsonify(
+        plans=plan,
+        providers=providers,
+        benefits=[
+            "Ustaz AI answers on your device",
+            "Hadith library on the device",
+            "Q&A on the device",
+        ],
+        modem_note=(
+            "Modem Pay buys 30 days (or 365 for yearly). We remind you before it ends so you can renew."
+        ),
+        paypal_note="PayPal renews automatically every period until you cancel.",
+    )
 
 
 # ---------- devices ----------
@@ -1139,6 +1184,10 @@ def subscribe(pid):
         return _json_error("This device already has an active auto-renewing subscription")
 
     plan = db.plan_row()
+    if provider == "modempay" and not plan.get("modem_enabled", True):
+        return _json_error("Modem Pay is turned off right now. Try PayPal or check back later.", 503)
+    if provider == "paypal" and not plan.get("paypal_enabled", True):
+        return _json_error("PayPal is turned off right now. Try Modem Pay or check back later.", 503)
     if provider == "modempay":
         amount = plan["modem_monthly_gmd"] if period == "monthly" else plan["modem_yearly_gmd"]
         currency = "GMD"
@@ -1250,12 +1299,16 @@ def webhook_modem():
         (eid, str(event.get("event") or ""), raw.decode("utf-8", "replace")),
     )
     ev = event.get("event") or ""
-    payload = event.get("payload") or {}
-    if ev == "charge.succeeded":
-        _activate_modem_charge(payload)
-    elif ev in ("charge.failed", "charge.cancelled"):
+    payload = event.get("payload") or event.get("data") or {}
+    if ev in ("charge.succeeded", "payment.succeeded", "paymentrequest.success", "payment_intent.succeeded"):
+        meta = payload.get("metadata") or {}
+        if meta.get("app") == "ruju-shop":
+            _activate_shop_modem(payload)
+        else:
+            _activate_modem_charge(payload)
+    elif ev in ("charge.failed", "charge.cancelled", "payment.failed", "payment.cancelled"):
         _modem_fail(payload, ev)
-    elif ev == "charge.refunded":
+    elif ev in ("charge.refunded", "payment.refunded"):
         _modem_refund(payload)
     db.execute("UPDATE webhook_events SET processed=TRUE WHERE id=%s", (eid,))
     return "", 200
@@ -1354,9 +1407,11 @@ def webhook_paypal():
     resource = body.get("resource") or {}
     if et in ("BILLING.SUBSCRIPTION.ACTIVATED", "PAYMENT.SALE.COMPLETED"):
         _activate_paypal(resource, et)
+    elif et in ("CHECKOUT.ORDER.APPROVED", "CHECKOUT.ORDER.COMPLETED", "PAYMENT.CAPTURE.COMPLETED"):
+        _activate_shop_paypal(resource, et)
     elif et in ("BILLING.SUBSCRIPTION.CANCELLED", "BILLING.SUBSCRIPTION.SUSPENDED", "BILLING.SUBSCRIPTION.EXPIRED"):
         _paypal_status(resource, et)
-    elif et in ("PAYMENT.SALE.REFUNDED", "PAYMENT.SALE.REVERSED"):
+    elif et in ("PAYMENT.SALE.REFUNDED", "PAYMENT.SALE.REVERSED", "PAYMENT.CAPTURE.REFUNDED"):
         _paypal_refund(resource)
     db.execute("UPDATE webhook_events SET processed=TRUE WHERE id=%s", (eid,))
     return "", 200
@@ -1442,3 +1497,230 @@ def _paypal_refund(resource: dict):
             json.dumps(resource),
         ),
     )
+
+
+# ---------- shop (one-time device purchase) + renewal helpers ----------
+def _activate_shop_modem(payload: dict):
+    meta = payload.get("metadata") or {}
+    if meta.get("app") != "ruju-shop":
+        return
+    order_id = meta.get("order_id")
+    if not order_id:
+        return
+    order = db.execute(
+        "SELECT id,amount,currency,status FROM shop_orders WHERE id=%s",
+        (order_id,), fetch="one",
+    )
+    if not order or order[3] == "paid":
+        return
+    amount = float(payload.get("amount") or 0)
+    currency = str(payload.get("currency") or "").upper()
+    if abs(amount - float(order[1])) > 0.01 or currency != str(order[2]).upper():
+        db.audit("webhook", "shop_modem_amount_mismatch", f"{order_id}:{amount}")
+        return
+    db.execute(
+        "UPDATE shop_orders SET status='paid', updated_at=NOW() WHERE id=%s",
+        (order_id,),
+    )
+    db.audit("webhook", "shop_paid_modem", order_id)
+
+
+def _activate_shop_paypal(resource: dict, et: str):
+    custom = ""
+    for unit in resource.get("purchase_units") or []:
+        custom = str(unit.get("custom_id") or "")
+        if custom:
+            break
+    if not custom:
+        custom = str(resource.get("custom_id") or "")
+    if not custom.startswith("ruju-shop:"):
+        return
+    order_id = custom.split(":", 1)[1]
+    order = db.execute(
+        "SELECT id,amount,currency,status,provider_ref FROM shop_orders WHERE id=%s",
+        (order_id,), fetch="one",
+    )
+    if not order or order[3] == "paid":
+        return
+    # Capture if approved but not yet completed.
+    if et == "CHECKOUT.ORDER.APPROVED" and order[4]:
+        try:
+            from billing import paypal as pp
+            pp.capture_order(billing.payment_mode(), order[4])
+        except Exception:
+            current_app.logger.exception("paypal shop capture from webhook")
+            return
+    db.execute(
+        "UPDATE shop_orders SET status='paid', updated_at=NOW() WHERE id=%s",
+        (order_id,),
+    )
+    db.audit("webhook", "shop_paid_paypal", order_id)
+
+
+def _maybe_capture_shop_paypal(order_id: str):
+    order = db.execute(
+        "SELECT id,status,provider,provider_ref FROM shop_orders WHERE id=%s",
+        (order_id,), fetch="one",
+    )
+    if not order or order[1] == "paid":
+        return
+    if order[2] != "paypal" or not order[3]:
+        return
+    from billing import paypal as pp
+    data = pp.capture_order(billing.payment_mode(), order[3])
+    status = str(data.get("status") or "").upper()
+    if status in ("COMPLETED", "APPROVED"):
+        db.execute(
+            "UPDATE shop_orders SET status='paid', updated_at=NOW() WHERE id=%s",
+            (order_id,),
+        )
+
+
+@bp.get("/api/shop/catalog")
+def shop_catalog():
+    """Public catalog for the GitHub Pages shop (prices from server only)."""
+    if not db.available():
+        return jsonify(error="Please wait a moment, getting ready"), 503
+    plan = db.plan_row()
+    if not plan.get("shop_enabled", True):
+        return jsonify(error="Shop is temporarily closed"), 503
+    providers = billing.provider_status()
+    modem_ok = bool(plan.get("modem_enabled", True) and providers.get("modempay", {}).get("configured"))
+    paypal_ok = bool(plan.get("paypal_enabled", True) and providers.get("paypal", {}).get("configured"))
+    return jsonify(
+        ok=True,
+        name=plan.get("shop_name") or "Ruju Quran Player",
+        description=plan.get("shop_description") or "",
+        price_gmd=float(plan.get("shop_price_gmd") or 0),
+        price_usd=float(plan.get("shop_price_usd") or 0),
+        currency_gmd="GMD",
+        currency_usd="USD",
+        providers={
+            "modempay": {"enabled": modem_ok, "label": "Modem Pay"},
+            "paypal": {"enabled": paypal_ok, "label": "PayPal"},
+        },
+        mode=billing.payment_mode(),
+        box_contents=["Quran Player device", "USB cable", "Quick start guide"],
+    )
+
+
+@bp.post("/api/shop/checkout")
+def shop_checkout():
+    """Create a one-time checkout. Amount always taken from admin prices."""
+    if not db.available():
+        return jsonify(error="Please wait a moment, getting ready"), 503
+    d = request.get_json(silent=True) or {}
+    plan = db.plan_row()
+    if not plan.get("shop_enabled", True):
+        return _json_error("Shop is temporarily closed", 503)
+    provider = str(d.get("provider") or "").lower()
+    if provider not in ("modempay", "paypal"):
+        return _json_error("Choose PayPal or Modem Pay")
+    if provider == "modempay" and not plan.get("modem_enabled", True):
+        return _json_error("Modem Pay is unavailable right now")
+    if provider == "paypal" and not plan.get("paypal_enabled", True):
+        return _json_error("PayPal is unavailable right now")
+    name = str(d.get("name") or "").strip()[:80]
+    phone = str(d.get("phone") or "").strip()[:40]
+    address = str(d.get("address") or "").strip()[:400]
+    try:
+        qty = max(1, min(10, int(d.get("quantity") or 1)))
+    except (TypeError, ValueError):
+        qty = 1
+    if not name or not phone or not address:
+        return _json_error("Please fill in your name, phone and delivery address")
+    unit = float(plan["shop_price_gmd"] if provider == "modempay" else plan["shop_price_usd"])
+    amount = round(unit * qty, 2)
+    currency = "GMD" if provider == "modempay" else "USD"
+    order_id = "shop_" + secrets.token_hex(8)
+    base = PUBLIC_URL() or request.url_root.rstrip("/")
+    db.execute(
+        """INSERT INTO shop_orders
+           (id,customer_name,customer_phone,customer_address,quantity,provider,amount,currency,status,fulfillment,metadata_json)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'pending','new',%s)""",
+        (order_id, name, phone, address, qty, provider, amount, currency,
+         json.dumps({"app": "ruju-shop"})),
+    )
+    try:
+        checkout = billing.create_shop_checkout(
+            provider=provider, order_id=order_id, amount=amount, currency=currency,
+            customer_email=str(d.get("email") or "shop@ruju.app"),
+            customer_name=name, quantity=qty,
+            return_url=f"{base}/pay/success?order={order_id}",
+            cancel_url=f"{db.site_url()}/shop/?cancelled=1",
+        )
+    except Exception as ex:
+        db.execute("UPDATE shop_orders SET status='failed', updated_at=NOW() WHERE id=%s", (order_id,))
+        return _json_error(str(ex), 502)
+    db.execute(
+        "UPDATE shop_orders SET provider_ref=%s, updated_at=NOW() WHERE id=%s",
+        (checkout.get("provider_ref") or "", order_id),
+    )
+    return jsonify(ok=True, order_id=order_id, checkout_url=checkout["checkout_url"])
+
+
+@bp.get("/api/shop/orders/<oid>")
+def shop_order_status(oid):
+    oid = str(oid or "").strip()
+    row = db.execute(
+        "SELECT id,status,fulfillment,amount,currency,quantity FROM shop_orders WHERE id=%s",
+        (oid,), fetch="one",
+    )
+    if not row:
+        return _json_error("Order not found", 404)
+    return jsonify(
+        order_id=row[0], status=row[1], fulfillment=row[2],
+        amount=float(row[3]), currency=row[4], quantity=int(row[5]),
+        paid=row[1] == "paid",
+    )
+
+
+@bp.get("/api/user/subscription-status")
+@require_user
+def subscription_status():
+    """Pro status + renewal reminders for the app (7/3/1 days before Modem period ends)."""
+    rows = db.execute(
+        """SELECT product_id, name, plan, plan_expires_at, trial_ends_at, cancel_at_period_end
+           FROM devices_meta WHERE owner_user_id=%s ORDER BY claimed_at DESC NULLS LAST""",
+        (g.user["id"],), fetch="all",
+    ) or []
+    devices = []
+    any_pro = False
+    reminders = []
+    now = _now()
+    for r in rows:
+        plan, exp = _effective_plan({"plan": r[2], "plan_expires_at": r[3], "trial_ends_at": r[4]})
+        is_pro = plan == "pro"
+        any_pro = any_pro or is_pro
+        days_left = None
+        if exp:
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            days_left = int((exp - now).total_seconds() // 86400)
+        # Modem-style period: remind at 7, 3, 1 days before end.
+        if is_pro and days_left is not None and days_left in (7, 3, 1, 0):
+            reminders.append({
+                "product_id": r[0],
+                "name": r[1],
+                "days_left": max(0, days_left),
+                "message": (
+                    "Subscription ended — renew to use AI"
+                    if days_left <= 0 and plan != "pro"
+                    else f"Your Pro access ends in {max(0, days_left)} day(s). Renew now so you keep AI."
+                ),
+            })
+        if not is_pro and r[2] == "pro":
+            reminders.append({
+                "product_id": r[0],
+                "name": r[1],
+                "days_left": 0,
+                "message": "Subscription ended, renew to use AI",
+            })
+        devices.append({
+            "id": r[0], "name": r[1], "plan": plan,
+            "plan_expires_at": exp.isoformat() if exp else None,
+            "cancel_at_period_end": bool(r[5]),
+            "days_left": days_left,
+            "you_are_pro": is_pro,
+        })
+    return jsonify(any_pro=any_pro, devices=devices, reminders=reminders, grace_days=_grace_days())

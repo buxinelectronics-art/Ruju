@@ -140,6 +140,8 @@ def payments_admin():
 @bp.post("/api/admin/payments/settings")
 def payments_settings():
     d = request.get_json(silent=True) or {}
+    old = db.plan_row()
+    sync_paypal = bool(d.get("sync_paypal_plans"))
     db.execute(
         """UPDATE plan_settings SET
            business_country=COALESCE(%s, business_country),
@@ -152,6 +154,14 @@ def payments_settings():
            paypal_plan_monthly_id=COALESCE(%s, paypal_plan_monthly_id),
            paypal_plan_yearly_id=COALESCE(%s, paypal_plan_yearly_id),
            pro_features_json=COALESCE(%s, pro_features_json),
+           grace_days=COALESCE(%s, grace_days),
+           modem_enabled=COALESCE(%s, modem_enabled),
+           paypal_enabled=COALESCE(%s, paypal_enabled),
+           shop_name=COALESCE(%s, shop_name),
+           shop_description=COALESCE(%s, shop_description),
+           shop_price_gmd=COALESCE(%s, shop_price_gmd),
+           shop_price_usd=COALESCE(%s, shop_price_usd),
+           shop_enabled=COALESCE(%s, shop_enabled),
            updated_at=NOW() WHERE id=1""",
         (
             d.get("business_country"),
@@ -164,10 +174,118 @@ def payments_settings():
             d.get("paypal_plan_monthly_id"),
             d.get("paypal_plan_yearly_id"),
             json.dumps(d["pro_features"]) if isinstance(d.get("pro_features"), list) else None,
+            d.get("grace_days"),
+            d.get("modem_enabled") if "modem_enabled" in d else None,
+            d.get("paypal_enabled") if "paypal_enabled" in d else None,
+            d.get("shop_name"),
+            d.get("shop_description"),
+            d.get("shop_price_gmd"),
+            d.get("shop_price_usd"),
+            d.get("shop_enabled") if "shop_enabled" in d else None,
         ),
     )
-    db.audit("admin", "plan_settings", json.dumps({k: d.get(k) for k in d})[:500])
-    return jsonify(ok=True, plans=db.plan_row())
+    note = ""
+    # New PayPal USD prices → create new plans (existing subscribers keep old plan IDs).
+    price_changed = (
+        d.get("paypal_monthly_usd") is not None
+        and float(d.get("paypal_monthly_usd")) != float(old.get("paypal_monthly_usd") or 0)
+    ) or (
+        d.get("paypal_yearly_usd") is not None
+        and float(d.get("paypal_yearly_usd")) != float(old.get("paypal_yearly_usd") or 0)
+    )
+    if sync_paypal or price_changed:
+        try:
+            from billing import paypal as pp
+            plan = db.plan_row()
+            ids = pp.sync_plans_for_prices(
+                mode=billing.payment_mode(),
+                monthly_usd=float(plan["paypal_monthly_usd"]),
+                yearly_usd=float(plan["paypal_yearly_usd"]),
+                product_id=plan.get("paypal_product_id") or "",
+            )
+            db.execute(
+                """UPDATE plan_settings SET
+                   paypal_product_id=%s,
+                   paypal_plan_monthly_id=%s,
+                   paypal_plan_yearly_id=%s,
+                   updated_at=NOW() WHERE id=1""",
+                (
+                    ids["paypal_product_id"],
+                    ids["paypal_plan_monthly_id"],
+                    ids["paypal_plan_yearly_id"],
+                ),
+            )
+            note = (
+                "Created new PayPal plans for the new prices. "
+                "Existing PayPal subscribers stay on their old plan amount until they cancel and subscribe again."
+            )
+        except Exception as ex:
+            note = f"Prices saved, but PayPal plan sync failed: {ex}"
+    db.audit("admin", "plan_settings", json.dumps({k: d.get(k) for k in d if k != "shop_description"})[:500])
+    return jsonify(ok=True, plans=db.plan_row(), note=note)
+
+
+@bp.get("/api/admin/shop/orders")
+def shop_orders_list():
+    rows = db.execute(
+        """SELECT id,customer_name,customer_phone,customer_address,quantity,provider,
+                  amount,currency,status,fulfillment,created_at
+           FROM shop_orders ORDER BY created_at DESC LIMIT 200""",
+        fetch="all",
+    ) or []
+    return jsonify(orders=[{
+        "id": r[0], "customer_name": r[1], "customer_phone": r[2], "customer_address": r[3],
+        "quantity": int(r[4]), "provider": r[5], "amount": float(r[6]), "currency": r[7],
+        "status": r[8], "fulfillment": r[9],
+        "created_at": r[10].isoformat() if r[10] else None,
+        "paid": r[8] == "paid",
+    } for r in rows])
+
+
+@bp.patch("/api/admin/shop/orders/<oid>")
+def shop_order_patch(oid):
+    d = request.get_json(silent=True) or {}
+    fulfillment = str(d.get("fulfillment") or "").strip().lower()
+    if fulfillment not in ("new", "packed", "shipped", "delivered"):
+        return jsonify(error="fulfillment must be new, packed, shipped or delivered"), 400
+    exists = db.execute("SELECT 1 FROM shop_orders WHERE id=%s", (oid,), fetch="one")
+    if not exists:
+        return jsonify(error="Not found"), 404
+    db.execute(
+        "UPDATE shop_orders SET fulfillment=%s, updated_at=NOW() WHERE id=%s",
+        (fulfillment, oid),
+    )
+    db.audit("admin", "shop_fulfillment", f"{oid}:{fulfillment}")
+    return jsonify(ok=True)
+
+
+@bp.get("/api/admin/subscribers")
+def subscribers_list():
+    rows = db.execute(
+        """SELECT d.product_id, d.name, d.plan, d.plan_expires_at, d.cancel_at_period_end,
+                  u.email, u.name,
+                  (SELECT provider FROM subscriptions s WHERE s.product_id=d.product_id
+                   ORDER BY s.id DESC LIMIT 1) AS provider
+           FROM devices_meta d
+           LEFT JOIN app_users u ON u.id=d.owner_user_id
+           WHERE d.owner_user_id IS NOT NULL
+           ORDER BY d.plan_expires_at DESC NULLS LAST
+           LIMIT 300""",
+        fetch="all",
+    ) or []
+    out = []
+    for r in rows:
+        from user_app import _effective_plan
+        plan, exp = _effective_plan({"plan": r[2], "plan_expires_at": r[3], "trial_ends_at": None})
+        out.append({
+            "product_id": r[0], "device_name": r[1], "plan": plan,
+            "plan_expires_at": exp.isoformat() if exp else None,
+            "cancel_at_period_end": bool(r[4]),
+            "user_email": r[5], "user_name": r[6],
+            "method": r[7] or "—",
+            "status": "pro" if plan == "pro" else "ended",
+        })
+    return jsonify(subscribers=out)
 
 
 @bp.get("/api/admin/payments/export.csv")

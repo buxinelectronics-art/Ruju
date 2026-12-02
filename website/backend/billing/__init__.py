@@ -75,6 +75,50 @@ def create_checkout(
     raise ValueError("Unknown payment provider")
 
 
+def create_shop_checkout(
+    *,
+    provider: str,
+    order_id: str,
+    amount: float,
+    currency: str,
+    customer_email: str,
+    customer_name: str,
+    quantity: int,
+    return_url: str,
+    cancel_url: str,
+) -> dict[str, Any]:
+    """One-time device purchase (not a subscription)."""
+    mode = payment_mode()
+    meta = {
+        "app": "ruju-shop",
+        "order_id": order_id,
+        "quantity": str(int(quantity)),
+    }
+    if provider == "modempay":
+        return modem.create_intent(
+            mode=mode,
+            amount=amount,
+            currency=currency or "GMD",
+            order_id=order_id,
+            metadata=meta,
+            customer_email=customer_email or "shop@ruju.app",
+            customer_name=customer_name or "Shop customer",
+            return_url=return_url,
+            cancel_url=cancel_url,
+            title=f"Ruju device x{int(quantity)}",
+        )
+    if provider == "paypal":
+        return pp.create_order_checkout(
+            mode=mode,
+            amount_usd=amount,
+            order_id=order_id,
+            return_url=return_url,
+            cancel_url=cancel_url,
+            description=f"Ruju Quran Player x{int(quantity)}",
+        )
+    raise ValueError("Unknown payment provider")
+
+
 def verify_modem_signature(raw: bytes, signature: str) -> bool:
     return modem.verify_signature(payment_mode(), raw, signature)
 

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f3ea">
+  <title>Thank you — Ruju</title>
+  <link rel="stylesheet" href="./shop.css">
+</head>
+<body>
+  <main class="wrap">
+    <p class="arabic" style="font-size:1.4rem">ٱلْحَمْدُ لِلَّهِ</p>
+    <h1>Thank you</h1>
+    <p class="lead">Your order is received. We mark it paid only after the payment is confirmed.</p>
+    <div class="card">
+      <p id="status">Checking payment…</p>
+      <p class="lead" id="order-line"></p>
+    </div>
+    <a class="btn btn-primary" href="./">Back to shop</a>
+  </main>
+  <script>
+    window.RUJU_API = "https://ruju-zxb0.onrender.com";
+    (async () => {
+      const order = new URLSearchParams(location.search).get("order") || "";
+      document.getElementById("order-line").textContent = order ? ("Order: " + order) : "";
+      if (!order) {
+        document.getElementById("status").textContent = "Thank you for your order.";
+        return;
+      }
+      for (let i = 0; i < 10; i++) {
+        try {
+          const r = await fetch(window.RUJU_API + "/api/shop/orders/" + encodeURIComponent(order));
+          const d = await r.json();
+          if (d.paid) {
+            document.getElementById("status").textContent = "Payment confirmed. We will prepare your device for delivery.";
+            return;
+          }
+          document.getElementById("status").textContent = "Waiting for payment confirmation…";
+        } catch (_) {}
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      document.getElementById("status").textContent =
+        "We are still confirming payment. Keep your order number — we will email or call if needed.";
+    })();
+  </script>
+</body>
+</html>

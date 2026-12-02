@@ -55,6 +55,13 @@ CORS(app, resources={
         "methods": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         "expose_headers": ["Content-Type"],
     },
+    r"/api/shop/*": {
+        "origins": _FRONTEND_LIST + ["*"],
+        "supports_credentials": False,
+        "allow_headers": "*",
+        "methods": ["GET", "HEAD", "POST", "OPTIONS"],
+        "expose_headers": ["Content-Type"],
+    },
     # Browser <audio> preview for archive.org / linked MP3s
     r"/api/media/*": {
         "origins": "*",

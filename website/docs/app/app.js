@@ -580,6 +580,7 @@
       "add", "help", "profile", "complete-profile", "device", "quran",
       "tasbih", "hijri", "qibla", "zakat", "prayer-log",
       "daily-ayah", "daily-dua", "names99", "quran-tools",
+      "subscribe", "payments",
     ]);
     if (open.has(view)) return false;
     if (hasPendingClaim()) {
@@ -1032,97 +1033,162 @@
     return amt != null ? `USD ${amt}` : "USD —";
   }
 
+  async function goHomeOrSubscribe() {
+    try {
+      const st = await api("/api/user/subscription-status");
+      state.subStatus = st;
+      if (st.any_pro || sessionStorage.getItem("ruju_maybe_later") === "1") {
+        syncNav("devices");
+        setRoute("devices");
+        return;
+      }
+    } catch (_) {}
+    syncNav("profile");
+    setRoute("subscribe");
+  }
+
+  async function startCheckout(pid, provider, period) {
+    const res = await api("/api/user/devices/" + encodeURIComponent(pid) + "/subscribe", {
+      method: "POST",
+      body: { provider, period },
+    });
+    if (res.checkout_url) {
+      location.href = res.checkout_url;
+      return;
+    }
+    toast("Opening payment…", "ok");
+  }
+
   async function renderSubscribe(params) {
-    screenTitle.textContent = MAIN_TITLES.subscribe;
-    const pid = params.get("pid") || state.subscribePid || "";
-    app.innerHTML = `<div class="screen empty">Loading plans…</div>`;
+    screenTitle.textContent = "Go Pro";
+    const pidHint = params.get("pid") || state.subscribePid || "";
+    const paid = params.get("paid") === "1";
+    app.innerHTML = `<div class="screen empty">Loading…</div>`;
     try {
       await loadPlans();
       if (!state.devices.length) await loadDevices();
+      try { state.subStatus = await api("/api/user/subscription-status"); } catch (_) {}
     } catch (err) {
-      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
+      app.innerHTML = `<div class="screen empty">${esc(err.message || "Please try again")}</div>`;
       return;
     }
     const plans = state.plans || {};
     const prov = state.providers || {};
     const modemOk = prov.modempay && prov.modempay.configured;
     const paypalOk = prov.paypal && prov.paypal.configured;
-    if (!modemOk && state.selectedPlan.provider === "modempay" && paypalOk) {
-      state.selectedPlan.provider = "paypal";
+    const period = state.selectedPlan.period || "monthly";
+    const mModem = priceLabel(plans, prov, "monthly", "modempay");
+    const yModem = priceLabel(plans, prov, "yearly", "modempay");
+    const mPay = priceLabel(plans, prov, "monthly", "paypal");
+    const yPay = priceLabel(plans, prov, "yearly", "paypal");
+    const priceShow = (modemOk ? (period === "yearly" ? yModem : mModem)
+      : (period === "yearly" ? yPay : mPay));
+    const proDev = (state.subStatus && state.subStatus.devices || []).find((d) => d.you_are_pro);
+    const reminders = (state.subStatus && state.subStatus.reminders) || [];
+    const pid = pidHint || (state.devices[0] && state.devices[0].id) || "";
+    const benefits = [
+      "Ustaz AI answers on your device",
+      "Hadith on your device",
+      "Q&amp;A on your device",
+    ];
+
+    if (proDev && !reminders.length) {
+      app.innerHTML = `
+        <div class="screen">
+          <div class="pro-banner">You are Pro · until ${esc(fmtDate(proDev.plan_expires_at))}</div>
+          <div class="hero-sub">
+            <div class="badge">Active</div>
+            <p class="arabic">بِسْمِ اللَّهِ</p>
+            <h2>Your AI is ready</h2>
+            <p class="lead">Manage renewal any time. Free features always work.</p>
+            <button type="button" class="btn btn-primary" id="sub-home">Continue</button>
+            ${proDev.cancel_at_period_end ? "" : `<button type="button" class="btn btn-secondary" id="sub-cancel">Stop auto-renewal</button>`}
+          </div>
+        </div>`;
+      $("#sub-home").onclick = () => setRoute("devices");
+      const cbtn = $("#sub-cancel");
+      if (cbtn) cbtn.onclick = async () => {
+        try {
+          await api("/api/user/devices/" + encodeURIComponent(proDev.id) + "/cancel", { method: "POST", body: {} });
+          toast("Access continues until the paid period ends.", "ok");
+          renderSubscribe(params);
+        } catch (err) { toast(err.message, "error"); }
+      };
+      return;
     }
-    if (!paypalOk && state.selectedPlan.provider === "paypal" && modemOk) {
-      state.selectedPlan.provider = "modempay";
-    }
-    const provider = state.selectedPlan.provider;
-    const period = state.selectedPlan.period;
-    const m = priceLabel(plans, prov, "monthly", provider);
-    const y = priceLabel(plans, prov, "yearly", provider);
-    const trial = plans.trial_days ? `${plans.trial_days}-day trial once per device` : "No free trial";
-    const mode = (prov.mode || "test").toUpperCase();
-    const devOpts = state.devices
-      .map((d) => {
-        const id = d.id;
-        return `<option value="${esc(id)}" ${id === pid ? "selected" : ""}>${esc(d.name || id)}</option>`;
-      })
-      .join("");
-    const providerOpts = [
-      modemOk ? `<option value="modempay" ${provider === "modempay" ? "selected" : ""}>Modem Pay (GMD)</option>` : "",
-      paypalOk ? `<option value="paypal" ${provider === "paypal" ? "selected" : ""}>PayPal (USD, auto-renew)</option>` : "",
-    ].join("");
+
     app.innerHTML = `
       <div class="screen">
-        <p class="lead">Pro unlocks AI, Hadith and Q&amp;A on one device. Mode: ${esc(mode)}. ${esc(trial)}.</p>
-        ${!modemOk && !paypalOk ? `<p class="lead" style="color:#a00">Payments are not configured yet.</p>` : ""}
-        <form id="sub-form">
-          <div class="field"><label>Device</label>
-            <select name="pid" required>${devOpts || '<option value="">No devices</option>'}</select>
+        ${paid ? `<div class="pro-banner">Payment received. Pro turns on after confirmation — usually within a minute.</div>` : ""}
+        ${reminders.map((r) => `<div class="remind-banner">${esc(r.message)}
+          <button type="button" class="btn btn-gold btn-sm" data-renew="${esc(r.product_id)}" style="margin-top:8px;width:100%">Renew now</button>
+        </div>`).join("")}
+        <div class="hero-sub">
+          <div class="badge">Subscription</div>
+          <p class="arabic">ٱلسَّلَامُ عَلَيْكُمْ</p>
+          <h2>Unlock AI on your player</h2>
+          <p class="lead">One calm subscription for Ustaz AI, Hadith and Q&amp;A on the device.</p>
+        </div>
+        <ul class="benefit-list">${benefits.map((b) => `<li>${b}</li>`).join("")}</ul>
+        <div class="plan-grid">
+          <div class="plan-card ${period === "monthly" ? "selected" : ""}" data-period="monthly">
+            <div class="price">${esc(modemOk ? mModem : mPay)}</div>
+            <div class="period">Monthly</div>
           </div>
-          <div class="plan-grid">
-            <div class="plan-card ${period === "monthly" ? "selected" : ""}" data-period="monthly">
-              <div class="price">${esc(m)}</div>
-              <div class="period">Monthly</div>
-            </div>
-            <div class="plan-card ${period === "yearly" ? "selected" : ""}" data-period="yearly">
-              <div class="price">${esc(y)}</div>
-              <div class="period">Yearly</div>
-            </div>
+          <div class="plan-card ${period === "yearly" ? "selected" : ""}" data-period="yearly">
+            <div class="price">${esc(modemOk ? yModem : yPay)}</div>
+            <div class="period">Yearly · save more</div>
           </div>
-          <div class="field" style="margin-top:16px"><label>Payment provider</label>
-            <select name="provider">${providerOpts || '<option value="">Unavailable</option>'}</select>
-          </div>
-          <button type="submit" class="btn btn-primary" ${!devOpts || !providerOpts ? "disabled" : ""}>Continue to pay</button>
-        </form>
-        <p class="lead" style="font-size:0.8rem;margin-top:16px">Success pages do not unlock Pro — only a verified payment does.
-          <a class="link" href="./legal/refund.html" target="_blank" rel="noopener">Refund policy</a>.</p>
+        </div>
+        <p class="lead" style="margin-top:14px;text-align:center;font-weight:700;color:var(--accent-dim)">${esc(priceShow)}</p>
+        ${state.devices.length > 1 ? `<div class="field"><label>Which device?</label>
+          <select id="sub-pid">${state.devices.map((d) =>
+            `<option value="${esc(d.id)}" ${d.id === pid ? "selected" : ""}>${esc(d.name || d.id)}</option>`).join("")}
+          </select></div>` : `<input type="hidden" id="sub-pid" value="${esc(pid)}">`}
+        ${!modemOk && !paypalOk ? `<p class="lead">Payments are not ready yet. Please try again later.</p>` : ""}
+        ${paypalOk ? `<button type="button" class="btn btn-primary btn-pay" id="pay-paypal">Pay with PayPal</button>
+          <p class="lead" style="font-size:0.82rem;margin-top:4px">Automatic renewal every period.</p>` : ""}
+        ${modemOk ? `<button type="button" class="btn btn-gold btn-pay" id="pay-modem">Pay with Modem Pay</button>
+          <p class="lead" style="font-size:0.82rem;margin-top:4px">Buys ${period === "yearly" ? "365" : "30"} days. We remind you before it ends.</p>` : ""}
+        <button type="button" class="btn btn-secondary" id="maybe-later">Maybe later</button>
+        <p class="lead" style="font-size:0.8rem;margin-top:16px">
+          <a class="link" href="./legal/refund.html" target="_blank" rel="noopener">Refund note</a>
+          · <a class="link" href="./legal/terms.html" target="_blank" rel="noopener">Terms</a>
+        </p>
       </div>`;
+
     app.querySelectorAll(".plan-card").forEach((el) => {
       el.addEventListener("click", () => {
         state.selectedPlan.period = el.dataset.period;
         renderSubscribe(params);
       });
     });
-    const sel = app.querySelector('select[name="provider"]');
-    if (sel) sel.addEventListener("change", () => {
-      state.selectedPlan.provider = sel.value;
-      renderSubscribe(params);
-    });
-    $("#sub-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const fd = formData(e.target);
+    const chosenPid = () => ($("#sub-pid") && $("#sub-pid").value) || pid;
+    const payPal = $("#pay-paypal");
+    if (payPal) payPal.onclick = async () => {
       try {
-        const res = await api("/api/user/devices/" + encodeURIComponent(fd.pid) + "/subscribe", {
-          method: "POST",
-          body: { provider: fd.provider, period: state.selectedPlan.period },
-        });
-        if (res.checkout_url) {
-          location.href = res.checkout_url;
-          return;
-        }
-        toast("Checkout started.", "ok");
-        setRoute("devices");
-      } catch (err) {
-        toast(err.message, "error");
-      }
+        if (!chosenPid()) { toast("Link a device first", "warn"); setRoute("add"); return; }
+        await startCheckout(chosenPid(), "paypal", period);
+      } catch (err) { toast(err.message || "Could not start PayPal", "error"); }
+    };
+    const payModem = $("#pay-modem");
+    if (payModem) payModem.onclick = async () => {
+      try {
+        if (!chosenPid()) { toast("Link a device first", "warn"); setRoute("add"); return; }
+        await startCheckout(chosenPid(), "modempay", period);
+      } catch (err) { toast(err.message || "Could not start Modem Pay", "error"); }
+    };
+    $("#maybe-later").onclick = () => {
+      sessionStorage.setItem("ruju_maybe_later", "1");
+      setRoute("devices");
+    };
+    app.querySelectorAll("[data-renew]").forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.getAttribute("data-renew");
+        try {
+          await startCheckout(id, modemOk ? "modempay" : "paypal", "monthly");
+        } catch (err) { toast(err.message, "error"); }
+      };
     });
   }
 
@@ -1310,13 +1376,27 @@
     }
     if (state.user && AUTH_VIEWS.has(view) && view !== "complete-profile" && view !== "verify" && view !== "reset") {
       setNavVisible(true);
-      syncNav("devices");
-      setRoute(hasPendingClaim() ? "add" : "devices");
+      if (hasPendingClaim()) {
+        syncNav("devices");
+        setRoute("add");
+        return;
+      }
+      // Subscription is the first screen after sign-in (unless user chose Maybe later or already Pro).
+      goHomeOrSubscribe();
       return;
     }
     const authed = Boolean(state.user);
     setNavVisible(authed && !AUTH_VIEWS.has(view));
     if (authed && !AUTH_VIEWS.has(view)) syncNav(view);
+
+    // First open each session: show subscription unless Pro or Maybe later.
+    if (authed && (view === "devices" || view === "")
+        && sessionStorage.getItem("ruju_maybe_later") !== "1"
+        && sessionStorage.getItem("ruju_sub_checked") !== "1") {
+      sessionStorage.setItem("ruju_sub_checked", "1");
+      goHomeOrSubscribe();
+      return;
+    }
 
     if (authed && !AUTH_VIEWS.has(view) && view !== "add" && view !== "help" && view !== "profile") {
       try {
