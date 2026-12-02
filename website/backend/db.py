@@ -64,7 +64,17 @@ def _client_db_message(ex: BaseException, step: str) -> str:
 
 
 # Additive payment/billing columns — safe to run many times.
+# Includes older plan_settings columns plan_row() needs (grace_days, shop_*, flags).
 _PAYMENT_SCHEMA_STMTS = (
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS grace_days INT NOT NULL DEFAULT 3",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS modem_enabled BOOLEAN NOT NULL DEFAULT TRUE",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_enabled BOOLEAN NOT NULL DEFAULT TRUE",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_product_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_name TEXT NOT NULL DEFAULT 'Ruju Quran Player'",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_description TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_price_gmd NUMERIC(12,2) NOT NULL DEFAULT 4500",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_price_usd NUMERIC(12,2) NOT NULL DEFAULT 79",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_enabled BOOLEAN NOT NULL DEFAULT TRUE",
     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS payment_mode TEXT NOT NULL DEFAULT 'test'",
     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_sandbox_product_id TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_sandbox_plan_monthly_id TEXT NOT NULL DEFAULT ''",
