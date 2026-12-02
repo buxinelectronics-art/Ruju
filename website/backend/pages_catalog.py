@@ -91,18 +91,16 @@ def publish_catalogs(plan: dict[str, Any]) -> dict[str, str]:
         raise RuntimeError("Set GITHUB_TOKEN, GITHUB_REPO and GITHUB_BRANCH on Render")
     shop = build_shop_product(plan)
     plans = build_plans_catalog(plan)
-    # Preserve missing fields only within the SAME mode (never keep live Modem pk in Testing).
+    # Preserve plan IDs / worker only within the SAME mode.
+    # Never preserve paypal_client_id / modem_public_key / checkout — those must match active mode keys.
     try:
         existing = gh.get_file_bytes("website/docs/app/plans.json")
         if existing:
             old = json.loads(existing.decode("utf-8"))
             if (old.get("mode") or "") == (plans.get("mode") or ""):
                 for key in (
-                    "paypal_client_id",
-                    "modem_public_key",
                     "paypal_plan_monthly_id",
                     "paypal_plan_yearly_id",
-                    "modem_checkout_base",
                     "worker_base",
                 ):
                     if not (plans.get(key) or "").strip() and (old.get(key) or "").strip():
