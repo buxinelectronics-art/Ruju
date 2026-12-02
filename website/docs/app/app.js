@@ -124,10 +124,12 @@
 
   let toastTimer = 0;
   const API = (window.RUJU_API || "https://ruju-zxb0.onrender.com").replace(/\/$/, "");
-  const WAKE_MAX_MS = 180000; // wait for Render only on auth/settings/AI/pay
+  const WAKE_MAX_MS = 180000; // wait for Render only on auth/settings/AI
   const WAKE_GAP_MS = 2500;
   const CACHE_USER_KEY = "ruju_cache_user_v1";
   const CACHE_DEVICES_KEY = "ruju_cache_devices_v1";
+  const CACHE_PRO_KEY = "ruju_cache_pro_v1";
+  let wakeRetryHandler = null;
 
   function toast(msg, kind) {
     clearTimeout(toastTimer);
@@ -139,6 +141,31 @@
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
+  }
+
+  function workerBase() {
+    const fromPlans = state.plans && state.plans.worker_base;
+    return (window.RUJU_WORKER || fromPlans || "").replace(/\/$/, "");
+  }
+
+  function showWakeOverlay(on, text, showRetry) {
+    const ov = $("#wake-overlay");
+    if (!ov) return;
+    ov.classList.toggle("hidden", !on);
+    const t = ov.querySelector(".wake-text");
+    if (t && text) t.textContent = text;
+    const retry = $("#wake-retry");
+    if (retry) {
+      retry.classList.toggle("hidden", !showRetry);
+      retry.onclick = showRetry && wakeRetryHandler ? wakeRetryHandler : null;
+    }
+  }
+
+  /** Quiet background wake — must not change page display. */
+  function quietWakeServer() {
+    try {
+      fetch(API + "/api/health", { method: "GET", mode: "cors", cache: "no-store" }).catch(() => {});
+    } catch (_) {}
   }
 
   function isWakeStatus(status) {
@@ -192,13 +219,18 @@
     const deadline = Date.now() + (wake ? WAKE_MAX_MS : 20000);
     let lastMsg = "Request failed";
     let wokeNotice = false;
+    const showOverlay = opts.wakeOverlay !== false && wake;
     while (Date.now() < deadline) {
       try {
         const res = await fetch(url, init);
         if (wake && isWakeStatus(res.status)) {
           if (!wokeNotice) {
             wokeNotice = true;
-            toast("Server is waking up, please wait", "warn");
+            if (showOverlay) {
+              showWakeOverlay(true, "Getting ready, this takes about a minute. Please wait.", false);
+            } else {
+              toast("Server is waking up, please wait", "warn");
+            }
           }
           await sleep(WAKE_GAP_MS);
           continue;
@@ -216,6 +248,7 @@
           const err = (data && (data.error || data.message)) || res.statusText || "Request failed";
           // Auth/validation errors: do not keep retrying
           if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+            if (showOverlay) showWakeOverlay(false);
             throw new Error(err);
           }
           if (wake) {
@@ -225,22 +258,54 @@
           }
           throw new Error(err);
         }
+        if (showOverlay && wokeNotice) showWakeOverlay(false);
         return data;
       } catch (e) {
         if (e && e.message && !/failed to fetch|network|load failed|abort/i.test(e.message)
             && e.name !== "TypeError") {
+          if (showOverlay) showWakeOverlay(false);
           throw e;
         }
         lastMsg = (e && e.message) || "Request failed";
         if (!wake) throw e;
         if (!wokeNotice) {
           wokeNotice = true;
-          toast("Server is waking up, please wait", "warn");
+          if (showOverlay) {
+            showWakeOverlay(true, "Getting ready, this takes about a minute. Please wait.", false);
+          } else {
+            toast("Server is waking up, please wait", "warn");
+          }
         }
         await sleep(WAKE_GAP_MS);
       }
     }
+    if (showOverlay) {
+      showWakeOverlay(true, "Still getting ready. You can try again.", true);
+      wakeRetryHandler = () => {
+        showWakeOverlay(false);
+        return api(path, opts);
+      };
+    }
     throw new Error(lastMsg || "Server is waking up, please wait — tap retry");
+  }
+
+  function cacheProLocal(status) {
+    try {
+      if (!status) return;
+      localStorage.setItem(CACHE_PRO_KEY, JSON.stringify({
+        any_pro: !!status.any_pro,
+        devices: (status.devices || []).map((d) => ({
+          id: d.id || d.product_id,
+          you_are_pro: !!d.you_are_pro,
+          plan: d.plan,
+          plan_expires_at: d.plan_expires_at || null,
+        })),
+        saved_at: Date.now(),
+      }));
+    } catch (_) {}
+  }
+  function loadCachedPro() {
+    try { return JSON.parse(localStorage.getItem(CACHE_PRO_KEY) || "null"); } catch (_) { return null; }
   }
 
   function cacheUserLocal(user) {
@@ -428,11 +493,16 @@
   }
 
   async function loadUser() {
+    // Show cached profile immediately; refresh from server without blocking UI on wake.
+    const cached = loadCachedUser();
+    if (cached && state.sessionToken) {
+      state.user = cached;
+    }
     try {
-      const data = await api("/api/user/me");
+      const data = await api("/api/user/me", { wake: false, wakeOverlay: false });
       if (!data || !data.user) {
-        clearSession();
-        return false;
+        if (!cached) clearSession();
+        return Boolean(cached && state.sessionToken);
       }
       state.user = data.user;
       cacheUserLocal(data.user);
@@ -441,10 +511,8 @@
       if (data.providers) state.providers = data.providers;
       return true;
     } catch (_) {
-      const cached = loadCachedUser();
       if (cached && state.sessionToken) {
         state.user = cached;
-        toast("Showing saved profile — server is waking up", "warn");
         return true;
       }
       clearSession();
@@ -595,9 +663,117 @@
   }
 
   async function loadPlans() {
-    const data = await api("/api/user/plans");
-    state.plans = data.plans || data;
-    state.providers = data.providers || state.providers;
+    // Catalog + prices always from GitHub Pages JSON (works with Render off).
+    try {
+      const r = await fetch("./plans.json", { cache: "no-cache" });
+      if (r.ok) {
+        const plans = await r.json();
+        state.plans = plans;
+        if (plans.worker_base) window.RUJU_WORKER = plans.worker_base;
+        state.providers = {
+          modempay: {
+            configured: !!(plans.modem_enabled !== false && plans.modem_public_key),
+            enabled: plans.modem_enabled !== false,
+          },
+          paypal: {
+            configured: !!(plans.paypal_enabled !== false && plans.paypal_client_id
+              && (plans.paypal_plan_monthly_id || plans.paypal_plan_yearly_id)),
+            enabled: plans.paypal_enabled !== false,
+          },
+        };
+        return;
+      }
+    } catch (_) {}
+    // Fallback only if Pages JSON missing (should be rare).
+    try {
+      const data = await api("/api/user/plans", { wake: false, wakeOverlay: false });
+      state.plans = data.plans || data;
+      state.providers = data.providers || state.providers;
+    } catch (_) {
+      state.plans = state.plans || {
+        title: "Go Pro",
+        subtitle: "Unlock AI on your player",
+        benefits: [
+          "Ustaz AI answers on your device",
+          "Hadith on your device",
+          "Q&A on your device",
+        ],
+        modem_monthly_gmd: 150,
+        modem_yearly_gmd: 1500,
+        paypal_monthly_usd: 4.99,
+        paypal_yearly_usd: 49.99,
+      };
+      state.providers = state.providers || { modempay: { configured: false }, paypal: { configured: false } };
+    }
+  }
+
+  function loadScriptOnce(src) {
+    return new Promise((resolve, reject) => {
+      if (document.querySelector(`script[src="${src}"]`)) return resolve();
+      const s = document.createElement("script");
+      s.src = src;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error("Could not load payment script"));
+      document.head.appendChild(s);
+    });
+  }
+
+  async function fetchProFromWorker(productId) {
+    const base = workerBase();
+    if (!base || !productId) return null;
+    const r = await fetch(base + "/pro/" + encodeURIComponent(productId), {
+      headers: { Accept: "application/json" },
+    });
+    if (!r.ok) return null;
+    return r.json();
+  }
+
+  async function refreshSubscriptionStatus() {
+    const cached = loadCachedPro();
+    if (cached) {
+      state.subStatus = {
+        any_pro: cached.any_pro,
+        devices: cached.devices || [],
+        reminders: [],
+        from_cache: true,
+      };
+    }
+    // Prefer always-on Worker for each known device.
+    const devices = state.devices.length ? state.devices : (cached && cached.devices) || [];
+    if (workerBase() && devices.length) {
+      try {
+        const results = await Promise.all(
+          devices.map((d) => fetchProFromWorker(d.id || d.product_id).catch(() => null)),
+        );
+        const mapped = [];
+        let any = false;
+        results.forEach((row, i) => {
+          if (!row) return;
+          const id = devices[i].id || devices[i].product_id;
+          if (row.you_are_pro) any = true;
+          mapped.push({
+            id,
+            you_are_pro: !!row.you_are_pro,
+            plan: row.plan,
+            plan_expires_at: row.plan_expires_at,
+            cancel_at_period_end: row.cancel_at_period_end,
+          });
+        });
+        if (mapped.length) {
+          state.subStatus = { any_pro: any, devices: mapped, reminders: [], source: "worker" };
+          cacheProLocal(state.subStatus);
+          return state.subStatus;
+        }
+      } catch (_) {}
+    }
+    try {
+      const st = await api("/api/user/subscription-status", { wake: false, wakeOverlay: false });
+      state.subStatus = st;
+      cacheProLocal(st);
+      return st;
+    } catch (_) {
+      return state.subStatus || cached || { any_pro: false, devices: [], reminders: [] };
+    }
   }
 
   async function loadPayments() {
@@ -1035,9 +1211,8 @@
 
   async function goHomeOrSubscribe() {
     try {
-      const st = await api("/api/user/subscription-status");
-      state.subStatus = st;
-      if (st.any_pro || sessionStorage.getItem("ruju_maybe_later") === "1") {
+      const st = await refreshSubscriptionStatus();
+      if ((st && st.any_pro) || sessionStorage.getItem("ruju_maybe_later") === "1") {
         syncNav("devices");
         setRoute("devices");
         return;
@@ -1047,52 +1222,129 @@
     setRoute("subscribe");
   }
 
-  async function startCheckout(pid, provider, period) {
-    const res = await api("/api/user/devices/" + encodeURIComponent(pid) + "/subscribe", {
-      method: "POST",
-      body: { provider, period },
+  function newPayRef() {
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
+    return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function startModemSubscribe(pid, period) {
+    const plans = state.plans || {};
+    const pk = plans.modem_public_key || "";
+    const base = plans.modem_checkout_base || "https://test.checkout.modempay.com/api/pay";
+    if (!pk) throw new Error("Modem Pay is coming soon");
+    const amount = Number(period === "yearly" ? plans.modem_yearly_gmd : plans.modem_monthly_gmd);
+    if (!(amount > 0)) throw new Error("Price not ready");
+    const ref = newPayRef();
+    const userId = state.user && state.user.id != null ? String(state.user.id) : "";
+    const meta = {
+      app: "ruju",
+      product_id: pid,
+      period,
+      user_id: userId,
+      order_id: "pages_" + ref,
+    };
+    const returnUrl = new URL("./pay-success.html", location.href);
+    returnUrl.searchParams.set("pid", pid);
+    returnUrl.searchParams.set("pending", "1");
+    const cancelUrl = new URL("./", location.href);
+    cancelUrl.hash = "/subscribe?pid=" + encodeURIComponent(pid);
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = base;
+    const fields = {
+      public_key: pk,
+      amount: String(Math.round(amount)),
+      currency: "GMD",
+      return_url: returnUrl.toString(),
+      cancel_url: cancelUrl.toString(),
+      customer_name: (state.user && state.user.name) || "Ruju user",
+      customer_email: (state.user && state.user.email) || "user@ruju.app",
+      metadata: JSON.stringify(meta),
+    };
+    Object.entries(fields).forEach(([k, v]) => {
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = k;
+      input.value = v;
+      form.appendChild(input);
     });
-    if (res.checkout_url) {
-      location.href = res.checkout_url;
-      return;
+    document.body.appendChild(form);
+    form.submit();
+  }
+
+  async function mountPaypalSubscribe(containerId, pid, period) {
+    const plans = state.plans || {};
+    const clientId = plans.paypal_client_id || "";
+    const planId = period === "yearly"
+      ? plans.paypal_plan_yearly_id
+      : plans.paypal_plan_monthly_id;
+    if (!clientId || !planId) {
+      throw new Error("PayPal subscribe is coming soon");
     }
-    toast("Opening payment…", "ok");
+    await loadScriptOnce(
+      `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(clientId)}&vault=true&intent=subscription`,
+    );
+    const el = document.getElementById(containerId);
+    if (el) el.replaceChildren();
+    const userId = state.user && state.user.id != null ? String(state.user.id) : "0";
+    const ref = newPayRef();
+    const customId = `ruju:${pid}:${period}:${userId}:${ref}`.slice(0, 127);
+    window.paypal.Buttons({
+      style: { layout: "vertical", shape: "rect", label: "subscribe" },
+      createSubscription(_data, actions) {
+        return actions.subscription.create({
+          plan_id: planId,
+          custom_id: customId,
+        });
+      },
+      onApprove() {
+        location.href = "./pay-success.html?pid=" + encodeURIComponent(pid) + "&pending=1";
+      },
+      onError() {
+        toast("PayPal could not start. Please try again.", "error");
+      },
+    }).render("#" + containerId);
   }
 
   async function renderSubscribe(params) {
     screenTitle.textContent = "Go Pro";
     const pidHint = params.get("pid") || state.subscribePid || "";
-    const paid = params.get("paid") === "1";
+    const paid = params.get("paid") === "1" || params.get("pending") === "1";
     app.innerHTML = `<div class="screen empty">Loading…</div>`;
+    await loadPlans();
     try {
-      await loadPlans();
-      if (!state.devices.length) await loadDevices();
-      try { state.subStatus = await api("/api/user/subscription-status"); } catch (_) {}
-    } catch (err) {
-      app.innerHTML = `<div class="screen empty">${esc(err.message || "Please try again")}</div>`;
-      return;
-    }
+      if (state.sessionToken && !state.devices.length) {
+        await loadDevices().catch(() => {});
+      }
+    } catch (_) {}
+    await refreshSubscriptionStatus();
     const plans = state.plans || {};
     const prov = state.providers || {};
     const modemOk = prov.modempay && prov.modempay.configured;
     const paypalOk = prov.paypal && prov.paypal.configured;
+    const showModemPrices = plans.modem_enabled !== false;
     const period = state.selectedPlan.period || "monthly";
     const mModem = priceLabel(plans, prov, "monthly", "modempay");
     const yModem = priceLabel(plans, prov, "yearly", "modempay");
     const mPay = priceLabel(plans, prov, "monthly", "paypal");
     const yPay = priceLabel(plans, prov, "yearly", "paypal");
-    const priceShow = (modemOk ? (period === "yearly" ? yModem : mModem)
-      : (period === "yearly" ? yPay : mPay));
+    // Prices always from Pages JSON (not from whether keys are configured yet).
+    const priceShow = showModemPrices
+      ? (period === "yearly" ? yModem : mModem)
+      : (period === "yearly" ? yPay : mPay);
     const proDev = (state.subStatus && state.subStatus.devices || []).find((d) => d.you_are_pro);
     const reminders = (state.subStatus && state.subStatus.reminders) || [];
     const pid = pidHint || (state.devices[0] && state.devices[0].id) || "";
-    const benefits = [
-      "Ustaz AI answers on your device",
-      "Hadith on your device",
-      "Q&amp;A on your device",
-    ];
+    const benefits = Array.isArray(plans.benefits) && plans.benefits.length
+      ? plans.benefits
+      : [
+        "Ustaz AI answers on your device",
+        "Hadith on your device",
+        "Q&A on your device",
+      ];
 
-    if (proDev && !reminders.length) {
+    if (proDev && !reminders.length && !paid) {
       app.innerHTML = `
         <div class="screen">
           <div class="pro-banner">You are Pro · until ${esc(fmtDate(proDev.plan_expires_at))}</div>
@@ -1119,24 +1371,25 @@
 
     app.innerHTML = `
       <div class="screen">
-        ${paid ? `<div class="pro-banner">Payment received. Pro turns on after confirmation — usually within a minute.</div>` : ""}
+        ${paid ? `<div class="pro-banner" id="pay-pending">Payment received, activating…</div>
+          <button type="button" class="btn btn-secondary" id="check-pro" style="margin-bottom:12px">Check again</button>` : ""}
         ${reminders.map((r) => `<div class="remind-banner">${esc(r.message)}
           <button type="button" class="btn btn-gold btn-sm" data-renew="${esc(r.product_id)}" style="margin-top:8px;width:100%">Renew now</button>
         </div>`).join("")}
         <div class="hero-sub">
           <div class="badge">Subscription</div>
           <p class="arabic">ٱلسَّلَامُ عَلَيْكُمْ</p>
-          <h2>Unlock AI on your player</h2>
-          <p class="lead">One calm subscription for Ustaz AI, Hadith and Q&amp;A on the device.</p>
+          <h2>${esc(plans.title || "Unlock AI on your player")}</h2>
+          <p class="lead">${esc(plans.subtitle || "One calm subscription for Ustaz AI, Hadith and Q&A on the device.")}</p>
         </div>
-        <ul class="benefit-list">${benefits.map((b) => `<li>${b}</li>`).join("")}</ul>
+        <ul class="benefit-list">${benefits.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>
         <div class="plan-grid">
           <div class="plan-card ${period === "monthly" ? "selected" : ""}" data-period="monthly">
-            <div class="price">${esc(modemOk ? mModem : mPay)}</div>
+            <div class="price">${esc(showModemPrices ? mModem : mPay)}</div>
             <div class="period">Monthly</div>
           </div>
           <div class="plan-card ${period === "yearly" ? "selected" : ""}" data-period="yearly">
-            <div class="price">${esc(modemOk ? yModem : yPay)}</div>
+            <div class="price">${esc(showModemPrices ? yModem : yPay)}</div>
             <div class="period">Yearly · save more</div>
           </div>
         </div>
@@ -1145,10 +1398,12 @@
           <select id="sub-pid">${state.devices.map((d) =>
             `<option value="${esc(d.id)}" ${d.id === pid ? "selected" : ""}>${esc(d.name || d.id)}</option>`).join("")}
           </select></div>` : `<input type="hidden" id="sub-pid" value="${esc(pid)}">`}
-        ${!modemOk && !paypalOk ? `<p class="lead">Payments are not ready yet. Please try again later.</p>` : ""}
-        ${paypalOk ? `<button type="button" class="btn btn-primary btn-pay" id="pay-paypal">Pay with PayPal</button>
+        ${!state.user ? `<p class="lead">Sign in to subscribe for a linked device.</p>
+          <button type="button" class="btn btn-primary" id="sub-login">Sign in</button>` : ""}
+        ${state.user && !modemOk && !paypalOk ? `<p class="lead">Coming soon — payments are being prepared.</p>` : ""}
+        ${state.user && paypalOk ? `<div id="paypal-sub-slot" class="paypal-slot"></div>
           <p class="lead" style="font-size:0.82rem;margin-top:4px">Automatic renewal every period.</p>` : ""}
-        ${modemOk ? `<button type="button" class="btn btn-gold btn-pay" id="pay-modem">Pay with Modem Pay</button>
+        ${state.user && modemOk ? `<button type="button" class="btn btn-gold btn-pay" id="pay-modem">Pay with Modem Pay</button>
           <p class="lead" style="font-size:0.82rem;margin-top:4px">Buys ${period === "yearly" ? "365" : "30"} days. We remind you before it ends.</p>` : ""}
         <button type="button" class="btn btn-secondary" id="maybe-later">Maybe later</button>
         <p class="lead" style="font-size:0.8rem;margin-top:16px">
@@ -1164,29 +1419,65 @@
       });
     });
     const chosenPid = () => ($("#sub-pid") && $("#sub-pid").value) || pid;
-    const payPal = $("#pay-paypal");
-    if (payPal) payPal.onclick = async () => {
-      try {
-        if (!chosenPid()) { toast("Link a device first", "warn"); setRoute("add"); return; }
-        await startCheckout(chosenPid(), "paypal", period);
-      } catch (err) { toast(err.message || "Could not start PayPal", "error"); }
-    };
+
+    if (paid) {
+      const banner = $("#pay-pending");
+      const checkBtn = $("#check-pro");
+      const pollPro = async () => {
+        const st = await refreshSubscriptionStatus();
+        const ok = (st.devices || []).some((d) => d.you_are_pro && (!pid || d.id === pid));
+        if (ok || st.any_pro) {
+          if (banner) banner.textContent = "Pro is on. Welcome.";
+          cacheProLocal(st);
+          setTimeout(() => setRoute("devices"), 800);
+          return true;
+        }
+        if (banner) banner.textContent = "Payment received, activating… still confirming.";
+        return false;
+      };
+      if (checkBtn) checkBtn.onclick = () => pollPro();
+      (async () => {
+        for (let i = 0; i < 12; i++) {
+          if (await pollPro()) return;
+          await sleep(2500);
+        }
+        if (banner) {
+          banner.textContent = "Activation is taking longer than usual. Tap Check again.";
+        }
+      })();
+    }
+
+    const loginBtn = $("#sub-login");
+    if (loginBtn) loginBtn.onclick = () => setRoute("login");
+    if (state.user && paypalOk) {
+      const ensurePid = () => {
+        if (!chosenPid()) { toast("Link a device first", "warn"); setRoute("add"); return false; }
+        return true;
+      };
+      if (ensurePid()) {
+        mountPaypalSubscribe("paypal-sub-slot", chosenPid(), period).catch((err) => {
+          toast(err.message || "PayPal coming soon", "warn");
+        });
+      }
+    }
     const payModem = $("#pay-modem");
-    if (payModem) payModem.onclick = async () => {
+    if (payModem) payModem.onclick = () => {
       try {
         if (!chosenPid()) { toast("Link a device first", "warn"); setRoute("add"); return; }
-        await startCheckout(chosenPid(), "modempay", period);
+        startModemSubscribe(chosenPid(), period);
       } catch (err) { toast(err.message || "Could not start Modem Pay", "error"); }
     };
     $("#maybe-later").onclick = () => {
       sessionStorage.setItem("ruju_maybe_later", "1");
-      setRoute("devices");
+      if (state.user) setRoute("devices");
+      else setRoute("login");
     };
     app.querySelectorAll("[data-renew]").forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => {
         const id = btn.getAttribute("data-renew");
         try {
-          await startCheckout(id, modemOk ? "modempay" : "paypal", "monthly");
+          if (modemOk) startModemSubscribe(id, "monthly");
+          else mountPaypalSubscribe("paypal-sub-slot", id, "monthly");
         } catch (err) { toast(err.message, "error"); }
       };
     });
@@ -1360,6 +1651,12 @@
 
   async function render() {
     const { view, params } = parseRoute();
+    // Subscription catalog is public (Pages JSON) — always show even before sign-in / offline.
+    if (!state.user && view === "subscribe") {
+      setNavVisible(false);
+      await renderSubscribe(params);
+      return;
+    }
     if (!state.user && !AUTH_VIEWS.has(view)) {
       setNavVisible(false);
       const ok = await loadUser();
@@ -2988,12 +3285,24 @@
   }
 
   (async function init() {
+    quietWakeServer();
+    loadPlans().catch(() => {});
+    const cachedPro = loadCachedPro();
+    if (cachedPro) {
+      state.subStatus = {
+        any_pro: cachedPro.any_pro,
+        devices: cachedPro.devices || [],
+        reminders: [],
+        from_cache: true,
+      };
+    }
     const claim = claimFromStorage();
     const { view } = parseRoute();
     const hasSession = await loadUser();
     if (hasSession) {
       setNavVisible(true);
       syncPhoneTimeToDevices(); // fire-and-forget; bumps device config_version
+      refreshSubscriptionStatus().catch(() => {});
       if (claim.code && view === "devices") {
         setRoute("add");
         return;

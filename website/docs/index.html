@@ -172,12 +172,18 @@
       <p class="hint">Changing PayPal prices creates new plans for new buyers. Existing PayPal subscribers keep their old price until they cancel and subscribe again.</p>
       <hr>
       <b>Shop (device one-time sale)</b>
+      <p class="hint">Saving publishes public catalog JSON to GitHub Pages (no secrets). Shop page reads that file with Render off.</p>
       <label class="row"><span>Shop On</span><input id="pay_shop_enabled" type="checkbox" checked></label>
       <label class="row"><span>Product name</span><input id="pay_shop_name" name="shop_name"></label>
       <label class="row"><span>Description</span><textarea id="pay_shop_description" name="shop_description" rows="3"></textarea></label>
       <label class="row"><span>Shop price (GMD)</span><input id="pay_shop_price_gmd" name="shop_price_gmd" type="number" min="0" step="any"></label>
       <label class="row"><span>Shop price (USD)</span><input id="pay_shop_price_usd" name="shop_price_usd" type="number" min="0" step="any"></label>
+      <label class="row"><span>Box contents (one per line)</span><textarea id="pay_shop_box" rows="3" placeholder="Quran Player device&#10;USB cable&#10;Quick start guide"></textarea></label>
+      <label class="row"><span>Media links (one per line)</span><textarea id="pay_shop_media" rows="4" placeholder="https://…/photo.jpg&#10;https://…/clip.mp4&#10;https://www.youtube.com/watch?v=…"></textarea></label>
+      <p class="hint">Use direct image (jpg/png/webp), direct video (mp4), or YouTube/Vimeo links. Broken links show a placeholder on the shop.</p>
       <button>Save pricing</button>
+      <button type="button" id="publishCatalogGithub" style="margin-top:8px">Publish catalogs to GitHub</button>
+      <p id="catalogPublishMsg" class="hint"></p>
     </form>
   </section>
 
@@ -477,7 +483,8 @@
     <div class="box">
       <b>GitHub Pages publish</b>
       <p class="hint">Push Adhan/Huruf/Songs/Salawat/Adhkar/Dua/99 Names/Hadith/Q&amp;A lists from the database to GitHub Pages so the device never needs Render for audio.</p>
-      <button type="button" id="publishAllGithub">Publish all existing content to GitHub</button>
+      <button type="button" id="publishAllGithub">Publish all to GitHub</button>
+      <p class="hint">Publishes audio lists plus shop/product.json and app/plans.json (public prices &amp; media only).</p>
       <p id="publishAllMsg" class="hint"></p>
     </div>
     <div id="storageProviders"></div>
@@ -2601,6 +2608,10 @@ function fillPaySettings(plans) {
   $("pay_shop_description").value = p.shop_description || "";
   $("pay_shop_price_gmd").value = p.shop_price_gmd != null ? p.shop_price_gmd : "";
   $("pay_shop_price_usd").value = p.shop_price_usd != null ? p.shop_price_usd : "";
+  const box = Array.isArray(p.shop_box_contents) ? p.shop_box_contents : [];
+  $("pay_shop_box").value = box.join("\n");
+  const media = Array.isArray(p.shop_media) ? p.shop_media : [];
+  $("pay_shop_media").value = media.map(m => (m && m.url) || "").filter(Boolean).join("\n");
 }
 async function fetchPaymentsData(force) {
   if (!force && paymentsCache) return paymentsCache;
@@ -2796,16 +2807,46 @@ $("paySettings").onsubmit = e => {
     shop_description: $("pay_shop_description").value.trim() || null,
     shop_price_gmd: $("pay_shop_price_gmd").value === "" ? null : Number($("pay_shop_price_gmd").value),
     shop_price_usd: $("pay_shop_price_usd").value === "" ? null : Number($("pay_shop_price_usd").value),
+    shop_box_contents: ($("pay_shop_box").value || "").split("\n").map(s => s.trim()).filter(Boolean),
+    shop_media: ($("pay_shop_media").value || "").split("\n").map(s => s.trim()).filter(Boolean).map(url => {
+      const lower = url.toLowerCase();
+      let type = "image";
+      if (/\.(mp4|webm)(\?|$)/.test(lower) || /youtube\.com|youtu\.be|vimeo\.com/.test(lower)) type = "video";
+      return { type, url, alt: "Product media" };
+    }),
   };
   run(async () => {
     const r = await call("/payments/settings", "POST", body);
     paymentsCache = null;
     fillPaySettings(r.plans || body);
     $("pay_sync_paypal_plans").checked = false;
-    setMsg(r.note || "Payment settings saved.", true);
+    const cat = $("catalogPublishMsg");
+    if (r.github && r.github.published) {
+      cat.textContent = r.github.message || "Published to GitHub";
+      cat.className = "hint ok";
+    } else if (r.github && r.github.error) {
+      cat.textContent = r.github.error;
+      cat.className = "hint err";
+    }
+    setMsg(r.note || "Payment settings saved.", !(r.github && r.github.error));
     await loadBilling();
   });
 };
+$("publishCatalogGithub").onclick = () => run(async () => {
+  const msg = $("catalogPublishMsg");
+  msg.textContent = "Publishing catalogs to GitHub…";
+  msg.className = "hint";
+  const r = await call("/catalog/publish", "POST", {});
+  if (r.ok || r.message === "Published to GitHub") {
+    msg.textContent = r.message || "Published to GitHub";
+    msg.className = "hint ok";
+    setMsg(msg.textContent, true);
+  } else {
+    msg.textContent = r.error || "Publish failed";
+    msg.className = "hint err";
+    setMsg(msg.textContent, false);
+  }
+});
 $("payExportCsv").onclick = () => run(async () => {
   const r = await fetch(API + "/api/admin/payments/export.csv", {
     headers: { "X-Admin-Password": password }

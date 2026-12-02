@@ -1,5 +1,5 @@
-const CACHE = "ruju-app-gh-v3";
-const PRECACHE = ["./", "./index.html", "./app.css", "./app.js", "./manifest.json", "./icon.svg"];
+const CACHE = "ruju-app-gh-v4-pages-first";
+const PRECACHE = ["./", "./index.html", "./app.css", "./app.js", "./plans.json", "./manifest.json", "./icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -22,6 +22,28 @@ self.addEventListener("fetch", (event) => {
   // Never cache API (Render)
   if (url.hostname.includes("onrender.com") || url.pathname.includes("/api/")) {
     event.respondWith(fetch(request));
+    return;
+  }
+  // Network-first for app shell + JSON catalogs so Admin publishes show up quickly.
+  const networkFirst =
+    url.pathname.endsWith("/app.js") ||
+    url.pathname.endsWith("/app.css") ||
+    url.pathname.endsWith("/plans.json") ||
+    url.pathname.endsWith("/index.html") ||
+    url.pathname.endsWith("/app/") ||
+    url.pathname.endsWith("/app");
+  if (networkFirst) {
+    event.respondWith(
+      fetch(request)
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE).then((c) => c.put(request, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(request))
+    );
     return;
   }
   event.respondWith(

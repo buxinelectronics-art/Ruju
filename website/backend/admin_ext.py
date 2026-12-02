@@ -142,6 +142,8 @@ def payments_settings():
     d = request.get_json(silent=True) or {}
     old = db.plan_row()
     sync_paypal = bool(d.get("sync_paypal_plans"))
+    shop_media = d.get("shop_media")
+    shop_box = d.get("shop_box_contents")
     db.execute(
         """UPDATE plan_settings SET
            business_country=COALESCE(%s, business_country),
@@ -162,6 +164,8 @@ def payments_settings():
            shop_price_gmd=COALESCE(%s, shop_price_gmd),
            shop_price_usd=COALESCE(%s, shop_price_usd),
            shop_enabled=COALESCE(%s, shop_enabled),
+           shop_media_json=COALESCE(%s, shop_media_json),
+           shop_box_contents_json=COALESCE(%s, shop_box_contents_json),
            updated_at=NOW() WHERE id=1""",
         (
             d.get("business_country"),
@@ -182,6 +186,8 @@ def payments_settings():
             d.get("shop_price_gmd"),
             d.get("shop_price_usd"),
             d.get("shop_enabled") if "shop_enabled" in d else None,
+            json.dumps(shop_media) if isinstance(shop_media, list) else None,
+            json.dumps(shop_box) if isinstance(shop_box, list) else None,
         ),
     )
     note = ""
@@ -222,7 +228,52 @@ def payments_settings():
         except Exception as ex:
             note = f"Prices saved, but PayPal plan sync failed: {ex}"
     db.audit("admin", "plan_settings", json.dumps({k: d.get(k) for k in d if k != "shop_description"})[:500])
-    return jsonify(ok=True, plans=db.plan_row(), note=note)
+
+    github = {"published": False}
+    try:
+        import pages_catalog as pc
+        plan = db.plan_row()
+        media_row = db.execute(
+            "SELECT shop_media_json, shop_box_contents_json FROM plan_settings WHERE id=1",
+            fetch="one",
+        )
+        if media_row:
+            if media_row[0]:
+                plan["shop_media"] = json.loads(media_row[0])
+            if media_row[1]:
+                plan["shop_box_contents"] = json.loads(media_row[1])
+        github = pc.publish_catalogs(plan)
+        github = {"published": True, "message": github.get("message") or "Published to GitHub", **github}
+        if note:
+            note = note + " · " + github["message"]
+        else:
+            note = github["message"]
+    except Exception as ex:
+        github = {"published": False, "error": str(ex)}
+        note = (note + " · " if note else "") + f"Saved to database, but GitHub publish failed: {ex}"
+
+    return jsonify(ok=True, plans=db.plan_row(), note=note, github=github)
+
+
+@bp.post("/api/admin/catalog/publish")
+def catalog_publish():
+    """Publish shop/product.json + app/plans.json to GitHub Pages only."""
+    try:
+        import pages_catalog as pc
+        plan = db.plan_row()
+        media_row = db.execute(
+            "SELECT shop_media_json, shop_box_contents_json FROM plan_settings WHERE id=1",
+            fetch="one",
+        )
+        if media_row:
+            if media_row[0]:
+                plan["shop_media"] = json.loads(media_row[0])
+            if media_row[1]:
+                plan["shop_box_contents"] = json.loads(media_row[1])
+        result = pc.publish_catalogs(plan)
+        return jsonify(ok=True, message=result.get("message") or "Published to GitHub", **result)
+    except Exception as ex:
+        return jsonify(ok=False, error=str(ex)), 502
 
 
 @bp.get("/api/admin/shop/orders")

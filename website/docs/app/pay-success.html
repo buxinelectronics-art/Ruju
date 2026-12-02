@@ -1,7 +1,63 @@
-<!doctype html><meta charset=utf-8>
-<title>Payment received</title>
-<body style="font-family:system-ui;padding:24px;max-width:480px;margin:auto">
-<h1>Payment received</h1>
-<p>Pro unlocks after the payment is confirmed on our server (usually within a minute). This page alone does not activate Pro.</p>
-<p><a href="./#/devices">Back to devices</a></p>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Payment received</title>
+  <link rel="stylesheet" href="./app.css">
+</head>
+<body>
+  <main id="app" style="padding-top:24px">
+    <div class="screen">
+      <h1 style="color:var(--accent-dim)">Payment received</h1>
+      <p class="lead" id="status">Payment received, activating… This page alone does not turn on Pro.</p>
+      <button type="button" class="btn btn-secondary" id="check">Check again</button>
+      <a class="btn btn-primary" href="./#/subscribe">Back to Subscribe</a>
+      <a class="btn btn-secondary" href="./#/devices">Back to devices</a>
+    </div>
+  </main>
+  <script>
+    window.RUJU_API = "https://ruju-zxb0.onrender.com";
+    (async () => {
+      const pid = new URLSearchParams(location.search).get("pid") || "";
+      const status = document.getElementById("status");
+      let plans = {};
+      try { plans = await (await fetch("./plans.json", { cache: "no-cache" })).json(); } catch (_) {}
+      const worker = (window.RUJU_WORKER || plans.worker_base || "").replace(/\/$/, "");
+
+      async function check() {
+        if (!pid) {
+          status.textContent = "Payment received. Open Subscribe to confirm Pro on your device.";
+          return false;
+        }
+        if (worker) {
+          try {
+            const r = await fetch(worker + "/pro/" + encodeURIComponent(pid));
+            const d = await r.json();
+            if (d.you_are_pro) {
+              status.textContent = "Pro is on. You can return to your devices.";
+              try {
+                localStorage.setItem("ruju_cache_pro_v1", JSON.stringify({
+                  any_pro: true,
+                  devices: [{ id: pid, you_are_pro: true, plan: "pro", plan_expires_at: d.plan_expires_at }],
+                  saved_at: Date.now(),
+                }));
+              } catch (_) {}
+              return true;
+            }
+          } catch (_) {}
+        }
+        status.textContent = "Payment received, activating… still confirming.";
+        return false;
+      }
+
+      document.getElementById("check").onclick = () => check();
+      for (let i = 0; i < 12; i++) {
+        if (await check()) return;
+        await new Promise((r) => setTimeout(r, 2500));
+      }
+      status.textContent = "Activation is taking longer than usual. Tap Check again.";
+    })();
+  </script>
 </body>
+</html>

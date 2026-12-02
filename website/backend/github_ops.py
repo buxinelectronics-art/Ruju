@@ -19,8 +19,14 @@ ALLOWED = (
     "website/docs/adhan/", "website/docs/huruf/", "website/docs/hadith/",
     "website/docs/qa/", "website/docs/songs/", "website/docs/salawat/",
     "website/docs/azkar/", "website/docs/dua/", "website/docs/names99/",
+    "website/docs/shop/", "website/docs/app/",
 )
-ALLOWED_FILES = ("website/docs/media.json", "website/docs/salawat.json")
+ALLOWED_FILES = (
+    "website/docs/media.json",
+    "website/docs/salawat.json",
+    "website/docs/shop/product.json",
+    "website/docs/app/plans.json",
+)
 SALAWAT_JSON = "website/docs/salawat.json"
 SALAWAT_PREFIX = "website/docs/salawat/"
 SALAWAT_MP3_MAX = 150 * 1024

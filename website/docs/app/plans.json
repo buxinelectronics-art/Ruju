@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "title": "Go Pro",
+  "subtitle": "Unlock AI on your player",
+  "benefits": [
+    "Ustaz AI answers on your device",
+    "Hadith on your device",
+    "Q&A on your device"
+  ],
+  "modem_enabled": true,
+  "paypal_enabled": true,
+  "modem_monthly_gmd": 150,
+  "modem_yearly_gmd": 1500,
+  "paypal_monthly_usd": 4.99,
+  "paypal_yearly_usd": 49.99,
+  "paypal_client_id": "",
+  "paypal_plan_monthly_id": "",
+  "paypal_plan_yearly_id": "",
+  "modem_public_key": "",
+  "modem_checkout_base": "https://test.checkout.modempay.com/api/pay",
+  "worker_base": "",
+  "grace_days": 3,
+  "modem_renewal_mode": "manual_period",
+  "updated_at": "2026-12-02T00:00:00Z"
+}

@@ -238,6 +238,32 @@ def publish_all_from_db(db) -> dict[str, Any]:
 
     out["parts"]["media"] = "ok (existing media.json on Pages)"
     out["parts"]["songs"] = "ok (existing songs/ on Pages)"
+
+    # Shop + subscription catalogs (public prices/media only)
+    try:
+        import pages_catalog as pc
+        plan = db.plan_row()
+        # Attach JSON columns if present on plan_row
+        try:
+            media = db.execute(
+                "SELECT shop_media_json, shop_box_contents_json FROM plan_settings WHERE id=1",
+                fetch="one",
+            )
+            if media:
+                import json as _json
+                if media[0]:
+                    plan["shop_media"] = _json.loads(media[0])
+                if media[1]:
+                    plan["shop_box_contents"] = _json.loads(media[1])
+        except Exception:
+            pass
+        cat = pc.publish_catalogs(plan)
+        out["parts"]["shop_catalog"] = cat.get("message") or "Published to GitHub"
+        out["parts"]["plans_catalog"] = cat.get("plans") or "ok"
+    except Exception as ex:
+        out["parts"]["shop_catalog"] = f"error: {ex}"
+        out["ok"] = False
+
     if out["ok"]:
         out["message"] = "Published to GitHub"
     else:

@@ -141,6 +141,8 @@ CREATE TABLE IF NOT EXISTS plan_settings (
   shop_price_gmd NUMERIC(12,2) NOT NULL DEFAULT 4500,
   shop_price_usd NUMERIC(12,2) NOT NULL DEFAULT 79,
   shop_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  shop_media_json TEXT NOT NULL DEFAULT '[]',
+  shop_box_contents_json TEXT NOT NULL DEFAULT '[]',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -447,6 +449,8 @@ def migrate(existing_store: dict | None = None) -> None:
                     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_price_gmd NUMERIC(12,2) NOT NULL DEFAULT 4500",
                     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_price_usd NUMERIC(12,2) NOT NULL DEFAULT 79",
                     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_enabled BOOLEAN NOT NULL DEFAULT TRUE",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_media_json TEXT NOT NULL DEFAULT '[]'",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_box_contents_json TEXT NOT NULL DEFAULT '[]'",
                     """CREATE TABLE IF NOT EXISTS shop_orders (
                       id TEXT PRIMARY KEY,
                       customer_name TEXT NOT NULL,
@@ -651,7 +655,9 @@ def plan_row() -> dict[str, Any]:
                   COALESCE(shop_name, 'Ruju Quran Player'),
                   COALESCE(shop_description, ''),
                   COALESCE(shop_price_gmd, 4500), COALESCE(shop_price_usd, 79),
-                  COALESCE(shop_enabled, TRUE)
+                  COALESCE(shop_enabled, TRUE),
+                  COALESCE(shop_media_json, '[]'),
+                  COALESCE(shop_box_contents_json, '[]')
            FROM plan_settings WHERE id=1""",
         fetch="one",
     )
@@ -678,6 +684,10 @@ def plan_row() -> dict[str, Any]:
             "shop_price_gmd": 4500.0,
             "shop_price_usd": 79.0,
             "shop_enabled": True,
+            "shop_media": [],
+            "shop_box_contents": [
+                "Quran Player device", "USB cable", "Quick start guide",
+            ],
             "modem_renewal_mode": "manual_period",
         }
     d = {
@@ -705,4 +715,17 @@ def plan_row() -> dict[str, Any]:
         d["pro_features"] = json.loads(row[6] or "[]")
     except Exception:
         d["pro_features"] = ["ai", "hadith", "qa"]
+    try:
+        d["shop_media"] = json.loads(row[19] or "[]") if len(row) > 19 else []
+    except Exception:
+        d["shop_media"] = []
+    try:
+        box = json.loads(row[20] or "[]") if len(row) > 20 else []
+        d["shop_box_contents"] = box if isinstance(box, list) and box else [
+            "Quran Player device", "USB cable", "Quick start guide",
+        ]
+    except Exception:
+        d["shop_box_contents"] = [
+            "Quran Player device", "USB cable", "Quick start guide",
+        ]
     return d

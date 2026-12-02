@@ -43,10 +43,19 @@
     </button>
   </nav>
   <div id="toast" class="toast hidden" role="status"></div>
+  <div id="wake-overlay" class="wake-overlay hidden" role="status" aria-live="polite">
+    <div class="wake-card">
+      <div class="wake-spinner" aria-hidden="true"></div>
+      <p class="wake-title">Getting ready</p>
+      <p class="wake-text">This takes about a minute. Please wait.</p>
+      <div class="wake-bar"><span></span></div>
+      <button type="button" class="btn btn-secondary hidden" id="wake-retry">Try again</button>
+    </div>
+  </div>
   <script>
-    // Backend on Render; this page is GitHub Pages.
+    // Pages host UI; Render only for sign-in / save / AI. Payments start on Pages.
     window.RUJU_API = "https://ruju-zxb0.onrender.com";
-    // Optional: set in Google Cloud Console for this GitHub Pages origin.
+    window.RUJU_WORKER = window.RUJU_WORKER || "";
     window.RUJU_GOOGLE_CLIENT_ID = window.RUJU_GOOGLE_CLIENT_ID || null;
   </script>
   <script src="./app.js" defer></script>

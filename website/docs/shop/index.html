@@ -12,10 +12,7 @@
 </head>
 <body>
   <main class="wrap">
-    <!-- Replace images/device.jpg with your product photo (JPG/PNG/WebP). Fallback SVG below. -->
-    <img class="hero-photo" src="./images/device.jpg" alt="Ruju Quran Player"
-         onerror="this.onerror=null;this.src='./images/device-placeholder.svg'">
-    <p class="photo-hint">Photo file: <code>website/docs/shop/images/device.jpg</code></p>
+    <div id="media-rail" class="media-rail" aria-label="Product photos and videos"></div>
 
     <p class="arabic">بِسْمِ اللَّهِ</p>
     <h1 id="product-name">Ruju Quran Player</h1>
@@ -28,7 +25,6 @@
     </div>
 
     <button type="button" class="btn btn-primary" id="buy-now">Buy now</button>
-    <div id="waiting" class="waiting hidden">Please wait a moment, getting ready…</div>
     <div id="msg" class="msg hidden"></div>
 
     <section id="checkout" class="card hidden">
@@ -43,9 +39,10 @@
           <option value="4">4</option><option value="5">5</option>
         </select>
       </div>
-      <button type="button" class="btn btn-primary" id="pay-paypal">Pay with PayPal</button>
+      <div id="paypal-button-container" class="paypal-slot"></div>
       <button type="button" class="btn btn-gold" id="pay-modem">Pay with Modem Pay</button>
-      <button type="button" class="btn btn-secondary" onclick="document.getElementById('checkout').classList.add('hidden')">Close</button>
+      <p class="lead" id="pay-coming" style="display:none">Payments coming soon. Product details above are ready.</p>
+      <button type="button" class="btn btn-secondary" id="close-checkout">Close</button>
     </section>
 
     <p class="legal">
@@ -54,7 +51,22 @@
       <a href="../app/legal/refund.html">Refund note</a>
     </p>
   </main>
-  <script>window.RUJU_API = "https://ruju-zxb0.onrender.com";</script>
+
+  <div id="wake-overlay" class="wake-overlay hidden" role="status" aria-live="polite">
+    <div class="wake-card">
+      <div class="wake-spinner" aria-hidden="true"></div>
+      <p class="wake-title">Getting ready</p>
+      <p class="wake-text">This takes about a minute. Please wait.</p>
+      <div class="wake-bar"><span></span></div>
+      <button type="button" class="btn btn-secondary hidden" id="wake-retry">Try again</button>
+    </div>
+  </div>
+
+  <!-- Optional: Render only for quiet wake / legacy order lookup. Page content never needs it. -->
+  <script>
+    window.RUJU_API = "https://ruju-zxb0.onrender.com";
+    window.RUJU_WORKER = window.RUJU_WORKER || "";
+  </script>
   <script src="./shop.js"></script>
 </body>
 </html>

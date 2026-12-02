@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "name": "Ruju Quran Player",
+  "description": "A calm Quran player for the home. Play the Quran, hear Adhan, and use Ustaz AI when you go Pro.",
+  "price_gmd": 4500,
+  "price_usd": 79,
+  "currency_gmd": "GMD",
+  "currency_usd": "USD",
+  "box_contents": ["Quran Player device", "USB cable", "Quick start guide"],
+  "media": [
+    {
+      "type": "image",
+      "url": "./images/device-placeholder.svg",
+      "alt": "Ruju Quran Player"
+    }
+  ],
+  "enabled": true,
+  "updated_at": "2026-12-02T00:00:00Z"
+}
