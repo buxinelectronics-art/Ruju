@@ -153,7 +153,7 @@
   <section id="tab-billing" hidden>
     <div class="box" id="payModeBox">
       <b>Payment mode</b>
-      <p class="hint">One switch for shop + app + Worker + webhooks + PayPal plan IDs. Saving publishes public catalogs to GitHub Pages.</p>
+      <p class="hint">One switch for shop + app + Worker + webhooks + PayPal plan IDs. Mode saves instantly; catalogs publish to GitHub in the background.</p>
       <div class="actions" style="margin:10px 0;gap:10px;flex-wrap:wrap">
         <button type="button" id="payModeTest" style="width:auto;background:#c4a35a;color:#24352f">Testing</button>
         <button type="button" id="payModeLive" style="width:auto;background:#b94a48;color:#fff">Live</button>
@@ -161,6 +161,15 @@
       <p id="payModeBadge" class="hint" style="font-weight:800"></p>
       <p id="payModeKeys" class="hint"></p>
       <p id="payModeMsg" class="hint"></p>
+      <p id="payPublishMsg" class="hint"></p>
+    </div>
+    <div class="box" id="paySetupCheck">
+      <b>Payment setup check</b>
+      <p class="hint">Green/red for the active mode only — values never shown.</p>
+      <div id="paySetupBody" class="hint">Open Billing to load…</div>
+      <div class="actions" style="margin-top:8px">
+        <button type="button" id="paySetupRefresh" style="width:auto">Refresh check</button>
+      </div>
     </div>
     <div class="box" id="payProviders"></div>
     <form id="paySettings" class="box">
@@ -2687,8 +2696,80 @@ function renderProviders(d) {
     provBox.appendChild(el("p", { class: "hint", text: "Public URL: " + providers.public_url }));
   }
 }
+function markLine(ok, label, extra) {
+  return (ok ? "● " : "○ ") + label + (extra ? " — " + extra : "") + (ok ? " ✓" : " ✗");
+}
+async function loadSetupCheck() {
+  const box = $("paySetupBody");
+  if (!box) return;
+  try {
+    const d = await call("/payments/setup-check");
+    const c = d.checks || {};
+    const mode = c.mode || "test";
+    const pub = c.last_github_publish || {};
+    const lines = [
+      "Active mode: " + mode,
+      markLine(c.paypal_client_id, "PayPal Client ID"),
+      markLine(c.paypal_secret, "PayPal secret"),
+      markLine(c.paypal_webhook_id, "PayPal webhook ID"),
+      markLine(c.paypal_plan_monthly_id, "PayPal plan monthly ID"),
+      markLine(c.paypal_plan_yearly_id, "PayPal plan yearly ID"),
+      markLine(c.modem_public_key, "Modem public key", c.modem_public_key_source || ""),
+      markLine(c.modem_secret, "Modem secret"),
+      markLine(c.modem_webhook_secret, "Modem webhook secret"),
+      markLine(c.worker_reachable, "Worker reachable", c.worker_base || ""),
+      markLine(c.database_reachable, "Database reachable"),
+      "Last GitHub publish: " + (pub.status || "idle") +
+        (pub.message ? " — " + pub.message : "") +
+        (pub.at ? " (" + pub.at + ")" : ""),
+    ];
+    if (c.schema_errors && c.schema_errors.length) {
+      lines.push("Schema notes: " + c.schema_errors.join("; "));
+    }
+    if (!c.pages_ready_for_buttons) {
+      lines.push("Pages buttons need: Client ID + both plan IDs (PayPal) and/or Modem public key — then publish catalogs.");
+    }
+    box.textContent = lines.join("\n");
+    box.style.whiteSpace = "pre-wrap";
+    box.className = "hint";
+  } catch (e) {
+    box.textContent = e.message || "Could not load setup check";
+    box.className = "hint err";
+  }
+}
+async function pollPublishStatus(maxTries) {
+  const msg = $("payPublishMsg");
+  if (!msg) return;
+  for (let i = 0; i < (maxTries || 24); i++) {
+    try {
+      const d = await call("/payments/publish-status");
+      const p = d.publish || {};
+      if (p.status === "running") {
+        msg.textContent = "Publishing to GitHub…";
+        msg.className = "hint";
+      } else if (p.status === "ok") {
+        msg.textContent = "Published to GitHub — " + (p.message || "");
+        msg.className = "hint ok";
+        return;
+      } else if (p.status === "error") {
+        msg.textContent = "GitHub publish failed — " + (p.message || "unknown error");
+        msg.className = "hint err";
+        return;
+      } else {
+        msg.textContent = "";
+        return;
+      }
+    } catch (_) {
+      /* keep polling */
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  msg.textContent = "Publish still running — refresh setup check in a moment.";
+  msg.className = "hint";
+}
 async function setPaymentMode(mode) {
   const msg = $("payModeMsg");
+  const pub = $("payPublishMsg");
   if (mode === "live") {
     const ok = confirm(
       "Switch to LIVE? Real money will be charged. Continue only if live keys, webhook IDs and PayPal live plan IDs are ready."
@@ -2697,14 +2778,22 @@ async function setPaymentMode(mode) {
   }
   msg.textContent = "Saving mode…";
   msg.className = "hint";
+  if (pub) { pub.textContent = ""; pub.className = "hint"; }
   try {
     const r = await call("/payments/mode", "POST", { mode });
     fillPaySettings(r.plans || {});
     fillPayMode(r.plans || {}, r.keys || {});
-    msg.textContent = r.note || ("Mode: " + mode);
+    const ms = r.elapsed_ms != null ? (" (" + r.elapsed_ms + " ms)") : "";
+    msg.textContent = "Saved" + ms + " — mode is " + (mode === "live" ? "Live" : "Testing");
     msg.className = "hint ok";
     setMsg(msg.textContent, true);
     paymentsCache = null;
+    if (pub) {
+      pub.textContent = "Publishing to GitHub…";
+      pub.className = "hint";
+    }
+    loadSetupCheck().catch(() => {});
+    pollPublishStatus(30).then(() => loadSetupCheck().catch(() => {}));
     await loadBilling();
   } catch (e) {
     msg.textContent = e.message || "Could not switch mode";
@@ -2714,6 +2803,7 @@ async function setPaymentMode(mode) {
 }
 $("payModeTest").onclick = () => run(async () => { await setPaymentMode("test"); });
 $("payModeLive").onclick = () => run(async () => { await setPaymentMode("live"); });
+if ($("paySetupRefresh")) $("paySetupRefresh").onclick = () => run(async () => { await loadSetupCheck(); });
 $("createPaypalPlans").onclick = () => run(async () => {
   const r = await call("/payments/create-paypal-plans", "POST", {
     force: $("pay_force_paypal_plans").checked,
@@ -2722,6 +2812,7 @@ $("createPaypalPlans").onclick = () => run(async () => {
   fillPaySettings(r.plans || {});
   setMsg(r.note || "PayPal plans ready.", true);
   paymentsCache = null;
+  pollPublishStatus(30).then(() => loadSetupCheck().catch(() => {}));
   await loadBilling();
 });
 function renderSubs(d) {
@@ -2839,6 +2930,7 @@ async function loadBilling() {
   const d = await fetchPaymentsData(true);
   renderProviders(d);
   fillPaySettings(d.plans || {});
+  await loadSetupCheck().catch(() => {});
 }
 async function loadSubscriptionsTab() {
   const d = await call("/subscribers");
@@ -2901,14 +2993,22 @@ $("paySettings").onsubmit = e => {
     paymentsCache = null;
     fillPaySettings(r.plans || body);
     const cat = $("catalogPublishMsg");
-    if (r.github && r.github.published) {
-      cat.textContent = r.github.message || "Published to GitHub";
-      cat.className = "hint ok";
-    } else if (r.github && r.github.error) {
-      cat.textContent = r.github.error;
-      cat.className = "hint err";
-    }
-    setMsg(r.note || "Payment settings saved.", !(r.github && r.github.error));
+    cat.textContent = "Saved. Publishing catalogs to GitHub…";
+    cat.className = "hint";
+    setMsg(r.note || "Payment settings saved.", true);
+    pollPublishStatus(30).then(() => {
+      call("/payments/publish-status").then((d) => {
+        const p = (d && d.publish) || {};
+        if (p.status === "ok") {
+          cat.textContent = p.message || "Published to GitHub";
+          cat.className = "hint ok";
+        } else if (p.status === "error") {
+          cat.textContent = p.message || "GitHub publish failed";
+          cat.className = "hint err";
+        }
+      }).catch(() => {});
+      loadSetupCheck().catch(() => {});
+    });
     await loadBilling();
   });
 };

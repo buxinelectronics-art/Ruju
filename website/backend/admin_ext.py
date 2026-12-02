@@ -4,7 +4,10 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -15,11 +18,56 @@ import db
 from user_app import extend_pro
 
 bp = Blueprint("admin_ext", __name__)
+log = logging.getLogger("ruju.admin_ext")
+
+# Last catalog publish result (in-memory; for Admin UI after background publish).
+_publish_lock = threading.Lock()
+_last_publish: dict = {
+    "status": "idle",  # idle | running | ok | error
+    "message": "",
+    "at": None,
+    "mode": "",
+}
 
 
 def _admin_ok():
     # Reuse header check done in app.before_request for /api/admin*
     return True
+
+
+def _set_publish(status: str, message: str = "", mode: str = "") -> None:
+    with _publish_lock:
+        _last_publish["status"] = status
+        _last_publish["message"] = (message or "")[:500]
+        _last_publish["at"] = datetime.now(timezone.utc).isoformat()
+        if mode:
+            _last_publish["mode"] = mode
+
+
+def _publish_catalogs_bg(reason: str = "admin") -> None:
+    """Publish Pages catalogs in a daemon thread — never block Admin responses."""
+    def _run():
+        _set_publish("running", f"Publishing ({reason})…", "")
+        try:
+            import pages_catalog as pc
+            plan = _attach_shop_media(db.plan_row())
+            mode = plan.get("payment_mode") or "test"
+            result = pc.publish_catalogs(plan)
+            msg = result.get("message") or "Published to GitHub"
+            detail = (
+                f"{msg} · mode={mode} · "
+                f"paypal_client={'yes' if result.get('paypal_client_id_published') else 'no'} · "
+                f"modem_pk={'yes' if result.get('modem_public_key_published') else 'no'} · "
+                f"plans={'yes' if result.get('paypal_plans_published') else 'no'}"
+            )
+            _set_publish("ok", detail, mode)
+            log.info("catalog publish ok reason=%s mode=%s", reason, mode)
+        except Exception as ex:
+            err = str(ex)[:400]
+            _set_publish("error", err, "")
+            log.error("catalog publish failed reason=%s err=%s", reason, err)
+
+    threading.Thread(target=_run, name="pages-catalog-publish", daemon=True).start()
 
 
 @bp.get("/api/admin/users")
@@ -282,63 +330,160 @@ def payments_settings():
             note = f"Prices saved, but PayPal plan sync failed: {ex}"
     db.audit("admin", "plan_settings", json.dumps({k: d.get(k) for k in d if k != "shop_description"})[:500])
 
-    github = {"published": False}
-    try:
-        import pages_catalog as pc
-        plan = _attach_shop_media(db.plan_row())
-        github = pc.publish_catalogs(plan)
-        github = {"published": True, "message": github.get("message") or "Published to GitHub", **github}
-        note = (note + " · " if note else "") + github["message"]
-    except Exception as ex:
-        github = {"published": False, "error": str(ex)}
-        note = (note + " · " if note else "") + f"Saved to database, but GitHub publish failed: {ex}"
-
+    note = (note + " · " if note else "") + "Saved. Publishing catalogs to GitHub in the background…"
+    _publish_catalogs_bg("payments_settings")
     return jsonify(
-        ok=True, plans=db.plan_row(), note=note, github=github,
+        ok=True, plans=db.plan_row(), note=note,
+        github={"published": False, "status": "running", "message": "Publishing in background"},
         keys=billing.provider_status().get("keys"),
+        publish=_last_publish_snapshot(),
     )
+
+
+def _last_publish_snapshot() -> dict:
+    with _publish_lock:
+        return dict(_last_publish)
 
 
 @bp.post("/api/admin/payments/mode")
 def payments_set_mode():
-    """Switch Testing / Live. Live refuses if any required live key/plan is missing."""
+    """Switch Testing / Live. Saves DB first (<2s); GitHub publish runs in background."""
+    t0 = time.time()
     d = request.get_json(silent=True) or {}
     want = str(d.get("mode") or "").strip().lower()
+    # print so Render always shows the hit even if logging config is quiet
+    print(f"[payments_mode] request mode={want} ip={request.remote_addr}", flush=True)
+    log.info("payments_mode request mode=%s ip=%s", want, request.remote_addr)
     if want not in ("test", "live"):
+        log.info("payments_mode rejected invalid_mode=%s", want)
         return jsonify(error="mode must be test or live"), 400
-    plan = db.plan_row()
+
+    schema = db.ensure_payment_schema()
+    if not schema.get("ok") and schema.get("errors"):
+        # Still try UPDATE — column may already exist from a partial apply.
+        log.warning("payments_mode schema warnings: %s", "; ".join(schema["errors"])[:300])
+
+    try:
+        plan = db.plan_row()
+    except db.DatabaseUnavailable as ex:
+        log.error("payments_mode plan_row failed: %s", str(ex))
+        return jsonify(error=str(ex)), 503
+
     if want == "live":
         from billing import mode as paymode
         ready = paymode.live_readiness(plan)
         if not ready["ok"]:
+            log.info("payments_mode live blocked missing=%s", ",".join(ready["missing"])[:300])
             return jsonify(
                 ok=False,
                 error="Cannot switch to Live — missing: " + "; ".join(ready["missing"]),
                 missing=ready["missing"],
             ), 400
-    db.execute(
-        "UPDATE plan_settings SET payment_mode=%s, updated_at=NOW() WHERE id=1",
-        (want,),
-    )
-    db.audit("admin", "payment_mode", want)
-    github = {"published": False}
-    note = f"Mode set to {'Live' if want == 'live' else 'Testing'}"
+
     try:
-        import pages_catalog as pc
-        plan = _attach_shop_media(db.plan_row())
-        github = pc.publish_catalogs(plan)
-        github = {"published": True, "message": github.get("message") or "Published to GitHub", **github}
-        note = note + " · " + github["message"]
-    except Exception as ex:
-        github = {"published": False, "error": str(ex)}
-        note = note + f" · Saved mode, but GitHub publish failed: {ex}"
-    return jsonify(ok=True, mode=want, plans=db.plan_row(), note=note, github=github,
-                   keys=billing.provider_status().get("keys"))
+        db.execute(
+            "UPDATE plan_settings SET payment_mode=%s, updated_at=NOW() WHERE id=1",
+            (want,),
+            step="set_payment_mode",
+        )
+    except db.DatabaseUnavailable as ex:
+        # One more schema pass then retry once.
+        db.ensure_payment_schema()
+        try:
+            db.execute(
+                "UPDATE plan_settings SET payment_mode=%s, updated_at=NOW() WHERE id=1",
+                (want,),
+                step="set_payment_mode_retry",
+            )
+        except db.DatabaseUnavailable as ex2:
+            log.error("payments_mode update failed: %s", str(ex2))
+            return jsonify(error=str(ex2)), 503
+
+    db.audit("admin", "payment_mode", want)
+    note = f"Saved — mode is now {'Live' if want == 'live' else 'Testing'}. Publishing to GitHub…"
+    _publish_catalogs_bg(f"mode:{want}")
+    elapsed_ms = int((time.time() - t0) * 1000)
+    print(f"[payments_mode] saved mode={want} elapsed_ms={elapsed_ms}", flush=True)
+    log.info("payments_mode saved mode=%s elapsed_ms=%s", want, elapsed_ms)
+    return jsonify(
+        ok=True,
+        mode=want,
+        plans=db.plan_row(),
+        note=note,
+        github={"published": False, "status": "running", "message": "Publishing in background"},
+        keys=billing.provider_status().get("keys"),
+        publish=_last_publish_snapshot(),
+        elapsed_ms=elapsed_ms,
+    )
+
+
+@bp.get("/api/admin/payments/publish-status")
+def payments_publish_status():
+    return jsonify(ok=True, publish=_last_publish_snapshot())
+
+
+@bp.get("/api/admin/payments/setup-check")
+def payments_setup_check():
+    """Admin-only checklist: green/red present flags — never secret values."""
+    from billing import mode as paymode
+    import urllib.request
+
+    schema = db.ensure_payment_schema()
+    plan = db.plan_row()
+    mode = plan.get("payment_mode") or paymode.payment_mode()
+    keys = paymode.admin_key_status()
+    worker = paymode.worker_base()
+    worker_ok = False
+    try:
+        req = urllib.request.Request(worker.rstrip("/") + "/health", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            worker_ok = 200 <= getattr(resp, "status", 200) < 300
+    except Exception:
+        worker_ok = False
+
+    db_ok = False
+    try:
+        db.execute("SELECT 1", fetch="one", step="setup_check_ping")
+        db_ok = True
+    except Exception:
+        db_ok = False
+
+    if mode == "live":
+        plan_m = bool(plan.get("paypal_live_plan_monthly_id"))
+        plan_y = bool(plan.get("paypal_live_plan_yearly_id"))
+    else:
+        plan_m = bool(plan.get("paypal_sandbox_plan_monthly_id") or plan.get("paypal_plan_monthly_id"))
+        plan_y = bool(plan.get("paypal_sandbox_plan_yearly_id") or plan.get("paypal_plan_yearly_id"))
+
+    checks = {
+        "mode": mode,
+        "paypal_client_id": bool(keys.get("paypal_client_id_present")),
+        "paypal_secret": bool(keys.get("paypal_secret_present")),
+        "paypal_webhook_id": bool(keys.get("paypal_webhook_id_present")),
+        "paypal_plan_monthly_id": plan_m,
+        "paypal_plan_yearly_id": plan_y,
+        "modem_public_key": bool(keys.get("modem_public_key_present")),
+        "modem_public_key_source": keys.get("modem_public_key_source") or "",
+        "modem_secret": bool(keys.get("modem_secret_present")),
+        "modem_webhook_secret": bool(keys.get("modem_webhook_secret_present")),
+        "worker_reachable": worker_ok,
+        "worker_base": worker,
+        "database_reachable": db_ok,
+        "schema_ok": bool(schema.get("ok")),
+        "schema_errors": schema.get("errors") or [],
+        "last_github_publish": _last_publish_snapshot(),
+        "pages_ready_for_buttons": bool(
+            (keys.get("paypal_client_id_present") and plan_m and plan_y)
+            or keys.get("modem_public_key_present")
+        ),
+    }
+    return jsonify(ok=True, checks=checks, keys=keys, plans=plan)
 
 
 @bp.post("/api/admin/payments/create-paypal-plans")
 def payments_create_paypal_plans():
     """Create (or recreate) monthly/yearly PayPal plans for the active mode."""
+    db.ensure_payment_schema()
     plan = db.plan_row()
     mode = billing.payment_mode()
     from billing import paypal as pp
@@ -346,7 +491,6 @@ def payments_create_paypal_plans():
         plan.get("paypal_live_product_id") if mode == "live"
         else plan.get("paypal_sandbox_product_id")
     ) or plan.get("paypal_product_id") or ""
-    # Reuse existing plans if both IDs already present and caller did not force.
     d = request.get_json(silent=True) or {}
     force = bool(d.get("force"))
     if mode == "live":
@@ -378,40 +522,30 @@ def payments_create_paypal_plans():
         return jsonify(ok=False, error=str(ex)), 502
     note = (
         f"Created PayPal {mode} monthly and yearly plans. "
-        "Existing subscribers stay on their old plan until they cancel and subscribe again."
+        "Existing subscribers stay on their old plan until they cancel and subscribe again. "
+        "Publishing catalogs in the background…"
     )
-    github = {"published": False}
-    try:
-        import pages_catalog as pc
-        plan = _attach_shop_media(db.plan_row())
-        github = pc.publish_catalogs(plan)
-        github = {"published": True, "message": github.get("message") or "Published to GitHub", **github}
-        note = note + " · " + github["message"]
-    except Exception as ex:
-        github = {"published": False, "error": str(ex)}
-        note = note + f" · Plans saved, GitHub publish failed: {ex}"
-    return jsonify(ok=True, reused=False, plans=db.plan_row(), note=note, github=github)
+    _publish_catalogs_bg(f"create_paypal_plans:{mode}")
+    return jsonify(
+        ok=True, reused=False, plans=db.plan_row(), note=note,
+        github={"status": "running"}, publish=_last_publish_snapshot(),
+    )
 
 
 @bp.post("/api/admin/catalog/publish")
 def catalog_publish():
-    """Publish shop/product.json + app/plans.json to GitHub Pages only."""
+    """Publish shop/product.json + app/plans.json to GitHub Pages (waits — explicit button)."""
     try:
         import pages_catalog as pc
-        plan = db.plan_row()
-        media_row = db.execute(
-            "SELECT shop_media_json, shop_box_contents_json FROM plan_settings WHERE id=1",
-            fetch="one",
-        )
-        if media_row:
-            if media_row[0]:
-                plan["shop_media"] = json.loads(media_row[0])
-            if media_row[1]:
-                plan["shop_box_contents"] = json.loads(media_row[1])
+        db.ensure_payment_schema()
+        plan = _attach_shop_media(db.plan_row())
         result = pc.publish_catalogs(plan)
-        return jsonify(ok=True, message=result.get("message") or "Published to GitHub", **result)
+        msg = result.get("message") or "Published to GitHub"
+        _set_publish("ok", msg, plan.get("payment_mode") or "")
+        return jsonify(ok=True, message=msg, **result, publish=_last_publish_snapshot())
     except Exception as ex:
-        return jsonify(ok=False, error=str(ex)), 502
+        _set_publish("error", str(ex)[:400], "")
+        return jsonify(ok=False, error=str(ex), publish=_last_publish_snapshot()), 502
 
 
 @bp.get("/api/admin/shop/orders")

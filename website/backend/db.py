@@ -22,23 +22,65 @@ class DatabaseUnavailable(Exception):
         super().__init__(message)
 
 
-def _safe_db_log(ex: BaseException) -> None:
-    """Log a redacted DB error (no DATABASE_URL, password, host, or IP)."""
-    import logging
+def _redact_db_text(msg: str) -> str:
     import re
 
-    msg = str(ex) or type(ex).__name__
+    msg = str(msg or "")
     msg = re.sub(r"postgres(?:ql)?://[^\s\"']+", "[redacted]", msg, flags=re.I)
     msg = re.sub(r"password=[^\s\"']+", "password=[redacted]", msg, flags=re.I)
     msg = re.sub(r"ep-[a-z0-9.-]+", "[db-host]", msg, flags=re.I)
     msg = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[ip]", msg)
     msg = re.sub(r"[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){4,}", "[addr]", msg, flags=re.I)
-    # Neon pooler wording is enough to diagnose without leaking endpoints
     if "statement_timeout" in msg:
-        msg = "unsupported startup parameter (use connect without options on Neon pooler)"
-    elif "Network is unreachable" in msg and "unsupported startup parameter" not in msg:
-        msg = "network unreachable (often secondary to a bad startup parameter)"
-    logging.getLogger("ruju.db").error("database error: %s", msg[:400])
+        return "unsupported startup parameter (use connect without options on Neon pooler)"
+    if "Network is unreachable" in msg:
+        return "network unreachable (often secondary to a bad startup parameter)"
+    return msg[:400]
+
+
+def _safe_db_log(ex: BaseException, step: str = "") -> None:
+    """Log a redacted DB error (no DATABASE_URL, password, host, or IP)."""
+    import logging
+
+    msg = _redact_db_text(str(ex) or type(ex).__name__)
+    prefix = f"[{step}] " if step else ""
+    logging.getLogger("ruju.db").error("database error: %s%s", prefix, msg)
+
+
+def _client_db_message(ex: BaseException, step: str) -> str:
+    """Safe, specific Admin-facing message. Generic phrase only for true connect failures."""
+    raw = (str(ex) or type(ex).__name__).lower()
+    step = (step or "query").replace("_", " ")
+    if any(x in raw for x in ("could not connect", "connection refused", "timeout expired",
+                               "server closed the connection", "network unreachable",
+                               "name or service not known", "ssl connection")):
+        return "Database unavailable, try again"
+    if "does not exist" in raw and "column" in raw:
+        return f"Database schema missing a column during {step} — migration may still be running; wait and retry"
+    if "does not exist" in raw and "relation" in raw:
+        return f"Database table missing during {step} — migration may still be running; wait and retry"
+    safe = _redact_db_text(str(ex) or type(ex).__name__)
+    return f"Database error during {step}: {safe}"
+
+
+# Additive payment/billing columns — safe to run many times.
+_PAYMENT_SCHEMA_STMTS = (
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS payment_mode TEXT NOT NULL DEFAULT 'test'",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_sandbox_product_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_sandbox_plan_monthly_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_sandbox_plan_yearly_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_live_product_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_live_plan_monthly_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_live_plan_yearly_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_media_json TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_box_contents_json TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS pro_mode TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE payments ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
+    "ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
+    "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
+    "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT ''",
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS store (
@@ -380,8 +422,8 @@ def connect() -> Iterator[Any]:
     try:
         conn = psycopg.connect(DATABASE_URL, connect_timeout=10)
     except Exception as ex:
-        _safe_db_log(ex)
-        raise DatabaseUnavailable() from None
+        _safe_db_log(ex, "connect")
+        raise DatabaseUnavailable("Database unavailable, try again") from None
     try:
         with conn:
             yield conn
@@ -392,9 +434,9 @@ def connect() -> Iterator[Any]:
         raise
 
 
-def execute(sql: str, args: tuple = (), fetch: str | None = None):
+def execute(sql: str, args: tuple = (), fetch: str | None = None, step: str = "query"):
     if not DATABASE_URL:
-        raise DatabaseUnavailable()
+        raise DatabaseUnavailable("Database unavailable, try again")
     try:
         with connect() as conn:
             cur = conn.execute(sql, args)
@@ -406,8 +448,68 @@ def execute(sql: str, args: tuple = (), fetch: str | None = None):
     except DatabaseUnavailable:
         raise
     except Exception as ex:
-        _safe_db_log(ex)
-        raise DatabaseUnavailable() from None
+        _safe_db_log(ex, step)
+        raise DatabaseUnavailable(_client_db_message(ex, step)) from None
+
+
+def ensure_payment_schema() -> dict[str, Any]:
+    """Add payment_mode / plan-ID columns if missing. Safe to run many times. Never deletes data."""
+    import logging
+    log = logging.getLogger("ruju.db")
+    out: dict[str, Any] = {"ok": True, "applied": 0, "errors": []}
+    if not DATABASE_URL:
+        out["ok"] = False
+        out["errors"].append("DATABASE_URL not set")
+        return out
+    try:
+        with connect() as conn:
+            # Ensure shop_orders exists before ALTER … ADD mode on it.
+            try:
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS shop_orders (
+                      id TEXT PRIMARY KEY,
+                      customer_name TEXT NOT NULL,
+                      customer_phone TEXT NOT NULL DEFAULT '',
+                      customer_address TEXT NOT NULL DEFAULT '',
+                      quantity INT NOT NULL DEFAULT 1,
+                      provider TEXT NOT NULL,
+                      amount NUMERIC(12,2) NOT NULL,
+                      currency TEXT NOT NULL,
+                      status TEXT NOT NULL DEFAULT 'pending',
+                      fulfillment TEXT NOT NULL DEFAULT 'new',
+                      provider_ref TEXT,
+                      metadata_json TEXT NOT NULL DEFAULT '{}',
+                      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )"""
+                )
+            except Exception as ex:
+                _safe_db_log(ex, "ensure_payment:create_shop_orders")
+                out["ok"] = False
+                out["errors"].append(_client_db_message(ex, "create_shop_orders"))
+            for stmt in _PAYMENT_SCHEMA_STMTS:
+                short = (
+                    stmt.split("ADD COLUMN IF NOT EXISTS")[-1].strip()[:60]
+                    if "ADD COLUMN" in stmt
+                    else stmt[:60]
+                )
+                try:
+                    conn.execute(stmt)
+                    out["applied"] += 1
+                except Exception as ex:
+                    # Missing table on a brand-new partial DB: log and continue.
+                    _safe_db_log(ex, f"ensure_payment:{short}")
+                    out["ok"] = False
+                    out["errors"].append(_client_db_message(ex, short))
+        log.info("ensure_payment_schema applied=%s ok=%s", out["applied"], out["ok"])
+    except DatabaseUnavailable as ex:
+        out["ok"] = False
+        out["errors"].append(str(ex))
+    except Exception as ex:
+        _safe_db_log(ex, "ensure_payment_schema")
+        out["ok"] = False
+        out["errors"].append(_client_db_message(ex, "ensure_payment_schema"))
+    return out
 
 
 def executemany_script(script: str):
@@ -456,21 +558,7 @@ def migrate(existing_store: dict | None = None) -> None:
                     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_price_gmd NUMERIC(12,2) NOT NULL DEFAULT 4500",
                     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_price_usd NUMERIC(12,2) NOT NULL DEFAULT 79",
                     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_enabled BOOLEAN NOT NULL DEFAULT TRUE",
-                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_media_json TEXT NOT NULL DEFAULT '[]'",
-                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_box_contents_json TEXT NOT NULL DEFAULT '[]'",
-                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS payment_mode TEXT NOT NULL DEFAULT 'test'",
-                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_sandbox_product_id TEXT NOT NULL DEFAULT ''",
-                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_sandbox_plan_monthly_id TEXT NOT NULL DEFAULT ''",
-                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_sandbox_plan_yearly_id TEXT NOT NULL DEFAULT ''",
-                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_live_product_id TEXT NOT NULL DEFAULT ''",
-                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_live_plan_monthly_id TEXT NOT NULL DEFAULT ''",
-                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_live_plan_yearly_id TEXT NOT NULL DEFAULT ''",
-                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS pro_mode TEXT NOT NULL DEFAULT ''",
-                    "ALTER TABLE payments ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
-                    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
-                    "ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
-                    "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
-                    "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT ''",
+                    # Create shop_orders before payment ALTERs that add mode on it.
                     """CREATE TABLE IF NOT EXISTS shop_orders (
                       id TEXT PRIMARY KEY,
                       customer_name TEXT NOT NULL,
@@ -487,11 +575,12 @@ def migrate(existing_store: dict | None = None) -> None:
                       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )""",
+                    *_PAYMENT_SCHEMA_STMTS,
                 ):
                     try:
                         conn.execute(stmt)
                     except Exception as col_ex:
-                        _safe_db_log(col_ex)
+                        _safe_db_log(col_ex, "migrate_alter")
                 for stmt in (
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_sticker_hash "
                     "ON devices_meta (sticker_code_hash) WHERE sticker_code_hash <> ''",
@@ -592,13 +681,14 @@ def migrate(existing_store: dict | None = None) -> None:
                             pass
             _migrated = True
             log.info("database migrate OK")
-        except DatabaseUnavailable:
-            log.error("database migrate FAILED: Database unavailable, try again")
-            raise
+        except DatabaseUnavailable as ex:
+            # Do not permanently block the app — next request can retry ensure_payment_schema.
+            log.error("database migrate FAILED (connect): %s", str(ex))
+            _migrated = False
         except Exception as ex:
-            _safe_db_log(ex)
-            log.error("database migrate FAILED")
-            raise DatabaseUnavailable() from None
+            _safe_db_log(ex, "migrate")
+            log.error("database migrate FAILED: %s", _redact_db_text(str(ex)))
+            _migrated = False
 
 
 def _hash(value: str) -> str:
@@ -666,28 +756,55 @@ def audit(actor: str, action: str, detail: str = "") -> None:
 
 
 def plan_row() -> dict[str, Any]:
-    row = execute(
-        """SELECT business_country, trial_days, modem_monthly_gmd, modem_yearly_gmd,
-                  paypal_monthly_usd, paypal_yearly_usd, pro_features_json, ai_daily_limit,
-                  paypal_plan_monthly_id, paypal_plan_yearly_id,
-                  COALESCE(grace_days, 3), COALESCE(modem_enabled, TRUE), COALESCE(paypal_enabled, TRUE),
-                  COALESCE(paypal_product_id, ''),
-                  COALESCE(shop_name, 'Ruju Quran Player'),
-                  COALESCE(shop_description, ''),
-                  COALESCE(shop_price_gmd, 4500), COALESCE(shop_price_usd, 79),
-                  COALESCE(shop_enabled, TRUE),
-                  COALESCE(shop_media_json, '[]'),
-                  COALESCE(shop_box_contents_json, '[]'),
-                  COALESCE(payment_mode, 'test'),
-                  COALESCE(paypal_sandbox_product_id, ''),
-                  COALESCE(paypal_sandbox_plan_monthly_id, ''),
-                  COALESCE(paypal_sandbox_plan_yearly_id, ''),
-                  COALESCE(paypal_live_product_id, ''),
-                  COALESCE(paypal_live_plan_monthly_id, ''),
-                  COALESCE(paypal_live_plan_yearly_id, '')
-           FROM plan_settings WHERE id=1""",
-        fetch="one",
-    )
+    # Ensure new payment columns exist (idempotent). Ignore soft failures and fall back.
+    try:
+        ensure_payment_schema()
+    except Exception:
+        pass
+    row = None
+    try:
+        row = execute(
+            """SELECT business_country, trial_days, modem_monthly_gmd, modem_yearly_gmd,
+                      paypal_monthly_usd, paypal_yearly_usd, pro_features_json, ai_daily_limit,
+                      paypal_plan_monthly_id, paypal_plan_yearly_id,
+                      COALESCE(grace_days, 3), COALESCE(modem_enabled, TRUE), COALESCE(paypal_enabled, TRUE),
+                      COALESCE(paypal_product_id, ''),
+                      COALESCE(shop_name, 'Ruju Quran Player'),
+                      COALESCE(shop_description, ''),
+                      COALESCE(shop_price_gmd, 4500), COALESCE(shop_price_usd, 79),
+                      COALESCE(shop_enabled, TRUE),
+                      COALESCE(shop_media_json, '[]'),
+                      COALESCE(shop_box_contents_json, '[]'),
+                      COALESCE(payment_mode, 'test'),
+                      COALESCE(paypal_sandbox_product_id, ''),
+                      COALESCE(paypal_sandbox_plan_monthly_id, ''),
+                      COALESCE(paypal_sandbox_plan_yearly_id, ''),
+                      COALESCE(paypal_live_product_id, ''),
+                      COALESCE(paypal_live_plan_monthly_id, ''),
+                      COALESCE(paypal_live_plan_yearly_id, '')
+               FROM plan_settings WHERE id=1""",
+            fetch="one",
+            step="plan_row",
+        )
+    except DatabaseUnavailable:
+        # Older schema / mid-migration — read legacy columns only.
+        row = execute(
+            """SELECT business_country, trial_days, modem_monthly_gmd, modem_yearly_gmd,
+                      paypal_monthly_usd, paypal_yearly_usd, pro_features_json, ai_daily_limit,
+                      paypal_plan_monthly_id, paypal_plan_yearly_id,
+                      COALESCE(grace_days, 3), COALESCE(modem_enabled, TRUE), COALESCE(paypal_enabled, TRUE),
+                      COALESCE(paypal_product_id, ''),
+                      COALESCE(shop_name, 'Ruju Quran Player'),
+                      COALESCE(shop_description, ''),
+                      COALESCE(shop_price_gmd, 4500), COALESCE(shop_price_usd, 79),
+                      COALESCE(shop_enabled, TRUE)
+               FROM plan_settings WHERE id=1""",
+            fetch="one",
+            step="plan_row_legacy",
+        )
+        if row:
+            # Pad to new shape with defaults
+            row = tuple(row) + ("[]", "[]", "test", "", "", "", "", "", "")
     defaults = {
         "business_country": "GM",
         "trial_days": 7,

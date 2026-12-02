@@ -4,7 +4,18 @@ Always-on PayPal + Modem Pay webhooks and Pro / shop order status. Reads active 
 
 ## Secrets (must be Cloudflare Secrets — not plain Variables)
 
-Delete these if they exist as plain Variables, then recreate as Secrets:
+**If you currently have these as plain Variables, delete them in the dashboard, then recreate as Secrets:**
+
+| Delete (plain Variable) | Recreate as Secret |
+| --- | --- |
+| `DATABASE_URL` | `DATABASE_URL` |
+| `MODEM_WEBHOOK_SECRET` | `MODEM_WEBHOOK_SECRET` (live) |
+| `PAYPAL_LIVE_CLIENT_ID` | `PAYPAL_LIVE_CLIENT_ID` |
+| `PAYPAL_LIVE_SECRET` | `PAYPAL_LIVE_SECRET` |
+| `PAYPAL_WEBHOOK_ID` | `PAYPAL_LIVE_WEBHOOK_ID` (preferred name) |
+| `PAYMENT_MODE` | *(do not recreate — mode comes from Neon)* |
+
+Also create these Secrets if missing (test + live dual-key):
 
 ```bash
 cd website/workers/payments
@@ -31,7 +42,7 @@ npx wrangler secret put PAYPAL_LIVE_WEBHOOK_ID
 | `PAYPAL_LIVE_SECRET` | Live secret |
 | `PAYPAL_LIVE_WEBHOOK_ID` | Live webhook ID |
 
-Plain vars allowed in `wrangler.toml` only: `CORS_ORIGINS`.
+Plain vars allowed in `wrangler.toml` / dashboard Variables only: `CORS_ORIGINS`.
 
 Deploy:
 

@@ -1251,7 +1251,7 @@
     const plans = state.plans || {};
     const pk = plans.modem_public_key || "";
     const base = plans.modem_checkout_base || "https://test.checkout.modempay.com/api/pay";
-    if (!pk) throw new Error("Modem Pay is coming soon");
+    if (!pk) throw new Error("Modem Pay is not available yet. Please try again later.");
     const amount = Number(period === "yearly" ? plans.modem_yearly_gmd : plans.modem_monthly_gmd);
     if (!(amount > 0)) throw new Error("Price not ready");
     const ref = newPayRef();
@@ -1299,7 +1299,7 @@
       ? plans.paypal_plan_yearly_id
       : plans.paypal_plan_monthly_id;
     if (!clientId || !planId) {
-      throw new Error("PayPal subscribe is coming soon");
+      throw new Error("PayPal is not available yet. Please try again later.");
     }
     await loadScriptOnce(
       `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(clientId)}&vault=true&intent=subscription`,
@@ -1419,7 +1419,7 @@
           </select></div>` : `<input type="hidden" id="sub-pid" value="${esc(pid)}">`}
         ${!state.user ? `<p class="lead">Sign in to subscribe for a linked device.</p>
           <button type="button" class="btn btn-primary" id="sub-login">Sign in</button>` : ""}
-        ${state.user && !modemOk && !paypalOk ? `<p class="lead">Coming soon — payments are being prepared.</p>` : ""}
+        ${state.user && !modemOk && !paypalOk ? `<p class="lead">Payments are being prepared for this mode. Please check back shortly.</p>` : ""}
         ${state.user && paypalOk ? `<div id="paypal-sub-slot" class="paypal-slot"></div>
           <p class="lead" style="font-size:0.82rem;margin-top:4px">Automatic renewal every period.</p>` : ""}
         ${state.user && modemOk ? `<button type="button" class="btn btn-gold btn-pay" id="pay-modem">Pay with Modem Pay</button>
@@ -1475,7 +1475,7 @@
       };
       if (ensurePid()) {
         mountPaypalSubscribe("paypal-sub-slot", chosenPid(), period).catch((err) => {
-          toast(err.message || "PayPal coming soon", "warn");
+          toast(err.message || "PayPal is not available yet", "warn");
         });
       }
     }

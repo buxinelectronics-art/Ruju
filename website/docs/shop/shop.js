@@ -260,7 +260,7 @@
     const pk = (plans && plans.modem_public_key) || "";
     const base = (plans && plans.modem_checkout_base) || "https://test.checkout.modempay.com/api/pay";
     if (!(plans && plans.modem_enabled !== false) || !pk) {
-      throw new Error("Modem Pay is coming soon");
+      throw new Error("Modem Pay is not available yet. Please try again later.");
     }
     const qty = Math.max(1, Number($("qty").value || 1));
     const unit = Number(product.price_gmd || 0);
@@ -319,20 +319,22 @@
     const modemOk = plans && plans.modem_enabled !== false && !!(plans.modem_public_key || "").trim();
     $("pay-modem").classList.toggle("hidden", !modemOk);
     const reasons = [];
+    const mode = (plans && plans.mode) || "test";
     if (plans && plans.paypal_enabled !== false && !(plans.paypal_client_id || "").trim()) {
-      reasons.push("PayPal Client ID not published yet");
+      reasons.push("PayPal Client ID (" + mode + ")");
     }
     if (plans && plans.modem_enabled !== false && !(plans.modem_public_key || "").trim()) {
-      reasons.push("Modem public key not published yet");
+      reasons.push("Modem public key (" + mode + ")");
     }
     if (!paypalOk && !modemOk) {
       $("pay-coming").style.display = "block";
-      $("pay-coming").textContent = "Payments coming soon. Product details above are ready.";
+      $("pay-coming").textContent =
+        "Checkout is almost ready. Please check back shortly — product details above are correct.";
     } else {
       $("pay-coming").style.display = "none";
     }
-    // Admin-facing hint only in console — customers see friendly copy above.
-    if (reasons.length) console.info("[Ruju shop Admin]", reasons.join("; "));
+    // Admin console: exact missing public fields (never secrets).
+    if (reasons.length) console.info("[Ruju shop Admin] Missing in plans.json:", reasons.join("; "));
   }
 
   $("buy-now").addEventListener("click", () => {
