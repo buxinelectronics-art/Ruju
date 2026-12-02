@@ -10,17 +10,17 @@
   ],
   "modem_enabled": true,
   "paypal_enabled": true,
-  "modem_monthly_gmd": 150,
-  "modem_yearly_gmd": 1500,
+  "modem_monthly_gmd": 150.0,
+  "modem_yearly_gmd": 1500.0,
   "paypal_monthly_usd": 4.99,
   "paypal_yearly_usd": 49.99,
   "paypal_client_id": "AYPKcKQTqcEapfoCvwWuKv03Kw9FEuiIbUN4QvWsMI4bSLBw4DEGj0W15IVuzUy5L6K2OgmfAtyikT6b",
   "paypal_plan_monthly_id": "P-2R627242PG222542ANMH2L4Q",
   "paypal_plan_yearly_id": "P-9PF5490837757973RNMH2L5A",
-  "modem_public_key": "",
+  "modem_public_key": "pk_test_SOVcYwTKGDdnR2yKUReaQYYhv0l2t7nyZaK2SiBj",
   "modem_checkout_base": "https://test.checkout.modempay.com/api/pay",
   "worker_base": "https://ruju.buxinelectronics.workers.dev",
   "grace_days": 3,
   "modem_renewal_mode": "manual_period",
-  "updated_at": "2026-12-02T05:59:18Z"
+  "updated_at": "2026-12-02T06:13:46Z"
 }
