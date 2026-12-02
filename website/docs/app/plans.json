@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "mode": "live",
+  "mode": "test",
   "title": "Go Pro",
   "subtitle": "Unlock AI on your player",
   "benefits": [
@@ -14,13 +14,13 @@
   "modem_yearly_gmd": 1500,
   "paypal_monthly_usd": 4.99,
   "paypal_yearly_usd": 49.99,
-  "paypal_client_id": "BAAEjsYsAKGnWmbjOQb084M9oXS7GgOk4QYPmFEZrBQmrU6Mkz4k0ea2MXfU4amWJaGmHIBDW-fg6Qt8u0",
-  "paypal_plan_monthly_id": "P-4GD43259AS914243FNMH3IVI",
-  "paypal_plan_yearly_id": "P-41D91636E4810470UNMH3IVQ",
-  "modem_public_key": "pk_live_6c33af1414024360835025e2d195a9ea7687e5fa1275c012ea33f5bb21a60019",
-  "modem_checkout_base": "https://checkout.modempay.com/api/pay",
+  "paypal_client_id": "AYPKcKQTqcEapfoCvwWuKv03Kw9FEuiIbUN4QvWsMI4bSLBw4DEGj0W15IVuzUy5L6K2OgmfAtyikT6b",
+  "paypal_plan_monthly_id": "P-2R627242PG222542ANMH2L4Q",
+  "paypal_plan_yearly_id": "P-9PF5490837757973RNMH2L5A",
+  "modem_public_key": "",
+  "modem_checkout_base": "https://test.checkout.modempay.com/api/pay",
   "worker_base": "https://ruju.buxinelectronics.workers.dev",
   "grace_days": 3,
   "modem_renewal_mode": "manual_period",
-  "updated_at": "2026-12-02T16:17:58Z"
+  "updated_at": "2026-12-02T16:47:50Z"
 }
