@@ -45,7 +45,10 @@ def paypal_secret(mode: str | None = None) -> str:
 def paypal_webhook_id(mode: str | None = None) -> str:
     m = mode or payment_mode()
     if m == "live":
-        return (os.getenv("PAYPAL_LIVE_WEBHOOK_ID") or "").strip()
+        return (
+            (os.getenv("PAYPAL_LIVE_WEBHOOK_ID") or "").strip()
+            or (os.getenv("PAYPAL_WEBHOOK_ID") or "").strip()
+        )
     return (os.getenv("PAYPAL_SANDBOX_WEBHOOK_ID") or "").strip()
 
 
@@ -122,8 +125,11 @@ def live_readiness(plan: dict[str, Any] | None = None) -> dict[str, Any]:
         missing.append("PAYPAL_LIVE_CLIENT_ID")
     if not (os.getenv("PAYPAL_LIVE_SECRET") or "").strip():
         missing.append("PAYPAL_LIVE_SECRET")
-    if not (os.getenv("PAYPAL_LIVE_WEBHOOK_ID") or "").strip():
-        missing.append("PAYPAL_LIVE_WEBHOOK_ID")
+    if not (
+        (os.getenv("PAYPAL_LIVE_WEBHOOK_ID") or "").strip()
+        or (os.getenv("PAYPAL_WEBHOOK_ID") or "").strip()
+    ):
+        missing.append("PAYPAL_LIVE_WEBHOOK_ID (or PAYPAL_WEBHOOK_ID)")
     if not (os.getenv("MODEM_LIVE_SECRET") or "").strip():
         missing.append("MODEM_LIVE_SECRET")
     if not (os.getenv("MODEM_WEBHOOK_SECRET") or "").strip():

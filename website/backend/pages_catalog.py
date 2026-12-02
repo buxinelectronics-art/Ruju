@@ -91,6 +91,23 @@ def publish_catalogs(plan: dict[str, Any]) -> dict[str, str]:
         raise RuntimeError("Set GITHUB_TOKEN, GITHUB_REPO and GITHUB_BRANCH on Render")
     shop = build_shop_product(plan)
     plans = build_plans_catalog(plan)
+    # Do not wipe public values already on Pages if this host is missing env keys.
+    try:
+        existing = gh.get_file_bytes("website/docs/app/plans.json")
+        if existing:
+            old = json.loads(existing.decode("utf-8"))
+            for key in (
+                "paypal_client_id",
+                "modem_public_key",
+                "paypal_plan_monthly_id",
+                "paypal_plan_yearly_id",
+                "modem_checkout_base",
+                "worker_base",
+            ):
+                if not (plans.get(key) or "").strip() and (old.get(key) or "").strip():
+                    plans[key] = old[key]
+    except Exception:
+        pass
     files = {
         "website/docs/shop/product.json": _dumps(shop),
         "website/docs/app/plans.json": _dumps(plans),
