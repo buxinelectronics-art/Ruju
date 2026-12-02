@@ -4,6 +4,8 @@ Always-on PayPal + Modem Pay webhooks and Pro / shop order status. Reads active 
 
 ## Secrets (must be Cloudflare Secrets — not plain Variables)
 
+Admin **Testing / Live** calls `POST /payments/mode` on this Worker (not Render), so it never waits for a sleeping server.
+
 **If you currently have these as plain Variables, delete them in the dashboard, then recreate as Secrets:**
 
 | Delete (plain Variable) | Recreate as Secret |
@@ -15,11 +17,15 @@ Always-on PayPal + Modem Pay webhooks and Pro / shop order status. Reads active 
 | `PAYPAL_WEBHOOK_ID` | `PAYPAL_LIVE_WEBHOOK_ID` (preferred name) |
 | `PAYMENT_MODE` | *(do not recreate — mode comes from Neon)* |
 
-Also create these Secrets if missing (test + live dual-key):
+Also create these Secrets if missing (test + live dual-key + Admin mode switch):
 
 ```bash
 cd website/workers/payments
 npx wrangler secret put DATABASE_URL
+npx wrangler secret put ADMIN_PASSWORD
+npx wrangler secret put GITHUB_TOKEN
+npx wrangler secret put MODEM_TEST_PUBLIC_KEY
+npx wrangler secret put MODEM_PUBLIC_KEY
 npx wrangler secret put MODEM_TEST_WEBHOOK_SECRET
 npx wrangler secret put MODEM_WEBHOOK_SECRET
 npx wrangler secret put PAYPAL_SANDBOX_CLIENT_ID
@@ -29,6 +35,8 @@ npx wrangler secret put PAYPAL_LIVE_CLIENT_ID
 npx wrangler secret put PAYPAL_LIVE_SECRET
 npx wrangler secret put PAYPAL_LIVE_WEBHOOK_ID
 ```
+
+`MODEM_TEST_PUBLIC_KEY` must be a real **`pk_test_…`** key (not `pk_live_`). Without it, Testing mode correctly hides Modem Pay while PayPal sandbox still works.
 
 | Secret | Purpose |
 | --- | --- |

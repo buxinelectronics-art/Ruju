@@ -5,6 +5,12 @@ compatibility_date = "2024-11-01"
 # Non-secret vars only. ALL secrets via: wrangler secret put NAME
 # Required secrets (both modes):
 #   DATABASE_URL
+#   ADMIN_PASSWORD                 (same as Admin login — for /payments/mode)
+#   GITHUB_TOKEN                   (publish plans.json / product.json)
+#   GITHUB_REPO                    (optional; default buxinelectronics-art/Ruju)
+#   GITHUB_BRANCH                  (optional; default main)
+#   MODEM_TEST_PUBLIC_KEY          (pk_test_ — Testing Modem Pay)
+#   MODEM_PUBLIC_KEY or MODEM_LIVE_PUBLIC_KEY  (pk_live_)
 #   MODEM_TEST_WEBHOOK_SECRET
 #   MODEM_WEBHOOK_SECRET          (live)
 #   PAYPAL_SANDBOX_CLIENT_ID

@@ -153,7 +153,7 @@
   <section id="tab-billing" hidden>
     <div class="box" id="payModeBox">
       <b>Payment mode</b>
-      <p class="hint">One switch for shop + app + Worker + webhooks + PayPal plan IDs. Mode saves instantly; catalogs publish to GitHub in the background.</p>
+      <p class="hint">Switch runs on Cloudflare Worker (always on — no Render wake). Saves mode to Neon and publishes shop/app catalogs to GitHub. PayPal and Modem Pay each use test keys in Testing and live keys in Live.</p>
       <div class="actions" style="margin:10px 0;gap:10px;flex-wrap:wrap">
         <button type="button" id="payModeTest" style="width:auto;background:#c4a35a;color:#24352f">Testing</button>
         <button type="button" id="payModeLive" style="width:auto;background:#b94a48;color:#fff">Live</button>
@@ -624,6 +624,7 @@
 
 <script>
 const API = "https://ruju-zxb0.onrender.com";
+const WORKER = "https://ruju.buxinelectronics.workers.dev";
 const PW_KEY = "ruju_admin_pw";
 const $ = id => document.getElementById(id);
 const FIELDS = ["chat_model", "stt_model", "tts_model", "voice", "instructions"];
@@ -2801,30 +2802,46 @@ async function setPaymentMode(mode) {
     );
     if (!ok) return;
   }
-  msg.textContent = "Saving mode…";
+  msg.textContent = "Saving mode on Cloudflare…";
   msg.className = "hint";
   if (pub) { pub.textContent = ""; pub.className = "hint"; }
   try {
-    const awake = await wakeServer(msg);
-    if (!awake) {
-      throw new Error("Could not wake the server. Try again in a minute.");
+    const t0 = Date.now();
+    const resp = await fetch(WORKER + "/payments/mode", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Admin-Password": password,
+      },
+      body: JSON.stringify({ mode }),
+    });
+    const r = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(r.error || ("Mode switch failed (HTTP " + resp.status + ")"));
     }
-    msg.textContent = "Saving mode…";
-    const r = await call("/payments/mode", "POST", { mode });
     fillPaySettings(r.plans || {});
     fillPayMode(r.plans || {}, r.keys || {});
-    const ms = r.elapsed_ms != null ? (" (" + r.elapsed_ms + " ms)") : "";
-    msg.textContent = "Saved" + ms + " — mode is " + (mode === "live" ? "Live" : "Testing");
+    const ms = r.elapsed_ms != null ? r.elapsed_ms : (Date.now() - t0);
+    msg.textContent = "Saved (" + ms + " ms) via Worker — mode is " + (mode === "live" ? "Live" : "Testing");
     msg.className = "hint ok";
     setMsg(msg.textContent, true);
     paymentsCache = null;
     if (pub) {
-      pub.textContent = "Publishing to GitHub…";
-      pub.className = "hint";
+      if (r.github && r.github.published) {
+        pub.textContent = "Published to GitHub"
+          + (r.github.modem_public_key_published ? " · Modem key for this mode: yes" : " · Modem key for this mode: missing")
+          + (r.github.paypal_client_id_published ? " · PayPal Client ID: yes" : " · PayPal Client ID: missing");
+        pub.className = "hint ok";
+      } else {
+        pub.textContent = (r.github && r.github.error) || r.note || "Mode saved; GitHub publish failed";
+        pub.className = "hint err";
+      }
+    }
+    if (r.keys && !r.keys.modem_public_key_present && mode === "test") {
+      msg.textContent += " — Modem Pay hidden until MODEM_TEST_PUBLIC_KEY (pk_test_) is set on the Worker";
+      msg.className = "hint";
     }
     loadSetupCheck().catch(() => {});
-    pollPublishStatus(30).then(() => loadSetupCheck().catch(() => {}));
-    await loadBilling();
   } catch (e) {
     msg.textContent = e.message || "Could not switch mode";
     msg.className = "hint err";

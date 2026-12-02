@@ -15,7 +15,7 @@ function corsHeaders(env, req) {
   return {
     "Access-Control-Allow-Origin": allow,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Ruju-Session",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Ruju-Session, X-Admin-Password",
     "Access-Control-Max-Age": "86400",
   };
 }
@@ -483,6 +483,286 @@ async function shopOrderStatus(env, req, orderId) {
   });
 }
 
+function adminOk(env, req) {
+  const got = req.headers.get("X-Admin-Password") || "";
+  const want = env.ADMIN_PASSWORD || "";
+  if (!want || !got || got.length !== want.length) return false;
+  let out = 0;
+  for (let i = 0; i < want.length; i++) out |= got.charCodeAt(i) ^ want.charCodeAt(i);
+  return out === 0;
+}
+
+function modemPublicForMode(env, mode) {
+  if (mode === "live") {
+    const live = (env.MODEM_LIVE_PUBLIC_KEY || "").trim();
+    if (live && !live.startsWith("pk_test_")) return { key: live, note: "MODEM_LIVE_PUBLIC_KEY" };
+    const fb = (env.MODEM_PUBLIC_KEY || "").trim();
+    if (fb.startsWith("pk_live_")) return { key: fb, note: "MODEM_PUBLIC_KEY" };
+    return { key: "", note: "Missing MODEM_LIVE_PUBLIC_KEY / pk_live_" };
+  }
+  const test = (env.MODEM_TEST_PUBLIC_KEY || "").trim();
+  if (test.startsWith("pk_test_")) return { key: test, note: "MODEM_TEST_PUBLIC_KEY" };
+  if (test.startsWith("pk_live_")) return { key: "", note: "MODEM_TEST_PUBLIC_KEY is pk_live_ — need pk_test_" };
+  const fb = (env.MODEM_PUBLIC_KEY || "").trim();
+  if (fb.startsWith("pk_test_")) return { key: fb, note: "MODEM_PUBLIC_KEY" };
+  return { key: "", note: "Missing MODEM_TEST_PUBLIC_KEY (pk_test_)" };
+}
+
+function paypalClientForMode(env, mode) {
+  if (mode === "live") return (env.PAYPAL_LIVE_CLIENT_ID || "").trim();
+  return (env.PAYPAL_SANDBOX_CLIENT_ID || env.PAYPAL_CLIENT_ID || "").trim();
+}
+
+async function loadPlanRow(db) {
+  const rows = await db`
+    SELECT
+      COALESCE(payment_mode, 'test') AS payment_mode,
+      COALESCE(modem_enabled, TRUE) AS modem_enabled,
+      COALESCE(paypal_enabled, TRUE) AS paypal_enabled,
+      COALESCE(modem_monthly_gmd, 150) AS modem_monthly_gmd,
+      COALESCE(modem_yearly_gmd, 1500) AS modem_yearly_gmd,
+      COALESCE(paypal_monthly_usd, 4.99) AS paypal_monthly_usd,
+      COALESCE(paypal_yearly_usd, 49.99) AS paypal_yearly_usd,
+      COALESCE(grace_days, 3) AS grace_days,
+      COALESCE(shop_name, 'Ruju Quran Player') AS shop_name,
+      COALESCE(shop_description, '') AS shop_description,
+      COALESCE(shop_price_gmd, 4500) AS shop_price_gmd,
+      COALESCE(shop_price_usd, 79) AS shop_price_usd,
+      COALESCE(shop_enabled, TRUE) AS shop_enabled,
+      COALESCE(shop_media_json, '[]') AS shop_media_json,
+      COALESCE(shop_box_contents_json, '[]') AS shop_box_contents_json,
+      COALESCE(paypal_plan_monthly_id, '') AS paypal_plan_monthly_id,
+      COALESCE(paypal_plan_yearly_id, '') AS paypal_plan_yearly_id,
+      COALESCE(paypal_sandbox_plan_monthly_id, '') AS paypal_sandbox_plan_monthly_id,
+      COALESCE(paypal_sandbox_plan_yearly_id, '') AS paypal_sandbox_plan_yearly_id,
+      COALESCE(paypal_live_plan_monthly_id, '') AS paypal_live_plan_monthly_id,
+      COALESCE(paypal_live_plan_yearly_id, '') AS paypal_live_plan_yearly_id
+    FROM plan_settings WHERE id=1
+  `;
+  return rows[0] || null;
+}
+
+function buildPlansCatalog(env, row, mode) {
+  const modem = modemPublicForMode(env, mode);
+  const planMonthly = mode === "live"
+    ? (row.paypal_live_plan_monthly_id || "")
+    : (row.paypal_sandbox_plan_monthly_id || row.paypal_plan_monthly_id || "");
+  const planYearly = mode === "live"
+    ? (row.paypal_live_plan_yearly_id || "")
+    : (row.paypal_sandbox_plan_yearly_id || row.paypal_plan_yearly_id || "");
+  return {
+    version: 1,
+    mode,
+    title: "Go Pro",
+    subtitle: "Unlock AI on your player",
+    benefits: [
+      "Ustaz AI answers on your device",
+      "Hadith on your device",
+      "Q&A on your device",
+    ],
+    modem_enabled: row.modem_enabled !== false,
+    paypal_enabled: row.paypal_enabled !== false,
+    modem_monthly_gmd: Number(row.modem_monthly_gmd || 0),
+    modem_yearly_gmd: Number(row.modem_yearly_gmd || 0),
+    paypal_monthly_usd: Number(row.paypal_monthly_usd || 0),
+    paypal_yearly_usd: Number(row.paypal_yearly_usd || 0),
+    paypal_client_id: paypalClientForMode(env, mode),
+    paypal_plan_monthly_id: planMonthly,
+    paypal_plan_yearly_id: planYearly,
+    modem_public_key: modem.key,
+    modem_checkout_base: mode === "live"
+      ? "https://checkout.modempay.com/api/pay"
+      : "https://test.checkout.modempay.com/api/pay",
+    worker_base: "https://ruju.buxinelectronics.workers.dev",
+    grace_days: Number(row.grace_days || 3),
+    modem_renewal_mode: "manual_period",
+    updated_at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+  };
+}
+
+function buildShopProduct(row, mode) {
+  let media = [];
+  let box = [];
+  try { media = JSON.parse(row.shop_media_json || "[]"); } catch (_) {}
+  try { box = JSON.parse(row.shop_box_contents_json || "[]"); } catch (_) {}
+  if (!Array.isArray(media) || !media.length) {
+    media = [{ type: "image", url: "./images/device-placeholder.svg", alt: row.shop_name || "Ruju Quran Player" }];
+  }
+  if (!Array.isArray(box) || !box.length) {
+    box = ["Quran Player device", "USB cable", "Quick start guide"];
+  }
+  return {
+    version: 1,
+    name: row.shop_name || "Ruju Quran Player",
+    description: row.shop_description || "",
+    price_gmd: Number(row.shop_price_gmd || 0),
+    price_usd: Number(row.shop_price_usd || 0),
+    currency_gmd: "GMD",
+    currency_usd: "USD",
+    box_contents: box,
+    media,
+    enabled: row.shop_enabled !== false,
+    mode,
+    updated_at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+  };
+}
+
+async function ghApi(env, method, path, body) {
+  const repo = env.GITHUB_REPO || "buxinelectronics-art/Ruju";
+  const token = env.GITHUB_TOKEN || "";
+  if (!token) throw new Error("GITHUB_TOKEN missing on Worker");
+  const r = await fetch(`https://api.github.com/repos/${repo}/${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "Content-Type": "application/json",
+      "User-Agent": "ruju-payments-worker",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+    body: body == null ? undefined : JSON.stringify(body),
+  });
+  const text = await r.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) { data = { raw: text.slice(0, 200) }; }
+  if (!r.ok) throw new Error(`GitHub ${method} ${path} failed ${r.status}: ${text.slice(0, 200)}`);
+  return data;
+}
+
+function bytesToBase64(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+async function publishCatalogs(env, row, mode) {
+  const branch = env.GITHUB_BRANCH || "main";
+  const plans = buildPlansCatalog(env, row, mode);
+  const shop = buildShopProduct(row, mode);
+  const files = {
+    "website/docs/app/plans.json": JSON.stringify(plans, null, 2) + "\n",
+    "website/docs/shop/product.json": JSON.stringify(shop, null, 2) + "\n",
+  };
+  const ref = await ghApi(env, "GET", `git/ref/heads/${branch}`);
+  const oldCommit = ref.object.sha;
+  const commit = await ghApi(env, "GET", `git/commits/${oldCommit}`);
+  const baseTree = commit.tree.sha;
+  const treeItems = [];
+  for (const [path, content] of Object.entries(files)) {
+    const blob = await ghApi(env, "POST", "git/blobs", {
+      content: bytesToBase64(content),
+      encoding: "base64",
+    });
+    treeItems.push({ path, mode: "100644", type: "blob", sha: blob.sha });
+  }
+  const tree = await ghApi(env, "POST", "git/trees", { base_tree: baseTree, tree: treeItems });
+  const newCommit = await ghApi(env, "POST", "git/commits", {
+    message: `Worker: publish catalogs for ${mode} mode`,
+    tree: tree.sha,
+    parents: [oldCommit],
+  });
+  await ghApi(env, "PATCH", `git/refs/heads/${branch}`, { sha: newCommit.sha, force: false });
+  return {
+    sha: newCommit.sha,
+    mode,
+    paypal_client_id_published: Boolean(plans.paypal_client_id),
+    modem_public_key_published: Boolean(plans.modem_public_key),
+    paypal_plans_published: Boolean(plans.paypal_plan_monthly_id && plans.paypal_plan_yearly_id),
+    modem_note: modemPublicForMode(env, mode).note,
+    message: "Published to GitHub",
+  };
+}
+
+async function handleSetMode(env, req) {
+  if (!adminOk(env, req)) return json(env, req, { error: "Wrong password" }, 401);
+  const t0 = Date.now();
+  const body = await req.json().catch(() => ({}));
+  const want = String(body.mode || "").trim().toLowerCase();
+  if (want !== "test" && want !== "live") {
+    return json(env, req, { error: "mode must be test or live" }, 400);
+  }
+  const db = sql(env);
+  if (want === "live") {
+    const missing = [];
+    if (!paypalClientForMode(env, "live")) missing.push("PAYPAL_LIVE_CLIENT_ID");
+    if (!(env.PAYPAL_LIVE_SECRET || "").trim()) missing.push("PAYPAL_LIVE_SECRET");
+    if (!(env.PAYPAL_LIVE_WEBHOOK_ID || env.PAYPAL_WEBHOOK_ID || "").trim()) missing.push("PAYPAL_LIVE_WEBHOOK_ID");
+    const modem = modemPublicForMode(env, "live");
+    if (!modem.key) missing.push(modem.note);
+    const row0 = await loadPlanRow(db);
+    if (!row0?.paypal_live_plan_monthly_id) missing.push("PayPal live monthly plan ID");
+    if (!row0?.paypal_live_plan_yearly_id) missing.push("PayPal live yearly plan ID");
+    if (missing.length) {
+      return json(env, req, {
+        ok: false,
+        error: "Cannot switch to Live — missing: " + missing.join("; "),
+        missing,
+      }, 400);
+    }
+  }
+  await db`UPDATE plan_settings SET payment_mode=${want}, updated_at=NOW() WHERE id=1`;
+  modeCache = { value: want, at: Date.now() };
+  try {
+    await db`INSERT INTO audit_log (actor, action, detail) VALUES (${"admin"}, ${"payment_mode"}, ${want})`;
+  } catch (_) {}
+  const row = await loadPlanRow(db);
+  let github = { published: false };
+  try {
+    github = { published: true, ...(await publishCatalogs(env, row, want)) };
+  } catch (ex) {
+    github = { published: false, error: String(ex && ex.message || ex).slice(0, 300) };
+  }
+  const modem = modemPublicForMode(env, want);
+  return json(env, req, {
+    ok: true,
+    mode: want,
+    elapsed_ms: Date.now() - t0,
+    note: github.published
+      ? `Saved on Cloudflare Worker — mode is ${want === "live" ? "Live" : "Testing"}. Published to GitHub.`
+      : `Saved mode on Worker, but GitHub publish failed: ${github.error || "unknown"}`,
+    github,
+    keys: {
+      mode: want,
+      paypal_client_id_present: Boolean(paypalClientForMode(env, want)),
+      modem_public_key_present: Boolean(modem.key),
+      modem_public_key_source: modem.note,
+      worker_base: "https://ruju.buxinelectronics.workers.dev",
+    },
+    plans: {
+      payment_mode: want,
+      modem_enabled: row?.modem_enabled !== false,
+      paypal_enabled: row?.paypal_enabled !== false,
+      modem_monthly_gmd: Number(row?.modem_monthly_gmd || 0),
+      modem_yearly_gmd: Number(row?.modem_yearly_gmd || 0),
+      paypal_monthly_usd: Number(row?.paypal_monthly_usd || 0),
+      paypal_yearly_usd: Number(row?.paypal_yearly_usd || 0),
+      paypal_plan_monthly_id: want === "live"
+        ? (row?.paypal_live_plan_monthly_id || "")
+        : (row?.paypal_sandbox_plan_monthly_id || row?.paypal_plan_monthly_id || ""),
+      paypal_plan_yearly_id: want === "live"
+        ? (row?.paypal_live_plan_yearly_id || "")
+        : (row?.paypal_sandbox_plan_yearly_id || row?.paypal_plan_yearly_id || ""),
+    },
+  });
+}
+
+async function handleGetMode(env, req) {
+  const db = sql(env);
+  const mode = await activeMode(db);
+  const modem = modemPublicForMode(env, mode);
+  return json(env, req, {
+    ok: true,
+    mode,
+    keys: {
+      mode,
+      paypal_client_id_present: Boolean(paypalClientForMode(env, mode)),
+      modem_public_key_present: Boolean(modem.key),
+      modem_public_key_source: modem.note,
+    },
+  });
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
@@ -503,8 +783,18 @@ export default {
             modem_live: Boolean(env.MODEM_WEBHOOK_SECRET),
             paypal_sandbox: Boolean(env.PAYPAL_SANDBOX_CLIENT_ID && env.PAYPAL_SANDBOX_SECRET && env.PAYPAL_SANDBOX_WEBHOOK_ID),
             paypal_live: Boolean(env.PAYPAL_LIVE_CLIENT_ID && env.PAYPAL_LIVE_SECRET && (env.PAYPAL_LIVE_WEBHOOK_ID || env.PAYPAL_WEBHOOK_ID)),
+            admin_password: Boolean(env.ADMIN_PASSWORD),
+            github_token: Boolean(env.GITHUB_TOKEN),
+            modem_test_pk: Boolean((env.MODEM_TEST_PUBLIC_KEY || "").startsWith("pk_test_")),
+            modem_live_pk: Boolean((env.MODEM_LIVE_PUBLIC_KEY || env.MODEM_PUBLIC_KEY || "").startsWith("pk_live_")),
           },
         });
+      }
+      if (url.pathname === "/payments/mode" && req.method === "GET") {
+        return await handleGetMode(env, req);
+      }
+      if (url.pathname === "/payments/mode" && req.method === "POST") {
+        return await handleSetMode(env, req);
       }
       if (url.pathname === "/webhooks/modempay" && req.method === "POST") {
         return await handleModemWebhook(env, req);

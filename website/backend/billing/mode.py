@@ -68,45 +68,42 @@ def modem_webhook_secret(mode: str | None = None) -> str:
 
 def modem_public_key(mode: str | None = None) -> tuple[str, str]:
     """
-    Return (public_key, note). Prefer MODEM_TEST_PUBLIC_KEY / MODEM_LIVE_PUBLIC_KEY.
-    Fallback MODEM_PUBLIC_KEY (pk_test_ / pk_live_). If only one key exists, still return it
-    so Pages buttons work — checkout URL follows the key prefix.
+    Return (public_key, note). Test and live stay separate:
+    Testing → pk_test_ only; Live → pk_live_ only. Never cross-publish.
     """
     m = mode or payment_mode()
     if m == "live":
         key = (os.getenv("MODEM_LIVE_PUBLIC_KEY") or "").strip()
-        if key:
+        if key.startswith("pk_live_") or (key and not key.startswith("pk_test_")):
             return key, "MODEM_LIVE_PUBLIC_KEY"
         fallback = (os.getenv("MODEM_PUBLIC_KEY") or "").strip()
         if fallback.startswith("pk_live_"):
             return fallback, "MODEM_PUBLIC_KEY (pk_live_ — live)"
         if fallback.startswith("pk_test_"):
-            # Prefer not to use test key in live; still allow so Admin is not blocked empty.
-            return fallback, "MODEM_PUBLIC_KEY (pk_test_ used while mode is live — set MODEM_LIVE_PUBLIC_KEY)"
+            return "", "MODEM_PUBLIC_KEY is pk_test_ but mode is live — set MODEM_LIVE_PUBLIC_KEY"
         if fallback:
-            return fallback, "MODEM_PUBLIC_KEY (prefix unknown — used for live)"
-        return "", "Missing MODEM_LIVE_PUBLIC_KEY (or MODEM_PUBLIC_KEY)"
+            return fallback, "MODEM_PUBLIC_KEY (used for live)"
+        return "", "Missing MODEM_LIVE_PUBLIC_KEY (or MODEM_PUBLIC_KEY with pk_live_)"
+    # Testing: only accept a real test public key (pk_test_).
     key = (os.getenv("MODEM_TEST_PUBLIC_KEY") or "").strip()
+    if key.startswith("pk_test_"):
+        return key, "MODEM_TEST_PUBLIC_KEY"
+    if key.startswith("pk_live_"):
+        return "", "MODEM_TEST_PUBLIC_KEY is pk_live_ — set a pk_test_ key for Testing"
     if key:
         return key, "MODEM_TEST_PUBLIC_KEY"
     fallback = (os.getenv("MODEM_PUBLIC_KEY") or "").strip()
     if fallback.startswith("pk_test_"):
         return fallback, "MODEM_PUBLIC_KEY (pk_test_ — test)"
     if fallback.startswith("pk_live_"):
-        # Only live public key is configured — still publish so Modem buttons appear.
-        return fallback, "MODEM_PUBLIC_KEY (pk_live_ while mode is test — uses live checkout)"
+        return "", "Only pk_live_ is set — add MODEM_TEST_PUBLIC_KEY (pk_test_) for Testing Modem Pay"
     if fallback:
-        return fallback, "MODEM_PUBLIC_KEY (prefix unknown — used for test)"
-    return "", "Missing MODEM_TEST_PUBLIC_KEY (or MODEM_PUBLIC_KEY)"
+        return fallback, "MODEM_PUBLIC_KEY (used for test)"
+    return "", "Missing MODEM_TEST_PUBLIC_KEY (pk_test_)"
 
 
 def modem_checkout_base(mode: str | None = None) -> str:
-    """Hosted checkout URL. Follows public key prefix when it disagrees with mode."""
-    pk, _ = modem_public_key(mode)
-    if pk.startswith("pk_live_"):
-        return "https://checkout.modempay.com/api/pay"
-    if pk.startswith("pk_test_"):
-        return "https://test.checkout.modempay.com/api/pay"
+    """Hosted checkout URL matches mode (not a live key while Testing)."""
     m = mode or payment_mode()
     if m == "live":
         return "https://checkout.modempay.com/api/pay"
