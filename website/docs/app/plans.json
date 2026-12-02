@@ -18,9 +18,9 @@
   "paypal_plan_monthly_id": "P-2R627242PG222542ANMH2L4Q",
   "paypal_plan_yearly_id": "P-9PF5490837757973RNMH2L5A",
   "modem_public_key": "pk_live_6c33af1414024360835025e2d195a9ea7687e5fa1275c012ea33f5bb21a60019",
-  "modem_checkout_base": "https://checkout.modempay.com/api/pay",
+  "modem_checkout_base": "https://test.checkout.modempay.com/api/pay",
   "worker_base": "https://ruju.buxinelectronics.workers.dev",
   "grace_days": 3,
   "modem_renewal_mode": "manual_period",
-  "updated_at": "2026-12-02T05:36:04Z"
+  "updated_at": "2026-12-02T05:43:48Z"
 }
