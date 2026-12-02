@@ -14,36 +14,49 @@ def _base(mode: str) -> str:
 
 
 def _creds(mode: str) -> tuple[str, str]:
-    if mode == "live":
-        return (
-            (os.getenv("PAYPAL_LIVE_CLIENT_ID") or "").strip(),
-            (os.getenv("PAYPAL_LIVE_SECRET") or "").strip(),
-        )
-    return (
-        (os.getenv("PAYPAL_SANDBOX_CLIENT_ID") or "").strip(),
-        (os.getenv("PAYPAL_SANDBOX_SECRET") or "").strip(),
-    )
+    from billing import mode as paymode
+    return paymode.paypal_client_id(mode), paymode.paypal_secret(mode)
 
 
 def _webhook_id(mode: str) -> str:
+    from billing import mode as paymode
+    return paymode.paypal_webhook_id(mode)
+
+
+def _plan_ids_for_mode(mode: str, plan: dict[str, Any]) -> tuple[str, str, str]:
     if mode == "live":
-        return (os.getenv("PAYPAL_LIVE_WEBHOOK_ID") or "").strip()
-    return (os.getenv("PAYPAL_SANDBOX_WEBHOOK_ID") or "").strip()
+        return (
+            plan.get("paypal_live_plan_monthly_id") or "",
+            plan.get("paypal_live_plan_yearly_id") or "",
+            plan.get("paypal_live_product_id") or "",
+        )
+    return (
+        plan.get("paypal_sandbox_plan_monthly_id")
+        or plan.get("paypal_plan_monthly_id")
+        or "",
+        plan.get("paypal_sandbox_plan_yearly_id")
+        or plan.get("paypal_plan_yearly_id")
+        or "",
+        plan.get("paypal_sandbox_product_id")
+        or plan.get("paypal_product_id")
+        or "",
+    )
 
 
 def status(mode: str) -> dict[str, Any]:
     cid, secret = _creds(mode)
     wid = _webhook_id(mode)
     plan = db.plan_row() if db.available() else {}
-    plans_ok = bool(plan.get("paypal_plan_monthly_id") and plan.get("paypal_plan_yearly_id"))
+    monthly, yearly, _ = _plan_ids_for_mode(mode, plan)
+    plans_ok = bool(monthly and yearly)
     ok = bool(cid and secret and wid)
     msg = []
     if not (cid and secret):
-        msg.append("Set PAYPAL_*_CLIENT_ID and SECRET")
+        msg.append("Set PAYPAL_SANDBOX_* or PAYPAL_LIVE_* CLIENT_ID and SECRET")
     if not wid:
-        msg.append("Set PAYPAL_*_WEBHOOK_ID")
+        msg.append("Set PAYPAL_SANDBOX_WEBHOOK_ID or PAYPAL_LIVE_WEBHOOK_ID")
     if ok and not plans_ok:
-        msg.append("Create PayPal plans and save IDs in admin Payments")
+        msg.append("Create PayPal plans for this mode in Admin Billing")
     return {"configured": ok and plans_ok, "mode": mode, "message": "; ".join(msg)}
 
 
@@ -73,13 +86,10 @@ def create_subscription_checkout(
     custom_id: str,
 ) -> dict[str, Any]:
     plan = db.plan_row()
-    plan_id = (
-        plan.get("paypal_plan_monthly_id")
-        if period == "monthly"
-        else plan.get("paypal_plan_yearly_id")
-    )
+    monthly, yearly, _ = _plan_ids_for_mode(mode, plan)
+    plan_id = monthly if period == "monthly" else yearly
     if not plan_id:
-        raise RuntimeError("PayPal plan IDs not configured in admin")
+        raise RuntimeError("PayPal plan IDs not configured in admin for this mode")
     token = access_token(mode)
     body = {
         "plan_id": plan_id,
@@ -234,18 +244,28 @@ def sync_plans_for_prices(*, mode: str, monthly_usd: float, yearly_usd: float, p
     """
     pid = ensure_catalog_product(mode, product_id)
     monthly = create_billing_plan(
-        mode=mode, product_id=pid, name="Ruju Pro Monthly",
+        mode=mode, product_id=pid, name=f"Ruju Pro Monthly ({mode})",
         price_usd=monthly_usd, interval_unit="MONTH", interval_count=1,
     )
     yearly = create_billing_plan(
-        mode=mode, product_id=pid, name="Ruju Pro Yearly",
+        mode=mode, product_id=pid, name=f"Ruju Pro Yearly ({mode})",
         price_usd=yearly_usd, interval_unit="YEAR", interval_count=1,
     )
-    return {
+    out = {
         "paypal_product_id": pid,
         "paypal_plan_monthly_id": monthly,
         "paypal_plan_yearly_id": yearly,
+        "mode": mode,
     }
+    if mode == "live":
+        out["paypal_live_product_id"] = pid
+        out["paypal_live_plan_monthly_id"] = monthly
+        out["paypal_live_plan_yearly_id"] = yearly
+    else:
+        out["paypal_sandbox_product_id"] = pid
+        out["paypal_sandbox_plan_monthly_id"] = monthly
+        out["paypal_sandbox_plan_yearly_id"] = yearly
+    return out
 
 
 def create_order_checkout(

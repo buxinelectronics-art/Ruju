@@ -137,6 +137,66 @@ def payments_admin():
     )
 
 
+def _attach_shop_media(plan: dict) -> dict:
+    media_row = db.execute(
+        "SELECT shop_media_json, shop_box_contents_json FROM plan_settings WHERE id=1",
+        fetch="one",
+    )
+    if media_row:
+        if media_row[0]:
+            try:
+                plan["shop_media"] = json.loads(media_row[0])
+            except Exception:
+                pass
+        if media_row[1]:
+            try:
+                plan["shop_box_contents"] = json.loads(media_row[1])
+            except Exception:
+                pass
+    return plan
+
+
+def _save_paypal_plan_ids(ids: dict, mode: str) -> None:
+    if mode == "live":
+        db.execute(
+            """UPDATE plan_settings SET
+               paypal_live_product_id=%s,
+               paypal_live_plan_monthly_id=%s,
+               paypal_live_plan_yearly_id=%s,
+               paypal_product_id=%s,
+               paypal_plan_monthly_id=%s,
+               paypal_plan_yearly_id=%s,
+               updated_at=NOW() WHERE id=1""",
+            (
+                ids.get("paypal_live_product_id") or ids.get("paypal_product_id"),
+                ids.get("paypal_live_plan_monthly_id") or ids.get("paypal_plan_monthly_id"),
+                ids.get("paypal_live_plan_yearly_id") or ids.get("paypal_plan_yearly_id"),
+                ids.get("paypal_product_id"),
+                ids.get("paypal_plan_monthly_id"),
+                ids.get("paypal_plan_yearly_id"),
+            ),
+        )
+    else:
+        db.execute(
+            """UPDATE plan_settings SET
+               paypal_sandbox_product_id=%s,
+               paypal_sandbox_plan_monthly_id=%s,
+               paypal_sandbox_plan_yearly_id=%s,
+               paypal_product_id=%s,
+               paypal_plan_monthly_id=%s,
+               paypal_plan_yearly_id=%s,
+               updated_at=NOW() WHERE id=1""",
+            (
+                ids.get("paypal_sandbox_product_id") or ids.get("paypal_product_id"),
+                ids.get("paypal_sandbox_plan_monthly_id") or ids.get("paypal_plan_monthly_id"),
+                ids.get("paypal_sandbox_plan_yearly_id") or ids.get("paypal_plan_yearly_id"),
+                ids.get("paypal_product_id"),
+                ids.get("paypal_plan_monthly_id"),
+                ids.get("paypal_plan_yearly_id"),
+            ),
+        )
+
+
 @bp.post("/api/admin/payments/settings")
 def payments_settings():
     d = request.get_json(silent=True) or {}
@@ -191,7 +251,6 @@ def payments_settings():
         ),
     )
     note = ""
-    # New PayPal USD prices → create new plans (existing subscribers keep old plan IDs).
     price_changed = (
         d.get("paypal_monthly_usd") is not None
         and float(d.get("paypal_monthly_usd")) != float(old.get("paypal_monthly_usd") or 0)
@@ -203,26 +262,20 @@ def payments_settings():
         try:
             from billing import paypal as pp
             plan = db.plan_row()
+            mode = billing.payment_mode()
+            product = (
+                plan.get("paypal_live_product_id") if mode == "live"
+                else plan.get("paypal_sandbox_product_id")
+            ) or plan.get("paypal_product_id") or ""
             ids = pp.sync_plans_for_prices(
-                mode=billing.payment_mode(),
+                mode=mode,
                 monthly_usd=float(plan["paypal_monthly_usd"]),
                 yearly_usd=float(plan["paypal_yearly_usd"]),
-                product_id=plan.get("paypal_product_id") or "",
+                product_id=product,
             )
-            db.execute(
-                """UPDATE plan_settings SET
-                   paypal_product_id=%s,
-                   paypal_plan_monthly_id=%s,
-                   paypal_plan_yearly_id=%s,
-                   updated_at=NOW() WHERE id=1""",
-                (
-                    ids["paypal_product_id"],
-                    ids["paypal_plan_monthly_id"],
-                    ids["paypal_plan_yearly_id"],
-                ),
-            )
+            _save_paypal_plan_ids(ids, mode)
             note = (
-                "Created new PayPal plans for the new prices. "
+                f"Created new PayPal {mode} plans for the new prices. "
                 "Existing PayPal subscribers stay on their old plan amount until they cancel and subscribe again."
             )
         except Exception as ex:
@@ -232,27 +285,112 @@ def payments_settings():
     github = {"published": False}
     try:
         import pages_catalog as pc
-        plan = db.plan_row()
-        media_row = db.execute(
-            "SELECT shop_media_json, shop_box_contents_json FROM plan_settings WHERE id=1",
-            fetch="one",
-        )
-        if media_row:
-            if media_row[0]:
-                plan["shop_media"] = json.loads(media_row[0])
-            if media_row[1]:
-                plan["shop_box_contents"] = json.loads(media_row[1])
+        plan = _attach_shop_media(db.plan_row())
         github = pc.publish_catalogs(plan)
         github = {"published": True, "message": github.get("message") or "Published to GitHub", **github}
-        if note:
-            note = note + " · " + github["message"]
-        else:
-            note = github["message"]
+        note = (note + " · " if note else "") + github["message"]
     except Exception as ex:
         github = {"published": False, "error": str(ex)}
         note = (note + " · " if note else "") + f"Saved to database, but GitHub publish failed: {ex}"
 
-    return jsonify(ok=True, plans=db.plan_row(), note=note, github=github)
+    return jsonify(
+        ok=True, plans=db.plan_row(), note=note, github=github,
+        keys=billing.provider_status().get("keys"),
+    )
+
+
+@bp.post("/api/admin/payments/mode")
+def payments_set_mode():
+    """Switch Testing / Live. Live refuses if any required live key/plan is missing."""
+    d = request.get_json(silent=True) or {}
+    want = str(d.get("mode") or "").strip().lower()
+    if want not in ("test", "live"):
+        return jsonify(error="mode must be test or live"), 400
+    plan = db.plan_row()
+    if want == "live":
+        from billing import mode as paymode
+        ready = paymode.live_readiness(plan)
+        if not ready["ok"]:
+            return jsonify(
+                ok=False,
+                error="Cannot switch to Live — missing: " + "; ".join(ready["missing"]),
+                missing=ready["missing"],
+            ), 400
+    db.execute(
+        "UPDATE plan_settings SET payment_mode=%s, updated_at=NOW() WHERE id=1",
+        (want,),
+    )
+    db.audit("admin", "payment_mode", want)
+    github = {"published": False}
+    note = f"Mode set to {'Live' if want == 'live' else 'Testing'}"
+    try:
+        import pages_catalog as pc
+        plan = _attach_shop_media(db.plan_row())
+        github = pc.publish_catalogs(plan)
+        github = {"published": True, "message": github.get("message") or "Published to GitHub", **github}
+        note = note + " · " + github["message"]
+    except Exception as ex:
+        github = {"published": False, "error": str(ex)}
+        note = note + f" · Saved mode, but GitHub publish failed: {ex}"
+    return jsonify(ok=True, mode=want, plans=db.plan_row(), note=note, github=github,
+                   keys=billing.provider_status().get("keys"))
+
+
+@bp.post("/api/admin/payments/create-paypal-plans")
+def payments_create_paypal_plans():
+    """Create (or recreate) monthly/yearly PayPal plans for the active mode."""
+    plan = db.plan_row()
+    mode = billing.payment_mode()
+    from billing import paypal as pp
+    product = (
+        plan.get("paypal_live_product_id") if mode == "live"
+        else plan.get("paypal_sandbox_product_id")
+    ) or plan.get("paypal_product_id") or ""
+    # Reuse existing plans if both IDs already present and caller did not force.
+    d = request.get_json(silent=True) or {}
+    force = bool(d.get("force"))
+    if mode == "live":
+        have_m = plan.get("paypal_live_plan_monthly_id")
+        have_y = plan.get("paypal_live_plan_yearly_id")
+    else:
+        have_m = plan.get("paypal_sandbox_plan_monthly_id") or plan.get("paypal_plan_monthly_id")
+        have_y = plan.get("paypal_sandbox_plan_yearly_id") or plan.get("paypal_plan_yearly_id")
+    if have_m and have_y and not force:
+        return jsonify(
+            ok=True,
+            reused=True,
+            note=(
+                f"PayPal {mode} plans already exist — reused. "
+                "Check “force new plans” only when you changed the price and want new plan IDs. "
+                "Existing subscribers keep their approved price."
+            ),
+            plans=plan,
+        )
+    try:
+        ids = pp.sync_plans_for_prices(
+            mode=mode,
+            monthly_usd=float(plan["paypal_monthly_usd"]),
+            yearly_usd=float(plan["paypal_yearly_usd"]),
+            product_id=product,
+        )
+        _save_paypal_plan_ids(ids, mode)
+    except Exception as ex:
+        return jsonify(ok=False, error=str(ex)), 502
+    note = (
+        f"Created PayPal {mode} monthly and yearly plans. "
+        "Existing subscribers stay on their old plan until they cancel and subscribe again."
+    )
+    github = {"published": False}
+    try:
+        import pages_catalog as pc
+        plan = _attach_shop_media(db.plan_row())
+        github = pc.publish_catalogs(plan)
+        github = {"published": True, "message": github.get("message") or "Published to GitHub", **github}
+        note = note + " · " + github["message"]
+    except Exception as ex:
+        github = {"published": False, "error": str(ex)}
+        note = note + f" · Plans saved, GitHub publish failed: {ex}"
+    return jsonify(ok=True, reused=False, plans=db.plan_row(), note=note, github=github)
 
 
 @bp.post("/api/admin/catalog/publish")

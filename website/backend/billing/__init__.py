@@ -1,31 +1,34 @@
 """Payment providers: Modem Pay (GMD prepaid) and PayPal Subscriptions (USD)."""
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
-import os
-import time
 from typing import Any
 
-import requests
-
 from billing import modempay as modem
+from billing import mode as paymode
 from billing import paypal as pp
 
 
 def payment_mode() -> str:
-    m = (os.getenv("PAYMENT_MODE") or "test").strip().lower()
-    return "live" if m == "live" else "test"
+    return paymode.payment_mode()
 
 
 def provider_status() -> dict[str, Any]:
     mode = payment_mode()
+    pk, pk_note = paymode.modem_public_key(mode)
     return {
         "mode": mode,
-        "modempay": modem.status(mode),
-        "paypal": pp.status(mode),
-        "public_url": (os.getenv("PUBLIC_URL") or "").rstrip("/"),
+        "modempay": {
+            **modem.status(mode),
+            "public_key_present": bool(pk),
+            "public_key_note": pk_note,
+        },
+        "paypal": {
+            **pp.status(mode),
+            "client_id_present": bool(paymode.paypal_client_id(mode)),
+        },
+        "public_url": (__import__("os").getenv("PUBLIC_URL") or "").rstrip("/"),
+        "worker_base": paymode.worker_base(),
+        "keys": paymode.admin_key_status(),
     }
 
 
@@ -48,6 +51,7 @@ def create_checkout(
         "order_id": order_id,
         "product_id": product_id,
         "period": period,
+        "mode": mode,
     }
     if provider == "modempay":
         return modem.create_intent(
@@ -93,6 +97,7 @@ def create_shop_checkout(
         "app": "ruju-shop",
         "order_id": order_id,
         "quantity": str(int(quantity)),
+        "mode": mode,
     }
     if provider == "modempay":
         return modem.create_intent(
@@ -120,8 +125,34 @@ def create_shop_checkout(
 
 
 def verify_modem_signature(raw: bytes, signature: str) -> bool:
-    return modem.verify_signature(payment_mode(), raw, signature)
+    """Try active mode first, then the other (backup)."""
+    mode = payment_mode()
+    if modem.verify_signature(mode, raw, signature):
+        return True
+    other = "live" if mode == "test" else "test"
+    return modem.verify_signature(other, raw, signature)
+
+
+def verify_modem_signature_detect(raw: bytes, signature: str) -> str | None:
+    """Return 'test'|'live' if signature matches, else None."""
+    if modem.verify_signature("test", raw, signature):
+        return "test"
+    if modem.verify_signature("live", raw, signature):
+        return "live"
+    return None
 
 
 def verify_paypal_webhook(headers: dict, body: dict) -> bool:
-    return pp.verify_webhook(payment_mode(), headers, body)
+    mode = payment_mode()
+    if pp.verify_webhook(mode, headers, body):
+        return True
+    other = "live" if mode == "test" else "test"
+    return pp.verify_webhook(other, headers, body)
+
+
+def verify_paypal_webhook_detect(headers: dict, body: dict) -> str | None:
+    if pp.verify_webhook("test", headers, body):
+        return "test"
+    if pp.verify_webhook("live", headers, body):
+        return "live"
+    return None

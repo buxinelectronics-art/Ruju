@@ -2,29 +2,15 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
 from typing import Any
 
 import github_ops as gh
+from billing import mode as paymode
 
 
 def _dumps(obj: Any) -> bytes:
     return json.dumps(obj, ensure_ascii=True, indent=2).encode("utf-8")
-
-
-def _paypal_public_client_id(plan: dict[str, Any]) -> str:
-    """Client ID is public; never publish the secret."""
-    explicit = (os.getenv("PAYPAL_PUBLIC_CLIENT_ID") or "").strip()
-    if explicit:
-        return explicit
-    mode = (os.getenv("PAYMENT_MODE") or "test").lower()
-    if mode == "live":
-        return (os.getenv("PAYPAL_LIVE_CLIENT_ID") or plan.get("paypal_public_client_id") or "").strip()
-    return (
-        (os.getenv("PAYPAL_SANDBOX_CLIENT_ID") or "").strip()
-        or (plan.get("paypal_public_client_id") or "").strip()
-    )
 
 
 def build_shop_product(plan: dict[str, Any]) -> dict[str, Any]:
@@ -35,6 +21,7 @@ def build_shop_product(plan: dict[str, Any]) -> dict[str, Any]:
             "url": "./images/device-placeholder.svg",
             "alt": plan.get("shop_name") or "Ruju Quran Player",
         }]
+    mode = plan.get("payment_mode") or paymode.payment_mode()
     return {
         "version": int(plan.get("shop_catalog_version") or 1),
         "name": plan.get("shop_name") or "Ruju Quran Player",
@@ -47,14 +34,32 @@ def build_shop_product(plan: dict[str, Any]) -> dict[str, Any]:
             or ["Quran Player device", "USB cable", "Quick start guide"],
         "media": media,
         "enabled": bool(plan.get("shop_enabled", True)),
+        "mode": mode,
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
 
 def build_plans_catalog(plan: dict[str, Any]) -> dict[str, Any]:
-    # Public Client ID / public Modem key only — never secret keys.
+    """Public values only — Client ID, Modem pk_*, plan IDs, prices, mode."""
+    mode = plan.get("payment_mode") or paymode.payment_mode()
+    if mode == "live":
+        plan_monthly = plan.get("paypal_live_plan_monthly_id") or ""
+        plan_yearly = plan.get("paypal_live_plan_yearly_id") or ""
+    else:
+        plan_monthly = (
+            plan.get("paypal_sandbox_plan_monthly_id")
+            or plan.get("paypal_plan_monthly_id")
+            or ""
+        )
+        plan_yearly = (
+            plan.get("paypal_sandbox_plan_yearly_id")
+            or plan.get("paypal_plan_yearly_id")
+            or ""
+        )
+    pk, _ = paymode.modem_public_key(mode)
     return {
         "version": int(plan.get("plans_catalog_version") or 1),
+        "mode": mode,
         "title": "Go Pro",
         "subtitle": "Unlock AI on your player",
         "benefits": [
@@ -68,19 +73,12 @@ def build_plans_catalog(plan: dict[str, Any]) -> dict[str, Any]:
         "modem_yearly_gmd": float(plan.get("modem_yearly_gmd") or 0),
         "paypal_monthly_usd": float(plan.get("paypal_monthly_usd") or 0),
         "paypal_yearly_usd": float(plan.get("paypal_yearly_usd") or 0),
-        "paypal_client_id": _paypal_public_client_id(plan),
-        "paypal_plan_monthly_id": plan.get("paypal_plan_monthly_id") or "",
-        "paypal_plan_yearly_id": plan.get("paypal_plan_yearly_id") or "",
-        "modem_public_key": (
-            (os.getenv("MODEM_PUBLIC_KEY") or "").strip()
-            or (plan.get("modem_public_key") or "")
-        ),
-        "modem_checkout_base": (
-            "https://checkout.modempay.com/api/pay"
-            if (os.getenv("PAYMENT_MODE") or "test").lower() == "live"
-            else "https://test.checkout.modempay.com/api/pay"
-        ),
-        "worker_base": (os.getenv("PAYMENTS_WORKER_URL") or plan.get("worker_base") or "").rstrip("/"),
+        "paypal_client_id": paymode.paypal_client_id(mode),
+        "paypal_plan_monthly_id": plan_monthly,
+        "paypal_plan_yearly_id": plan_yearly,
+        "modem_public_key": pk,
+        "modem_checkout_base": paymode.modem_checkout_base(mode),
+        "worker_base": paymode.worker_base(),
         "grace_days": int(plan.get("grace_days") or 3),
         "modem_renewal_mode": "manual_period",
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -103,4 +101,10 @@ def publish_catalogs(plan: dict[str, Any]) -> dict[str, str]:
         "shop": "website/docs/shop/product.json",
         "plans": "website/docs/app/plans.json",
         "message": "Published to GitHub",
+        "mode": plans.get("mode"),
+        "paypal_client_id_published": bool(plans.get("paypal_client_id")),
+        "modem_public_key_published": bool(plans.get("modem_public_key")),
+        "paypal_plans_published": bool(
+            plans.get("paypal_plan_monthly_id") and plans.get("paypal_plan_yearly_id")
+        ),
     }

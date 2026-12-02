@@ -143,6 +143,13 @@ CREATE TABLE IF NOT EXISTS plan_settings (
   shop_enabled BOOLEAN NOT NULL DEFAULT TRUE,
   shop_media_json TEXT NOT NULL DEFAULT '[]',
   shop_box_contents_json TEXT NOT NULL DEFAULT '[]',
+  payment_mode TEXT NOT NULL DEFAULT 'test',
+  paypal_sandbox_product_id TEXT NOT NULL DEFAULT '',
+  paypal_sandbox_plan_monthly_id TEXT NOT NULL DEFAULT '',
+  paypal_sandbox_plan_yearly_id TEXT NOT NULL DEFAULT '',
+  paypal_live_product_id TEXT NOT NULL DEFAULT '',
+  paypal_live_plan_monthly_id TEXT NOT NULL DEFAULT '',
+  paypal_live_plan_yearly_id TEXT NOT NULL DEFAULT '',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -451,6 +458,19 @@ def migrate(existing_store: dict | None = None) -> None:
                     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_enabled BOOLEAN NOT NULL DEFAULT TRUE",
                     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_media_json TEXT NOT NULL DEFAULT '[]'",
                     "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS shop_box_contents_json TEXT NOT NULL DEFAULT '[]'",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS payment_mode TEXT NOT NULL DEFAULT 'test'",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_sandbox_product_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_sandbox_plan_monthly_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_sandbox_plan_yearly_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_live_product_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_live_plan_monthly_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE plan_settings ADD COLUMN IF NOT EXISTS paypal_live_plan_yearly_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE devices_meta ADD COLUMN IF NOT EXISTS pro_mode TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE payments ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
+                    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
+                    "ALTER TABLE shop_orders ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
+                    "ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'test'",
+                    "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT ''",
                     """CREATE TABLE IF NOT EXISTS shop_orders (
                       id TEXT PRIMARY KEY,
                       customer_name TEXT NOT NULL,
@@ -657,39 +677,54 @@ def plan_row() -> dict[str, Any]:
                   COALESCE(shop_price_gmd, 4500), COALESCE(shop_price_usd, 79),
                   COALESCE(shop_enabled, TRUE),
                   COALESCE(shop_media_json, '[]'),
-                  COALESCE(shop_box_contents_json, '[]')
+                  COALESCE(shop_box_contents_json, '[]'),
+                  COALESCE(payment_mode, 'test'),
+                  COALESCE(paypal_sandbox_product_id, ''),
+                  COALESCE(paypal_sandbox_plan_monthly_id, ''),
+                  COALESCE(paypal_sandbox_plan_yearly_id, ''),
+                  COALESCE(paypal_live_product_id, ''),
+                  COALESCE(paypal_live_plan_monthly_id, ''),
+                  COALESCE(paypal_live_plan_yearly_id, '')
            FROM plan_settings WHERE id=1""",
         fetch="one",
     )
+    defaults = {
+        "business_country": "GM",
+        "trial_days": 7,
+        "modem_monthly_gmd": 150.0,
+        "modem_yearly_gmd": 1500.0,
+        "paypal_monthly_usd": 4.99,
+        "paypal_yearly_usd": 49.99,
+        "pro_features": ["ai", "hadith", "qa"],
+        "ai_daily_limit": 40,
+        "paypal_plan_monthly_id": "",
+        "paypal_plan_yearly_id": "",
+        "grace_days": 3,
+        "modem_enabled": True,
+        "paypal_enabled": True,
+        "paypal_product_id": "",
+        "shop_name": "Ruju Quran Player",
+        "shop_description": (
+            "A calm Quran player for the home. Includes the device, USB cable, and quick start guide."
+        ),
+        "shop_price_gmd": 4500.0,
+        "shop_price_usd": 79.0,
+        "shop_enabled": True,
+        "shop_media": [],
+        "shop_box_contents": [
+            "Quran Player device", "USB cable", "Quick start guide",
+        ],
+        "payment_mode": "test",
+        "paypal_sandbox_product_id": "",
+        "paypal_sandbox_plan_monthly_id": "",
+        "paypal_sandbox_plan_yearly_id": "",
+        "paypal_live_product_id": "",
+        "paypal_live_plan_monthly_id": "",
+        "paypal_live_plan_yearly_id": "",
+        "modem_renewal_mode": "manual_period",
+    }
     if not row:
-        return {
-            "business_country": "GM",
-            "trial_days": 7,
-            "modem_monthly_gmd": 150.0,
-            "modem_yearly_gmd": 1500.0,
-            "paypal_monthly_usd": 4.99,
-            "paypal_yearly_usd": 49.99,
-            "pro_features": ["ai", "hadith", "qa"],
-            "ai_daily_limit": 40,
-            "paypal_plan_monthly_id": "",
-            "paypal_plan_yearly_id": "",
-            "grace_days": 3,
-            "modem_enabled": True,
-            "paypal_enabled": True,
-            "paypal_product_id": "",
-            "shop_name": "Ruju Quran Player",
-            "shop_description": (
-                "A calm Quran player for the home. Includes the device, USB cable, and quick start guide."
-            ),
-            "shop_price_gmd": 4500.0,
-            "shop_price_usd": 79.0,
-            "shop_enabled": True,
-            "shop_media": [],
-            "shop_box_contents": [
-                "Quran Player device", "USB cable", "Quick start guide",
-            ],
-            "modem_renewal_mode": "manual_period",
-        }
+        return defaults
     d = {
         "business_country": row[0],
         "trial_days": int(row[1] or 0),
@@ -709,23 +744,42 @@ def plan_row() -> dict[str, Any]:
         "shop_price_gmd": float(row[16] or 0),
         "shop_price_usd": float(row[17] or 0),
         "shop_enabled": bool(row[18]),
+        "payment_mode": "live" if str(row[21] or "test").lower() == "live" else "test",
+        "paypal_sandbox_product_id": row[22] or "",
+        "paypal_sandbox_plan_monthly_id": row[23] or "",
+        "paypal_sandbox_plan_yearly_id": row[24] or "",
+        "paypal_live_product_id": row[25] or "",
+        "paypal_live_plan_monthly_id": row[26] or "",
+        "paypal_live_plan_yearly_id": row[27] or "",
         "modem_renewal_mode": "manual_period",
     }
+    # Migrate legacy single plan IDs into sandbox slots once.
+    if not d["paypal_sandbox_plan_monthly_id"] and d["paypal_plan_monthly_id"]:
+        d["paypal_sandbox_plan_monthly_id"] = d["paypal_plan_monthly_id"]
+    if not d["paypal_sandbox_plan_yearly_id"] and d["paypal_plan_yearly_id"]:
+        d["paypal_sandbox_plan_yearly_id"] = d["paypal_plan_yearly_id"]
+    if not d["paypal_sandbox_product_id"] and d["paypal_product_id"]:
+        d["paypal_sandbox_product_id"] = d["paypal_product_id"]
+    # Active-mode aliases for older callers.
+    if d["payment_mode"] == "live":
+        d["paypal_plan_monthly_id"] = d["paypal_live_plan_monthly_id"]
+        d["paypal_plan_yearly_id"] = d["paypal_live_plan_yearly_id"]
+        d["paypal_product_id"] = d["paypal_live_product_id"]
+    else:
+        d["paypal_plan_monthly_id"] = d["paypal_sandbox_plan_monthly_id"]
+        d["paypal_plan_yearly_id"] = d["paypal_sandbox_plan_yearly_id"]
+        d["paypal_product_id"] = d["paypal_sandbox_product_id"]
     try:
         d["pro_features"] = json.loads(row[6] or "[]")
     except Exception:
         d["pro_features"] = ["ai", "hadith", "qa"]
     try:
-        d["shop_media"] = json.loads(row[19] or "[]") if len(row) > 19 else []
+        d["shop_media"] = json.loads(row[19] or "[]")
     except Exception:
         d["shop_media"] = []
     try:
-        box = json.loads(row[20] or "[]") if len(row) > 20 else []
-        d["shop_box_contents"] = box if isinstance(box, list) and box else [
-            "Quran Player device", "USB cable", "Quick start guide",
-        ]
+        box = json.loads(row[20] or "[]")
+        d["shop_box_contents"] = box if isinstance(box, list) and box else defaults["shop_box_contents"]
     except Exception:
-        d["shop_box_contents"] = [
-            "Quran Player device", "USB cable", "Quick start guide",
-        ]
+        d["shop_box_contents"] = defaults["shop_box_contents"]
     return d

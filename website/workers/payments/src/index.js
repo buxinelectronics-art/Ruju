@@ -1,16 +1,15 @@
 /**
- * Ruju payments Worker — always-on webhooks + Pro status (Neon).
- * Secrets stay in Cloudflare env only. Idempotent: same event twice is harmless.
+ * Ruju payments Worker — dual-mode (test+live) webhooks + Pro/order status.
+ * Secrets via wrangler secret put only. Idempotent. Mode from verified signature.
  */
 import { neon } from "@neondatabase/serverless";
 
 const CORS_DEFAULT = "https://buxinelectronics-art.github.io";
+let modeCache = { value: "test", at: 0 };
 
 function corsHeaders(env, req) {
   const allowed = String(env.CORS_ORIGINS || CORS_DEFAULT)
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+    .split(",").map((s) => s.trim()).filter(Boolean);
   const origin = req.headers.get("Origin") || "";
   const allow = allowed.includes(origin) ? origin : allowed[0] || "*";
   return {
@@ -37,13 +36,43 @@ function paypalBase(mode) {
   return mode === "live" ? "https://api-m.paypal.com" : "https://api-m.sandbox.paypal.com";
 }
 
+function paypalCreds(env, mode) {
+  if (mode === "live") {
+    return {
+      clientId: env.PAYPAL_LIVE_CLIENT_ID || "",
+      secret: env.PAYPAL_LIVE_SECRET || "",
+      webhookId: env.PAYPAL_LIVE_WEBHOOK_ID || env.PAYPAL_WEBHOOK_ID || "",
+    };
+  }
+  return {
+    clientId: env.PAYPAL_SANDBOX_CLIENT_ID || env.PAYPAL_CLIENT_ID || "",
+    secret: env.PAYPAL_SANDBOX_SECRET || env.PAYPAL_CLIENT_SECRET || "",
+    webhookId: env.PAYPAL_SANDBOX_WEBHOOK_ID || "",
+  };
+}
+
+function modemWebhookSecret(env, mode) {
+  if (mode === "live") return env.MODEM_WEBHOOK_SECRET || "";
+  return env.MODEM_TEST_WEBHOOK_SECRET || env.MODEM_WEBHOOK_SECRET || "";
+}
+
+async function activeMode(db) {
+  const now = Date.now();
+  if (now - modeCache.at < 30000) return modeCache.value;
+  try {
+    const rows = await db`SELECT COALESCE(payment_mode, 'test') AS m FROM plan_settings WHERE id=1`;
+    const m = String(rows[0]?.m || "test").toLowerCase() === "live" ? "live" : "test";
+    modeCache = { value: m, at: now };
+    return m;
+  } catch (_) {
+    return modeCache.value || "test";
+  }
+}
+
 async function hmacHex(secret, rawBytes, algo = "SHA-512") {
   const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: algo },
-    false,
-    ["sign"],
+    "raw", new TextEncoder().encode(secret),
+    { name: "HMAC", hash: algo }, false, ["sign"],
   );
   const sig = await crypto.subtle.sign("HMAC", key, rawBytes);
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -56,17 +85,26 @@ function timingSafeEqualHex(a, b) {
   return out === 0;
 }
 
-async function claimEvent(db, id, provider, eventType, raw) {
+async function claimEvent(db, id, provider, eventType, raw, mode) {
   try {
     await db`
-      INSERT INTO webhook_events (id, provider, event_type, raw_json, processed)
-      VALUES (${id}, ${provider}, ${eventType}, ${raw}, FALSE)
+      INSERT INTO webhook_events (id, provider, event_type, raw_json, processed, mode)
+      VALUES (${id}, ${provider}, ${eventType}, ${raw}, FALSE, ${mode || ""})
     `;
     return true;
   } catch (err) {
-    const msg = String(err && err.message || err);
-    if (/unique|duplicate|already exists/i.test(msg)) return false;
-    throw err;
+    if (/unique|duplicate|already exists/i.test(String(err && err.message || err))) return false;
+    // Older DBs without mode column
+    try {
+      await db`
+        INSERT INTO webhook_events (id, provider, event_type, raw_json, processed)
+        VALUES (${id}, ${provider}, ${eventType}, ${raw}, FALSE)
+      `;
+      return true;
+    } catch (err2) {
+      if (/unique|duplicate|already exists/i.test(String(err2 && err2.message || err2))) return false;
+      throw err2;
+    }
   }
 }
 
@@ -83,27 +121,26 @@ async function graceDays(db) {
   }
 }
 
-async function extendPro(db, productId, days, userId) {
-  const rows = await db`
-    SELECT plan_expires_at FROM devices_meta WHERE product_id=${productId}
-  `;
+async function extendPro(db, productId, days, userId, mode) {
+  const rows = await db`SELECT plan_expires_at, COALESCE(pro_mode,'') AS pm FROM devices_meta WHERE product_id=${productId}`;
   if (!rows.length) return null;
   const now = Date.now();
   let base = now;
   const cur = rows[0].plan_expires_at ? new Date(rows[0].plan_expires_at).getTime() : 0;
-  if (cur > base) base = cur;
+  const same = !rows[0].pm || rows[0].pm === mode;
+  if (same && cur > base) base = cur;
   const newExp = new Date(base + days * 86400000).toISOString();
   if (userId) {
     await db`
       UPDATE devices_meta
-      SET plan='pro', plan_expires_at=${newExp}, cancel_at_period_end=FALSE,
+      SET plan='pro', plan_expires_at=${newExp}, pro_mode=${mode}, cancel_at_period_end=FALSE,
           owner_user_id=COALESCE(owner_user_id, ${userId})
       WHERE product_id=${productId}
     `;
   } else {
     await db`
       UPDATE devices_meta
-      SET plan='pro', plan_expires_at=${newExp}, cancel_at_period_end=FALSE
+      SET plan='pro', plan_expires_at=${newExp}, pro_mode=${mode}, cancel_at_period_end=FALSE
       WHERE product_id=${productId}
     `;
   }
@@ -114,8 +151,7 @@ async function paymentExists(db, provider, providerPaymentId) {
   if (!providerPaymentId) return false;
   const rows = await db`
     SELECT 1 FROM payments
-    WHERE provider=${provider} AND provider_payment_id=${providerPaymentId}
-      AND status='succeeded'
+    WHERE provider=${provider} AND provider_payment_id=${providerPaymentId} AND status='succeeded'
     LIMIT 1
   `;
   return rows.length > 0;
@@ -124,18 +160,15 @@ async function paymentExists(db, provider, providerPaymentId) {
 function parseMeta(raw) {
   if (!raw) return {};
   if (typeof raw === "object") return raw;
-  try {
-    return JSON.parse(String(raw));
-  } catch (_) {
-    return {};
-  }
+  try { return JSON.parse(String(raw)); } catch (_) { return {}; }
 }
 
-async function activateModem(db, payload) {
+async function activateModem(db, payload, mode) {
   const meta = parseMeta(payload.metadata);
   const amount = Number(payload.amount || 0);
   const currency = String(payload.currency || "GMD").toUpperCase();
   const payId = String(payload.id || "");
+  const payMode = String(meta.mode || mode || "test");
 
   if (meta.app === "ruju-shop") {
     const orderId = String(meta.order_id || "");
@@ -144,34 +177,24 @@ async function activateModem(db, payload) {
     const existing = await db`SELECT id, status, amount FROM shop_orders WHERE id=${orderId}`;
     if (existing.length && existing[0].status === "paid") return;
     if (existing.length) {
-      const expected = Number(existing[0].amount || 0);
-      if (Math.abs(expected - amount) > 0.01) return;
-      await db`UPDATE shop_orders SET status='paid', updated_at=NOW() WHERE id=${orderId}`;
+      if (Math.abs(Number(existing[0].amount || 0) - amount) > 0.01) return;
+      await db`UPDATE shop_orders SET status='paid', mode=${payMode}, updated_at=NOW() WHERE id=${orderId}`;
     } else {
       await db`
         INSERT INTO shop_orders
           (id, customer_name, customer_phone, customer_address, quantity, provider,
-           amount, currency, status, fulfillment, provider_ref, metadata_json)
+           amount, currency, status, fulfillment, provider_ref, metadata_json, mode)
         VALUES (
-          ${orderId},
-          ${String(meta.customer_name || "Shop customer")},
-          ${String(meta.customer_phone || "")},
-          ${String(meta.customer_address || "")},
-          ${Math.max(1, Number(meta.quantity || 1))},
-          'modempay',
-          ${amount},
-          ${currency},
-          'paid',
-          'new',
-          ${payId},
-          ${JSON.stringify(meta)}
+          ${orderId}, ${String(meta.customer_name || "Shop customer")},
+          ${String(meta.customer_phone || "")}, ${String(meta.customer_address || "")},
+          ${Math.max(1, Number(meta.quantity || 1))}, 'modempay',
+          ${amount}, ${currency}, 'paid', 'new', ${payId}, ${JSON.stringify(meta)}, ${payMode}
         )
       `;
     }
-    // payments.order_id FK points at subscriptions orders table — leave null for shop.
     await db`
-      INSERT INTO payments (product_id, provider, provider_payment_id, amount, currency, status, raw_json)
-      VALUES (NULL, 'modempay', ${payId}, ${amount}, ${currency}, 'succeeded', ${JSON.stringify(payload)})
+      INSERT INTO payments (provider, provider_payment_id, amount, currency, status, raw_json, mode)
+      VALUES ('modempay', ${payId}, ${amount}, ${currency}, 'succeeded', ${JSON.stringify(payload)}, ${payMode})
     `;
     return;
   }
@@ -180,82 +203,47 @@ async function activateModem(db, payload) {
   const productId = String(meta.product_id || "");
   const period = String(meta.period || "monthly");
   const userId = meta.user_id ? Number(meta.user_id) : null;
-  const orderId = String(meta.order_id || "");
   if (!productId) return;
   if (await paymentExists(db, "modempay", payId)) return;
   const days = period === "yearly" ? 365 : 30;
-  await extendPro(db, productId, days, userId);
-  // Only attach order_id when it exists in orders (Render-created). Pages refs stay null.
-  let orderFk = null;
-  if (orderId) {
-    try {
-      const found = await db`SELECT id FROM orders WHERE id=${orderId}`;
-      if (found.length) orderFk = orderId;
-    } catch (_) {}
-  }
+  await extendPro(db, productId, days, userId, payMode);
   await db`
-    INSERT INTO payments (order_id, user_id, product_id, provider, provider_payment_id, amount, currency, status, raw_json)
-    VALUES (
-      ${orderFk},
-      ${userId},
-      ${productId},
-      'modempay',
-      ${payId},
-      ${amount},
-      ${currency},
-      'succeeded',
-      ${JSON.stringify(payload)}
-    )
+    INSERT INTO payments (user_id, product_id, provider, provider_payment_id, amount, currency, status, raw_json, mode)
+    VALUES (${userId}, ${productId}, 'modempay', ${payId}, ${amount}, ${currency}, 'succeeded', ${JSON.stringify(payload)}, ${payMode})
   `;
   if (userId) {
     await db`
       INSERT INTO subscriptions
-        (user_id, product_id, provider, period, status, current_period_end, cancel_at_period_end)
-      VALUES (
-        ${userId},
-        ${productId},
-        'modempay',
-        ${period},
-        'active',
-        NOW() + (${String(days)} || ' days')::interval,
-        TRUE
-      )
+        (user_id, product_id, provider, period, status, current_period_end, cancel_at_period_end, mode)
+      VALUES (${userId}, ${productId}, 'modempay', ${period}, 'active',
+              NOW() + (${String(days)} || ' days')::interval, TRUE, ${payMode})
     `;
-  }
-  if (orderFk) {
-    try {
-      await db`UPDATE orders SET status='paid', updated_at=NOW() WHERE id=${orderFk} AND status <> 'paid'`;
-    } catch (_) {}
   }
 }
 
-async function activatePaypal(db, resource, eventType) {
+async function activatePaypal(db, resource, eventType, mode) {
   const custom = String(resource.custom_id || resource.custom || "");
-  let productId = "";
-  let period = "monthly";
-  let userId = null;
-  let orderId = "";
-  let appKind = "";
+  let productId = "", period = "monthly", userId = null, orderId = "", appKind = "";
+  const payMode = mode || "test";
 
   if (custom.startsWith("ruju-shop:")) {
     appKind = "shop";
     orderId = custom.slice("ruju-shop:".length);
   } else if (custom.startsWith("ruju:")) {
-    appKind = "sub";
     const parts = custom.split(":");
-    // ruju:orderId  OR  ruju:pid:period:userId:ref
-    if (parts.length >= 4) {
+    if (parts.length >= 4 && (parts[2] === "monthly" || parts[2] === "yearly")) {
+      appKind = "sub";
       productId = parts[1];
-      period = parts[2] === "yearly" ? "yearly" : "monthly";
+      period = parts[2];
       userId = parts[3] ? Number(parts[3]) : null;
       orderId = parts[4] || "";
     } else {
       orderId = parts[1] || "";
+      appKind = "sub";
     }
   }
 
   const payId = String(resource.id || "");
-
   if (appKind === "shop" && orderId) {
     if (await paymentExists(db, "paypal", payId)) return;
     const amountObj = resource.amount || resource.purchase_units?.[0]?.amount || {};
@@ -264,31 +252,27 @@ async function activatePaypal(db, resource, eventType) {
     const existing = await db`SELECT id, status FROM shop_orders WHERE id=${orderId}`;
     if (existing.length && existing[0].status === "paid") return;
     if (existing.length) {
-      await db`UPDATE shop_orders SET status='paid', updated_at=NOW() WHERE id=${orderId}`;
+      await db`UPDATE shop_orders SET status='paid', mode=${payMode}, updated_at=NOW() WHERE id=${orderId}`;
     } else {
       await db`
         INSERT INTO shop_orders
           (id, customer_name, customer_phone, customer_address, quantity, provider,
-           amount, currency, status, fulfillment, provider_ref, metadata_json)
-        VALUES (
-          ${orderId}, 'Shop customer', '', '', 1, 'paypal',
-          ${amount || 0}, ${currency}, 'paid', 'new', ${payId}, ${JSON.stringify({ custom })}
-        )
+           amount, currency, status, fulfillment, provider_ref, metadata_json, mode)
+        VALUES (${orderId}, 'Shop customer', '', '', 1, 'paypal',
+                ${amount || 0}, ${currency}, 'paid', 'new', ${payId}, ${JSON.stringify({ custom })}, ${payMode})
       `;
     }
     await db`
-      INSERT INTO payments (provider, provider_payment_id, amount, currency, status, raw_json)
-      VALUES ('paypal', ${payId}, ${amount || 0}, ${currency}, 'succeeded', ${JSON.stringify(resource)})
+      INSERT INTO payments (provider, provider_payment_id, amount, currency, status, raw_json, mode)
+      VALUES ('paypal', ${payId}, ${amount || 0}, ${currency}, 'succeeded', ${JSON.stringify(resource)}, ${payMode})
     `;
     return;
   }
 
-  // Subscription path
   if (!productId && resource.billing_agreement_id) {
-    const subId = resource.billing_agreement_id;
     const subs = await db`
       SELECT product_id, user_id, period FROM subscriptions
-      WHERE provider_sub_id=${subId} ORDER BY id DESC LIMIT 1
+      WHERE provider_sub_id=${resource.billing_agreement_id} ORDER BY id DESC LIMIT 1
     `;
     if (subs.length) {
       productId = subs[0].product_id;
@@ -296,12 +280,9 @@ async function activatePaypal(db, resource, eventType) {
       period = subs[0].period || "monthly";
     }
   }
-
   if (!productId && orderId) {
     try {
-      const orders = await db`
-        SELECT id, user_id, product_id, period FROM orders WHERE id=${orderId}
-      `;
+      const orders = await db`SELECT user_id, product_id, period FROM orders WHERE id=${orderId}`;
       if (orders.length) {
         productId = orders[0].product_id;
         userId = orders[0].user_id;
@@ -309,64 +290,46 @@ async function activatePaypal(db, resource, eventType) {
       }
     } catch (_) {}
   }
-
   if (!productId) return;
   if (await paymentExists(db, "paypal", payId)) return;
-
   const days = period === "yearly" ? 365 : 30;
-  await extendPro(db, productId, days, userId);
+  await extendPro(db, productId, days, userId, payMode);
   const amountObj = resource.amount || {};
   const amount = Number(amountObj.total || amountObj.value || 0);
   const currency = String(amountObj.currency || amountObj.currency_code || "USD");
-  let orderFk = null;
-  if (orderId) {
-    try {
-      const found = await db`SELECT id FROM orders WHERE id=${orderId}`;
-      if (found.length) orderFk = orderId;
-    } catch (_) {}
-  }
   await db`
-    INSERT INTO payments (order_id, user_id, product_id, provider, provider_payment_id, amount, currency, status, raw_json)
-    VALUES (
-      ${orderFk}, ${userId}, ${productId}, 'paypal', ${payId},
-      ${amount}, ${currency}, 'succeeded', ${JSON.stringify(resource)}
-    )
+    INSERT INTO payments (user_id, product_id, provider, provider_payment_id, amount, currency, status, raw_json, mode)
+    VALUES (${userId}, ${productId}, 'paypal', ${payId}, ${amount}, ${currency}, 'succeeded', ${JSON.stringify(resource)}, ${payMode})
   `;
   const subId = eventType.startsWith("BILLING") ? resource.id : resource.billing_agreement_id;
   if (subId && userId) {
     await db`
       INSERT INTO subscriptions
-        (user_id, product_id, provider, provider_sub_id, period, status, current_period_end)
-      VALUES (
-        ${userId}, ${productId}, 'paypal', ${subId}, ${period}, 'active',
-        NOW() + (${String(days)} || ' days')::interval
-      )
+        (user_id, product_id, provider, provider_sub_id, period, status, current_period_end, mode)
+      VALUES (${userId}, ${productId}, 'paypal', ${subId}, ${period}, 'active',
+              NOW() + (${String(days)} || ' days')::interval, ${payMode})
     `;
   }
-  if (orderFk) {
-    try {
-      await db`UPDATE orders SET status='paid', updated_at=NOW() WHERE id=${orderFk}`;
-    } catch (_) {}
+}
+
+async function detectModemMode(env, rawBytes, signature) {
+  if (!signature) return null;
+  for (const mode of ["test", "live"]) {
+    const secret = modemWebhookSecret(env, mode);
+    if (!secret) continue;
+    const expected = await hmacHex(secret, rawBytes, "SHA-512");
+    if (timingSafeEqualHex(expected, String(signature).toLowerCase())) return mode;
   }
+  return null;
 }
 
-async function verifyModem(env, rawBytes, signature) {
-  const secret = env.MODEM_WEBHOOK_SECRET || "";
-  if (!secret || !signature) return false;
-  const expected = await hmacHex(secret, rawBytes, "SHA-512");
-  return timingSafeEqualHex(expected, String(signature).toLowerCase());
-}
-
-async function verifyPaypal(env, headers, body) {
-  const cid = env.PAYPAL_CLIENT_ID || "";
-  const secret = env.PAYPAL_CLIENT_SECRET || "";
-  const wid = env.PAYPAL_WEBHOOK_ID || "";
-  if (!cid || !secret || !wid) return false;
-  const mode = (env.PAYMENT_MODE || "test") === "live" ? "live" : "test";
+async function verifyPaypalMode(env, headers, body, mode) {
+  const { clientId, secret, webhookId } = paypalCreds(env, mode);
+  if (!clientId || !secret || !webhookId) return false;
   const tokenRes = await fetch(`${paypalBase(mode)}/v1/oauth2/token`, {
     method: "POST",
     headers: {
-      Authorization: "Basic " + btoa(`${cid}:${secret}`),
+      Authorization: "Basic " + btoa(`${clientId}:${secret}`),
       "Content-Type": "application/x-www-form-urlencoded",
     },
     body: "grant_type=client_credentials",
@@ -375,17 +338,14 @@ async function verifyPaypal(env, headers, body) {
   const { access_token } = await tokenRes.json();
   const verifyRes = await fetch(`${paypalBase(mode)}/v1/notifications/verify-webhook-signature`, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${access_token}`,
-      "Content-Type": "application/json",
-    },
+    headers: { Authorization: `Bearer ${access_token}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       auth_algo: headers.get("paypal-auth-algo"),
       cert_url: headers.get("paypal-cert-url"),
       transmission_id: headers.get("paypal-transmission-id"),
       transmission_sig: headers.get("paypal-transmission-sig"),
       transmission_time: headers.get("paypal-transmission-time"),
-      webhook_id: wid,
+      webhook_id: webhookId,
       webhook_event: body,
     }),
   });
@@ -394,69 +354,61 @@ async function verifyPaypal(env, headers, body) {
   return out.verification_status === "SUCCESS";
 }
 
+async function detectPaypalMode(env, headers, body) {
+  if (await verifyPaypalMode(env, headers, body, "test")) return "test";
+  if (await verifyPaypalMode(env, headers, body, "live")) return "live";
+  return null;
+}
+
 async function handleModemWebhook(env, req) {
   const raw = await req.arrayBuffer();
   const sig = req.headers.get("x-modem-signature") || "";
-  if (!(await verifyModem(env, raw, sig))) {
-    return new Response("Invalid signature", { status: 400 });
-  }
+  const mode = await detectModemMode(env, raw, sig);
+  if (!mode) return new Response("Invalid signature", { status: 400 });
   const text = new TextDecoder().decode(raw);
   let event;
-  try {
-    event = JSON.parse(text);
-  } catch (_) {
-    return new Response("Bad JSON", { status: 400 });
-  }
+  try { event = JSON.parse(text); } catch (_) { return new Response("Bad JSON", { status: 400 }); }
   const payload = event.payload || event.data || {};
-  const eid = `${payload.id || ""}:${event.event || ""}` || `modem:${await hmacHex("x", raw, "SHA-256")}`;
+  const eid = `${payload.id || ""}:${event.event || ""}`.slice(0, 200) || `modem:${Date.now()}`;
   const db = sql(env);
-  const fresh = await claimEvent(db, eid.slice(0, 200), "modempay", String(event.event || ""), text);
+  const fresh = await claimEvent(db, eid, "modempay", String(event.event || ""), text, mode);
   if (!fresh) return new Response("", { status: 200 });
   const ev = event.event || "";
   if (["charge.succeeded", "payment.succeeded", "paymentrequest.success", "payment_intent.succeeded"].includes(ev)) {
-    await activateModem(db, payload);
+    await activateModem(db, payload, mode);
   }
-  await markProcessed(db, eid.slice(0, 200));
+  await markProcessed(db, eid);
   return new Response("", { status: 200 });
 }
 
 async function handlePaypalWebhook(env, req) {
   const text = await req.text();
   let body;
-  try {
-    body = JSON.parse(text);
-  } catch (_) {
-    return new Response("Bad JSON", { status: 400 });
-  }
-  if (!(await verifyPaypal(env, req.headers, body))) {
-    return new Response("Invalid signature", { status: 400 });
-  }
+  try { body = JSON.parse(text); } catch (_) { return new Response("Bad JSON", { status: 400 }); }
+  const mode = await detectPaypalMode(env, req.headers, body);
+  if (!mode) return new Response("Invalid signature", { status: 400 });
   const eid = String(body.id || "");
   if (!eid) return new Response("Missing id", { status: 400 });
   const db = sql(env);
-  const fresh = await claimEvent(db, eid, "paypal", String(body.event_type || ""), text);
+  const fresh = await claimEvent(db, eid, "paypal", String(body.event_type || ""), text, mode);
   if (!fresh) return new Response("", { status: 200 });
   const et = body.event_type || "";
   const resource = body.resource || {};
   if (["BILLING.SUBSCRIPTION.ACTIVATED", "PAYMENT.SALE.COMPLETED"].includes(et)) {
-    await activatePaypal(db, resource, et);
+    await activatePaypal(db, resource, et, mode);
   } else if (["CHECKOUT.ORDER.APPROVED", "CHECKOUT.ORDER.COMPLETED", "PAYMENT.CAPTURE.COMPLETED"].includes(et)) {
-    await activatePaypal(db, resource, et);
+    await activatePaypal(db, resource, et, mode);
   } else if (["BILLING.SUBSCRIPTION.CANCELLED", "BILLING.SUBSCRIPTION.SUSPENDED", "BILLING.SUBSCRIPTION.EXPIRED"].includes(et)) {
     const subId = resource.id;
     if (subId) {
       const status = /CANCEL|EXPIRED/.test(et) ? "cancelled" : "suspended";
-      await db`
-        UPDATE subscriptions SET status=${status}, cancel_at_period_end=TRUE, updated_at=NOW()
-        WHERE provider_sub_id=${subId}
-      `;
-      const rows = await db`
-        SELECT product_id FROM subscriptions WHERE provider_sub_id=${subId} ORDER BY id DESC LIMIT 1
-      `;
+      await db`UPDATE subscriptions SET status=${status}, cancel_at_period_end=TRUE, updated_at=NOW() WHERE provider_sub_id=${subId}`;
+      const rows = await db`SELECT product_id FROM subscriptions WHERE provider_sub_id=${subId} ORDER BY id DESC LIMIT 1`;
       if (rows[0]?.product_id) {
-        await db`
-          UPDATE devices_meta SET cancel_at_period_end=TRUE WHERE product_id=${rows[0].product_id}
-        `;
+        await db`UPDATE devices_meta SET cancel_at_period_end=TRUE WHERE product_id=${rows[0].product_id}`;
+        if (/EXPIRED|CANCEL/.test(et) && /EXPIRED/.test(et)) {
+          await db`UPDATE devices_meta SET plan='free', plan_expires_at=NOW() WHERE product_id=${rows[0].product_id}`;
+        }
       }
     }
   }
@@ -466,24 +418,26 @@ async function handlePaypalWebhook(env, req) {
 
 async function proStatus(env, req, productId) {
   const db = sql(env);
+  const active = await activeMode(db);
   const grace = await graceDays(db);
   const rows = await db`
-    SELECT plan, plan_expires_at, trial_ends_at, cancel_at_period_end, name
+    SELECT plan, plan_expires_at, trial_ends_at, cancel_at_period_end, name, COALESCE(pro_mode,'') AS pro_mode
     FROM devices_meta WHERE product_id=${productId}
   `;
   if (!rows.length) {
-    return json(env, req, { product_id: productId, plan: "free", you_are_pro: false });
+    return json(env, req, { product_id: productId, plan: "free", you_are_pro: false, mode: active });
   }
   const row = rows[0];
   const now = Date.now();
   const graceMs = grace * 86400000;
   let plan = String(row.plan || "free").toLowerCase();
   let exp = row.plan_expires_at ? new Date(row.plan_expires_at).getTime() : 0;
+  const proMode = (row.pro_mode || active || "test").toLowerCase();
   let youArePro = false;
-  if (plan === "pro" && exp && exp + graceMs > now) youArePro = true;
+  if (plan === "pro" && exp && exp + graceMs > now && proMode === active) youArePro = true;
   else if (row.trial_ends_at) {
     const t = new Date(row.trial_ends_at).getTime();
-    if (t + graceMs > now) {
+    if (t + graceMs > now && active === "test") {
       youArePro = true;
       plan = "pro";
       exp = t;
@@ -497,20 +451,24 @@ async function proStatus(env, req, productId) {
     you_are_pro: youArePro,
     plan_expires_at: exp ? new Date(exp).toISOString() : null,
     cancel_at_period_end: Boolean(row.cancel_at_period_end),
+    pro_mode: proMode,
+    mode: active,
     source: "worker",
   });
 }
 
 async function shopOrderStatus(env, req, orderId) {
   const db = sql(env);
+  const active = await activeMode(db);
   const rows = await db`
-    SELECT id, status, fulfillment, amount, currency, quantity
+    SELECT id, status, fulfillment, amount, currency, quantity, COALESCE(mode,'test') AS mode
     FROM shop_orders WHERE id=${orderId}
   `;
   if (!rows.length) {
-    return json(env, req, { id: orderId, paid: false, status: "unknown" });
+    return json(env, req, { id: orderId, paid: false, status: "unknown", mode: active });
   }
   const r = rows[0];
+  const realPaid = r.status === "paid" && String(r.mode) === active;
   return json(env, req, {
     id: r.id,
     status: r.status,
@@ -518,7 +476,9 @@ async function shopOrderStatus(env, req, orderId) {
     amount: Number(r.amount),
     currency: r.currency,
     quantity: Number(r.quantity),
-    paid: r.status === "paid",
+    paid: realPaid,
+    mode: r.mode,
+    active_mode: active,
     source: "worker",
   });
 }
@@ -531,7 +491,20 @@ export default {
     }
     try {
       if (url.pathname === "/" || url.pathname === "/health") {
-        return json(env, req, { ok: true, service: "ruju-payments", mode: env.PAYMENT_MODE || "test" });
+        let mode = "unknown";
+        try { mode = await activeMode(sql(env)); } catch (_) {}
+        return json(env, req, {
+          ok: true,
+          service: "ruju-payments",
+          mode,
+          secrets_hint: {
+            database: Boolean(env.DATABASE_URL),
+            modem_test: Boolean(env.MODEM_TEST_WEBHOOK_SECRET),
+            modem_live: Boolean(env.MODEM_WEBHOOK_SECRET),
+            paypal_sandbox: Boolean(env.PAYPAL_SANDBOX_CLIENT_ID && env.PAYPAL_SANDBOX_SECRET && env.PAYPAL_SANDBOX_WEBHOOK_ID),
+            paypal_live: Boolean(env.PAYPAL_LIVE_CLIENT_ID && env.PAYPAL_LIVE_SECRET && (env.PAYPAL_LIVE_WEBHOOK_ID || env.PAYPAL_WEBHOOK_ID)),
+          },
+        });
       }
       if (url.pathname === "/webhooks/modempay" && req.method === "POST") {
         return await handleModemWebhook(env, req);
@@ -540,12 +513,10 @@ export default {
         return await handlePaypalWebhook(env, req);
       }
       if (url.pathname.startsWith("/pro/") && req.method === "GET") {
-        const pid = decodeURIComponent(url.pathname.slice("/pro/".length));
-        return await proStatus(env, req, pid);
+        return await proStatus(env, req, decodeURIComponent(url.pathname.slice("/pro/".length)));
       }
       if (url.pathname.startsWith("/shop/orders/") && req.method === "GET") {
-        const oid = decodeURIComponent(url.pathname.slice("/shop/orders/".length));
-        return await shopOrderStatus(env, req, oid);
+        return await shopOrderStatus(env, req, decodeURIComponent(url.pathname.slice("/shop/orders/".length)));
       }
       return json(env, req, { error: "Not found" }, 404);
     } catch (err) {

@@ -12,23 +12,30 @@ API = "https://api.modempay.com"
 
 
 def _secret(mode: str) -> str:
-    if mode == "live":
-        return (os.getenv("MODEM_LIVE_SECRET") or "").strip()
-    return (os.getenv("MODEM_TEST_SECRET") or "").strip()
+    from billing import mode as paymode
+    return paymode.modem_secret(mode)
 
 
 def _webhook_secret(mode: str) -> str:
-    if mode == "live":
-        return (os.getenv("MODEM_WEBHOOK_SECRET") or "").strip()
-    return (os.getenv("MODEM_TEST_WEBHOOK_SECRET") or "").strip()
+    from billing import mode as paymode
+    return paymode.modem_webhook_secret(mode)
 
 
 def status(mode: str) -> dict[str, Any]:
-    ok = bool(_secret(mode) and _webhook_secret(mode))
+    from billing import mode as paymode
+    pk, _ = paymode.modem_public_key(mode)
+    ok = bool(_secret(mode) and _webhook_secret(mode) and pk)
+    msg = []
+    if not _secret(mode):
+        msg.append("Set MODEM_TEST_SECRET or MODEM_LIVE_SECRET")
+    if not _webhook_secret(mode):
+        msg.append("Set MODEM_TEST_WEBHOOK_SECRET or MODEM_WEBHOOK_SECRET")
+    if not pk:
+        msg.append("Set MODEM_TEST_PUBLIC_KEY / MODEM_LIVE_PUBLIC_KEY (or MODEM_PUBLIC_KEY)")
     return {
         "configured": ok,
         "mode": mode,
-        "message": "" if ok else "Set MODEM_* secrets for this PAYMENT_MODE",
+        "message": "; ".join(msg),
     }
 
 

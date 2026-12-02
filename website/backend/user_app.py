@@ -205,18 +205,37 @@ def device_has_pro(product_id: str) -> bool:
     if not db.available():
         return False
     row = db.execute(
-        "SELECT plan, plan_expires_at, trial_ends_at FROM devices_meta WHERE product_id=%s",
+        "SELECT plan, plan_expires_at, trial_ends_at, COALESCE(pro_mode,'') FROM devices_meta WHERE product_id=%s",
         (product_id,), fetch="one",
     )
     if not row:
         return False
     plan, exp = _effective_plan({"plan": row[0], "plan_expires_at": row[1], "trial_ends_at": row[2]})
-    return plan == "pro"
+    if plan != "pro":
+        return False
+    # Test payments never grant real (live) Pro and vice versa.
+    try:
+        import billing
+        active = billing.payment_mode()
+    except Exception:
+        active = "test"
+    pro_mode = (row[3] or active or "test").lower()
+    if pro_mode not in ("test", "live"):
+        pro_mode = active
+    return pro_mode == active
 
 
-def extend_pro(product_id: str, days: int, user_id: int | None = None):
+def extend_pro(product_id: str, days: int, user_id: int | None = None, mode: str | None = None):
+    try:
+        import billing
+        active = billing.payment_mode()
+    except Exception:
+        active = "test"
+    pay_mode = (mode or active or "test").lower()
+    if pay_mode not in ("test", "live"):
+        pay_mode = active
     row = db.execute(
-        "SELECT plan_expires_at FROM devices_meta WHERE product_id=%s",
+        "SELECT plan_expires_at, COALESCE(pro_mode,'') FROM devices_meta WHERE product_id=%s",
         (product_id,), fetch="one",
     )
     base = _now()
@@ -224,14 +243,16 @@ def extend_pro(product_id: str, days: int, user_id: int | None = None):
         cur = row[0]
         if cur.tzinfo is None:
             cur = cur.replace(tzinfo=timezone.utc)
-        if cur > base:
+        # Only extend from current end if same mode Pro is already active.
+        same_mode = (row[1] or "") == pay_mode or not row[1]
+        if same_mode and cur > base:
             base = cur
     new_exp = base + timedelta(days=days)
     db.execute(
-        """UPDATE devices_meta SET plan='pro', plan_expires_at=%s,
+        """UPDATE devices_meta SET plan='pro', plan_expires_at=%s, pro_mode=%s,
            cancel_at_period_end=FALSE, owner_user_id=COALESCE(owner_user_id,%s)
            WHERE product_id=%s""",
-        (new_exp, user_id, product_id),
+        (new_exp, pay_mode, user_id, product_id),
     )
     return new_exp
 
@@ -1283,7 +1304,8 @@ def user_payments():
 def webhook_modem():
     raw = request.get_data()
     sig = request.headers.get("x-modem-signature", "")
-    if not billing.verify_modem_signature(raw, sig):
+    detected = billing.verify_modem_signature_detect(raw, sig)
+    if not detected:
         return "Invalid signature", 400
     try:
         event = json.loads(raw.decode("utf-8"))
@@ -1295,17 +1317,19 @@ def webhook_modem():
     if db.execute("SELECT 1 FROM webhook_events WHERE id=%s", (eid,), fetch="one"):
         return "", 200
     db.execute(
-        "INSERT INTO webhook_events (id, provider, event_type, raw_json) VALUES (%s,'modempay',%s,%s)",
-        (eid, str(event.get("event") or ""), raw.decode("utf-8", "replace")),
+        "INSERT INTO webhook_events (id, provider, event_type, raw_json, mode) VALUES (%s,'modempay',%s,%s,%s)",
+        (eid, str(event.get("event") or ""), raw.decode("utf-8", "replace"), detected),
     )
     ev = event.get("event") or ""
     payload = event.get("payload") or event.get("data") or {}
+    if isinstance(payload.get("metadata"), dict):
+        payload["metadata"]["mode"] = payload["metadata"].get("mode") or detected
     if ev in ("charge.succeeded", "payment.succeeded", "paymentrequest.success", "payment_intent.succeeded"):
         meta = payload.get("metadata") or {}
         if meta.get("app") == "ruju-shop":
-            _activate_shop_modem(payload)
+            _activate_shop_modem(payload, detected)
         else:
-            _activate_modem_charge(payload)
+            _activate_modem_charge(payload, detected)
     elif ev in ("charge.failed", "charge.cancelled", "payment.failed", "payment.cancelled"):
         _modem_fail(payload, ev)
     elif ev in ("charge.refunded", "payment.refunded"):
@@ -1350,11 +1374,45 @@ def _modem_refund(payload: dict):
             )
 
 
-def _activate_modem_charge(payload: dict):
+def _activate_modem_charge(payload: dict, mode: str = "test"):
     meta = payload.get("metadata") or {}
     if meta.get("app") != "ruju":
         return
+    pay_mode = str(meta.get("mode") or mode or "test")
+    product_id = str(meta.get("product_id") or "")
+    period = str(meta.get("period") or "monthly")
+    user_id = meta.get("user_id")
+    try:
+        user_id = int(user_id) if user_id not in (None, "") else None
+    except Exception:
+        user_id = None
     order_id = meta.get("order_id")
+    amount = float(payload.get("amount") or 0)
+    currency = str(payload.get("currency") or "GMD").upper()
+    pay_id = str(payload.get("id") or "")
+    if pay_id and db.execute(
+        "SELECT 1 FROM payments WHERE provider='modempay' AND provider_payment_id=%s AND status='succeeded'",
+        (pay_id,), fetch="one",
+    ):
+        return
+
+    # Pages-first path: metadata alone (no prior orders row).
+    if product_id and (not order_id or str(order_id).startswith("pages_")):
+        days = 365 if period == "yearly" else 30
+        extend_pro(product_id, days, user_id, mode=pay_mode)
+        db.execute(
+            """INSERT INTO payments (user_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json,mode)
+               VALUES (%s,%s,'modempay',%s,%s,%s,'succeeded',%s,%s)""",
+            (user_id, product_id, pay_id, amount, currency, json.dumps(payload), pay_mode),
+        )
+        if user_id:
+            db.execute(
+                """INSERT INTO subscriptions (user_id,product_id,provider,period,status,current_period_end,cancel_at_period_end,mode)
+                   VALUES (%s,%s,'modempay',%s,'active',NOW()+(%s||' days')::interval,TRUE,%s)""",
+                (user_id, product_id, period, str(days), pay_mode),
+            )
+        return
+
     if not order_id:
         return
     order = db.execute(
@@ -1363,36 +1421,33 @@ def _activate_modem_charge(payload: dict):
     )
     if not order or order[6] == "paid":
         return
-    amount = float(payload.get("amount") or 0)
-    currency = str(payload.get("currency") or "").upper()
     if abs(amount - float(order[4])) > 0.01 or currency != str(order[5]).upper():
         db.audit("webhook", "modem_amount_mismatch", f"{order_id}:{amount}:{currency}")
         return
     days = 30 if order[3] == "monthly" else 365
-    extend_pro(order[2], days, order[1])
-    db.execute("UPDATE orders SET status='paid', updated_at=NOW() WHERE id=%s", (order_id,))
+    extend_pro(order[2], days, order[1], mode=pay_mode)
+    db.execute("UPDATE orders SET status='paid', mode=%s, updated_at=NOW() WHERE id=%s", (pay_mode, order_id))
     db.execute(
-        """INSERT INTO payments (order_id,user_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json)
-           VALUES (%s,%s,%s,'modempay',%s,%s,%s,'succeeded',%s)""",
-        (order_id, order[1], order[2], str(payload.get("id") or ""), amount, currency, json.dumps(payload)),
+        """INSERT INTO payments (order_id,user_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json,mode)
+           VALUES (%s,%s,%s,'modempay',%s,%s,%s,'succeeded',%s,%s)""",
+        (order_id, order[1], order[2], pay_id, amount, currency, json.dumps(payload), pay_mode),
     )
     db.execute(
-        """INSERT INTO subscriptions (user_id,product_id,provider,period,status,current_period_end,cancel_at_period_end)
-           VALUES (%s,%s,'modempay',%s,'active',NOW()+(%s||' days')::interval,TRUE)""",
-        (order[1], order[2], order[3], str(days)),
+        """INSERT INTO subscriptions (user_id,product_id,provider,period,status,current_period_end,cancel_at_period_end,mode)
+           VALUES (%s,%s,'modempay',%s,'active',NOW()+(%s||' days')::interval,TRUE,%s)""",
+        (order[1], order[2], order[3], str(days), pay_mode),
     )
 
 
 @bp.post("/api/webhooks/paypal")
 def webhook_paypal():
     body = request.get_json(silent=True) or {}
-    headers = {k.upper().replace("_", "-"): v for k, v in request.headers.items()}
-    # Normalize common PayPal header names
     hmap = {k: request.headers.get(k) for k in (
         "PAYPAL-AUTH-ALGO", "PAYPAL-CERT-URL", "PAYPAL-TRANSMISSION-ID",
         "PAYPAL-TRANSMISSION-SIG", "PAYPAL-TRANSMISSION-TIME",
     )}
-    if not billing.verify_paypal_webhook(hmap, body):
+    detected = billing.verify_paypal_webhook_detect(hmap, body)
+    if not detected:
         return "Invalid signature", 400
     eid = str(body.get("id") or "")
     if not eid:
@@ -1400,15 +1455,15 @@ def webhook_paypal():
     if db.execute("SELECT 1 FROM webhook_events WHERE id=%s", (eid,), fetch="one"):
         return "", 200
     db.execute(
-        "INSERT INTO webhook_events (id, provider, event_type, raw_json) VALUES (%s,'paypal',%s,%s)",
-        (eid, str(body.get("event_type") or ""), json.dumps(body)),
+        "INSERT INTO webhook_events (id, provider, event_type, raw_json, mode) VALUES (%s,'paypal',%s,%s,%s)",
+        (eid, str(body.get("event_type") or ""), json.dumps(body), detected),
     )
     et = body.get("event_type") or ""
     resource = body.get("resource") or {}
     if et in ("BILLING.SUBSCRIPTION.ACTIVATED", "PAYMENT.SALE.COMPLETED"):
-        _activate_paypal(resource, et)
+        _activate_paypal(resource, et, detected)
     elif et in ("CHECKOUT.ORDER.APPROVED", "CHECKOUT.ORDER.COMPLETED", "PAYMENT.CAPTURE.COMPLETED"):
-        _activate_shop_paypal(resource, et)
+        _activate_shop_paypal(resource, et, detected)
     elif et in ("BILLING.SUBSCRIPTION.CANCELLED", "BILLING.SUBSCRIPTION.SUSPENDED", "BILLING.SUBSCRIPTION.EXPIRED"):
         _paypal_status(resource, et)
     elif et in ("PAYMENT.SALE.REFUNDED", "PAYMENT.SALE.REVERSED", "PAYMENT.CAPTURE.REFUNDED"):
@@ -1417,12 +1472,55 @@ def webhook_paypal():
     return "", 200
 
 
-def _activate_paypal(resource: dict, et: str):
+def _activate_paypal(resource: dict, et: str, mode: str = "test"):
     custom = str(resource.get("custom_id") or resource.get("custom") or "")
+    pay_mode = mode or "test"
+    product_id = ""
+    period = "monthly"
+    user_id = None
     order_id = ""
-    if custom.startswith("ruju:"):
+    # Pages custom_id: ruju:pid:period:userId:ref
+    if custom.startswith("ruju:") and custom.count(":") >= 3:
+        parts = custom.split(":")
+        if len(parts) >= 4 and parts[1] and parts[2] in ("monthly", "yearly"):
+            product_id = parts[1]
+            period = parts[2]
+            try:
+                user_id = int(parts[3]) if parts[3] not in ("", "0") else None
+            except Exception:
+                user_id = None
+            order_id = parts[4] if len(parts) > 4 else ""
+        else:
+            order_id = parts[1] if len(parts) > 1 else ""
+    elif custom.startswith("ruju:"):
         order_id = custom.split(":", 1)[1]
-    # SALE completed may nest custom differently
+
+    pay_id = str(resource.get("id") or "")
+    if pay_id and db.execute(
+        "SELECT 1 FROM payments WHERE provider='paypal' AND provider_payment_id=%s AND status='succeeded'",
+        (pay_id,), fetch="one",
+    ):
+        return
+
+    if product_id:
+        days = 365 if period == "yearly" else 30
+        extend_pro(product_id, days, user_id, mode=pay_mode)
+        amount = float((resource.get("amount") or {}).get("total") or (resource.get("amount") or {}).get("value") or 0)
+        currency = (resource.get("amount") or {}).get("currency") or (resource.get("amount") or {}).get("currency_code") or "USD"
+        db.execute(
+            """INSERT INTO payments (user_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json,mode)
+               VALUES (%s,%s,'paypal',%s,%s,%s,'succeeded',%s,%s)""",
+            (user_id, product_id, pay_id, amount, currency, json.dumps(resource), pay_mode),
+        )
+        sub_id = resource.get("id") if et.startswith("BILLING") else resource.get("billing_agreement_id")
+        if sub_id and user_id:
+            db.execute(
+                """INSERT INTO subscriptions (user_id,product_id,provider,provider_sub_id,period,status,current_period_end,mode)
+                   VALUES (%s,%s,'paypal',%s,%s,'active',NOW()+(%s||' days')::interval,%s)""",
+                (user_id, product_id, sub_id, period, str(days), pay_mode),
+            )
+        return
+
     if not order_id and "billing_agreement_id" in resource:
         sub_id = resource.get("billing_agreement_id")
         sub = db.execute(
@@ -1431,13 +1529,13 @@ def _activate_paypal(resource: dict, et: str):
         )
         if sub:
             days = 30 if sub[2] == "monthly" else 365
-            extend_pro(sub[0], days, sub[1])
+            extend_pro(sub[0], days, sub[1], mode=pay_mode)
             amount = float((resource.get("amount") or {}).get("total") or 0)
             currency = (resource.get("amount") or {}).get("currency") or "USD"
             db.execute(
-                """INSERT INTO payments (user_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json)
-                   VALUES (%s,%s,'paypal',%s,%s,%s,'succeeded',%s)""",
-                (sub[1], sub[0], str(resource.get("id") or ""), amount, currency, json.dumps(resource)),
+                """INSERT INTO payments (user_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json,mode)
+                   VALUES (%s,%s,'paypal',%s,%s,%s,'succeeded',%s,%s)""",
+                (sub[1], sub[0], pay_id, amount, currency, json.dumps(resource), pay_mode),
             )
             return
     if not order_id:
@@ -1449,20 +1547,20 @@ def _activate_paypal(resource: dict, et: str):
     if not order:
         return
     days = 30 if order[3] == "monthly" else 365
-    extend_pro(order[2], days, order[1])
-    db.execute("UPDATE orders SET status='paid', updated_at=NOW() WHERE id=%s", (order_id,))
+    extend_pro(order[2], days, order[1], mode=pay_mode)
+    db.execute("UPDATE orders SET status='paid', mode=%s, updated_at=NOW() WHERE id=%s", (pay_mode, order_id))
     sub_id = resource.get("id") if et.startswith("BILLING") else resource.get("billing_agreement_id")
     if sub_id:
         db.execute(
-            """INSERT INTO subscriptions (user_id,product_id,provider,provider_sub_id,period,status,current_period_end)
-               VALUES (%s,%s,'paypal',%s,%s,'active',NOW()+(%s||' days')::interval)""",
-            (order[1], order[2], sub_id, order[3], str(days)),
+            """INSERT INTO subscriptions (user_id,product_id,provider,provider_sub_id,period,status,current_period_end,mode)
+               VALUES (%s,%s,'paypal',%s,%s,'active',NOW()+(%s||' days')::interval,%s)""",
+            (order[1], order[2], sub_id, order[3], str(days), pay_mode),
         )
     amount = float(order[4])
     db.execute(
-        """INSERT INTO payments (order_id,user_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json)
-           VALUES (%s,%s,%s,'paypal',%s,%s,%s,'succeeded',%s)""",
-        (order_id, order[1], order[2], str(resource.get("id") or ""), amount, order[5], json.dumps(resource)),
+        """INSERT INTO payments (order_id,user_id,product_id,provider,provider_payment_id,amount,currency,status,raw_json,mode)
+           VALUES (%s,%s,%s,'paypal',%s,%s,%s,'succeeded',%s,%s)""",
+        (order_id, order[1], order[2], pay_id, amount, order[5], json.dumps(resource), pay_mode),
     )
 
 
@@ -1500,32 +1598,55 @@ def _paypal_refund(resource: dict):
 
 
 # ---------- shop (one-time device purchase) + renewal helpers ----------
-def _activate_shop_modem(payload: dict):
+def _activate_shop_modem(payload: dict, mode: str = "test"):
     meta = payload.get("metadata") or {}
     if meta.get("app") != "ruju-shop":
         return
     order_id = meta.get("order_id")
     if not order_id:
         return
+    pay_mode = str(meta.get("mode") or mode or "test")
+    amount = float(payload.get("amount") or 0)
+    currency = str(payload.get("currency") or "GMD").upper()
+    pay_id = str(payload.get("id") or "")
     order = db.execute(
         "SELECT id,amount,currency,status FROM shop_orders WHERE id=%s",
         (order_id,), fetch="one",
     )
-    if not order or order[3] == "paid":
+    if order and order[3] == "paid":
         return
-    amount = float(payload.get("amount") or 0)
-    currency = str(payload.get("currency") or "").upper()
-    if abs(amount - float(order[1])) > 0.01 or currency != str(order[2]).upper():
-        db.audit("webhook", "shop_modem_amount_mismatch", f"{order_id}:{amount}")
-        return
+    if order:
+        if abs(amount - float(order[1])) > 0.01 or currency != str(order[2]).upper():
+            db.audit("webhook", "shop_modem_amount_mismatch", f"{order_id}:{amount}")
+            return
+        db.execute(
+            "UPDATE shop_orders SET status='paid', mode=%s, updated_at=NOW() WHERE id=%s",
+            (pay_mode, order_id),
+        )
+    else:
+        db.execute(
+            """INSERT INTO shop_orders
+               (id,customer_name,customer_phone,customer_address,quantity,provider,
+                amount,currency,status,fulfillment,provider_ref,metadata_json,mode)
+               VALUES (%s,%s,%s,%s,%s,'modempay',%s,%s,'paid','new',%s,%s,%s)""",
+            (
+                order_id,
+                str(meta.get("customer_name") or "Shop customer"),
+                str(meta.get("customer_phone") or ""),
+                str(meta.get("customer_address") or ""),
+                max(1, int(meta.get("quantity") or 1)),
+                amount, currency, pay_id, json.dumps(meta), pay_mode,
+            ),
+        )
     db.execute(
-        "UPDATE shop_orders SET status='paid', updated_at=NOW() WHERE id=%s",
-        (order_id,),
+        """INSERT INTO payments (provider,provider_payment_id,amount,currency,status,raw_json,mode)
+           VALUES ('modempay',%s,%s,%s,'succeeded',%s,%s)""",
+        (pay_id, amount, currency, json.dumps(payload), pay_mode),
     )
-    db.audit("webhook", "shop_paid_modem", order_id)
+    db.audit("webhook", "shop_paid_modem", f"{order_id}:{pay_mode}")
 
 
-def _activate_shop_paypal(resource: dict, et: str):
+def _activate_shop_paypal(resource: dict, et: str, mode: str = "test"):
     custom = ""
     for unit in resource.get("purchase_units") or []:
         custom = str(unit.get("custom_id") or "")
@@ -1536,25 +1657,46 @@ def _activate_shop_paypal(resource: dict, et: str):
     if not custom.startswith("ruju-shop:"):
         return
     order_id = custom.split(":", 1)[1]
+    pay_mode = mode or "test"
+    amount_obj = resource.get("amount") or {}
+    if not amount_obj and (resource.get("purchase_units") or []):
+        amount_obj = (resource.get("purchase_units") or [{}])[0].get("amount") or {}
+    amount = float(amount_obj.get("value") or amount_obj.get("total") or 0)
+    currency = str(amount_obj.get("currency_code") or amount_obj.get("currency") or "USD").upper()
+    pay_id = str(resource.get("id") or "")
     order = db.execute(
         "SELECT id,amount,currency,status,provider_ref FROM shop_orders WHERE id=%s",
         (order_id,), fetch="one",
     )
-    if not order or order[3] == "paid":
+    if order and order[3] == "paid":
         return
     # Capture if approved but not yet completed.
-    if et == "CHECKOUT.ORDER.APPROVED" and order[4]:
+    if order and et == "CHECKOUT.ORDER.APPROVED" and order[4]:
         try:
             from billing import paypal as pp
-            pp.capture_order(billing.payment_mode(), order[4])
+            pp.capture_order(pay_mode, order[4])
         except Exception:
             current_app.logger.exception("paypal shop capture from webhook")
             return
+    if order:
+        db.execute(
+            "UPDATE shop_orders SET status='paid', mode=%s, updated_at=NOW() WHERE id=%s",
+            (pay_mode, order_id),
+        )
+    else:
+        db.execute(
+            """INSERT INTO shop_orders
+               (id,customer_name,customer_phone,customer_address,quantity,provider,
+                amount,currency,status,fulfillment,provider_ref,metadata_json,mode)
+               VALUES (%s,'Shop customer','','',1,'paypal',%s,%s,'paid','new',%s,%s,%s)""",
+            (order_id, amount, currency, pay_id, json.dumps({"custom": custom}), pay_mode),
+        )
     db.execute(
-        "UPDATE shop_orders SET status='paid', updated_at=NOW() WHERE id=%s",
-        (order_id,),
+        """INSERT INTO payments (provider,provider_payment_id,amount,currency,status,raw_json,mode)
+           VALUES ('paypal',%s,%s,%s,'succeeded',%s,%s)""",
+        (pay_id, amount, currency, json.dumps(resource), pay_mode),
     )
-    db.audit("webhook", "shop_paid_paypal", order_id)
+    db.audit("webhook", "shop_paid_paypal", f"{order_id}:{pay_mode}")
 
 
 def _maybe_capture_shop_paypal(order_id: str):
@@ -1680,7 +1822,8 @@ def shop_order_status(oid):
 def subscription_status():
     """Pro status + renewal reminders for the app (7/3/1 days before Modem period ends)."""
     rows = db.execute(
-        """SELECT product_id, name, plan, plan_expires_at, trial_ends_at, cancel_at_period_end
+        """SELECT product_id, name, plan, plan_expires_at, trial_ends_at, cancel_at_period_end,
+                  COALESCE(pro_mode,'')
            FROM devices_meta WHERE owner_user_id=%s ORDER BY claimed_at DESC NULLS LAST""",
         (g.user["id"],), fetch="all",
     ) or []
@@ -1688,16 +1831,18 @@ def subscription_status():
     any_pro = False
     reminders = []
     now = _now()
+    active_mode = billing.payment_mode()
     for r in rows:
         plan, exp = _effective_plan({"plan": r[2], "plan_expires_at": r[3], "trial_ends_at": r[4]})
-        is_pro = plan == "pro"
+        pro_mode = (r[6] or active_mode or "test").lower()
+        is_pro = plan == "pro" and pro_mode == active_mode
         any_pro = any_pro or is_pro
         days_left = None
         if exp:
             if exp.tzinfo is None:
                 exp = exp.replace(tzinfo=timezone.utc)
             days_left = int((exp - now).total_seconds() // 86400)
-        # Modem-style period: remind at 7, 3, 1 days before end.
+        # Modem Pay: period purchase (no auto card renew). Remind at 7, 3, 1 days.
         if is_pro and days_left is not None and days_left in (7, 3, 1, 0):
             reminders.append({
                 "product_id": r[0],
@@ -1705,11 +1850,11 @@ def subscription_status():
                 "days_left": max(0, days_left),
                 "message": (
                     "Subscription ended — renew to use AI"
-                    if days_left <= 0 and plan != "pro"
+                    if days_left <= 0
                     else f"Your Pro access ends in {max(0, days_left)} day(s). Renew now so you keep AI."
                 ),
             })
-        if not is_pro and r[2] == "pro":
+        if not is_pro and r[2] == "pro" and pro_mode == active_mode:
             reminders.append({
                 "product_id": r[0],
                 "name": r[1],
@@ -1717,10 +1862,15 @@ def subscription_status():
                 "message": "Subscription ended, renew to use AI",
             })
         devices.append({
-            "id": r[0], "name": r[1], "plan": plan,
+            "id": r[0], "name": r[1], "plan": "pro" if is_pro else "free",
             "plan_expires_at": exp.isoformat() if exp else None,
             "cancel_at_period_end": bool(r[5]),
             "days_left": days_left,
             "you_are_pro": is_pro,
+            "pro_mode": pro_mode,
         })
-    return jsonify(any_pro=any_pro, devices=devices, reminders=reminders, grace_days=_grace_days())
+    return jsonify(
+        any_pro=any_pro, devices=devices, reminders=reminders,
+        grace_days=_grace_days(), mode=active_mode,
+        modem_renewal_mode="manual_period",
+    )

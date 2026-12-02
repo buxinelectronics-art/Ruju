@@ -12,8 +12,24 @@
       (window.RUJU_WORKER || "").replace(/\/$/, "") ||
       (plans && plans.worker_base) ||
       (product && product.worker_base) ||
-      ""
+      "https://ruju.buxinelectronics.workers.dev"
     ).replace(/\/$/, "");
+  }
+
+  function ensureTestBanner(mode) {
+    let el = document.getElementById("test-mode-banner");
+    if (mode === "test" || mode === "testing") {
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "test-mode-banner";
+        el.className = "test-mode-banner";
+        el.textContent = "TEST MODE — no real charges";
+        document.body.prepend(el);
+      }
+      el.classList.remove("hidden");
+    } else if (el) {
+      el.classList.add("hidden");
+    }
   }
 
   function showWake(on, text, showRetry) {
@@ -295,13 +311,28 @@
     if (planRes && planRes.ok) {
       plans = await planRes.json();
       if (plans.worker_base) window.RUJU_WORKER = plans.worker_base;
+      ensureTestBanner(plans.mode || "test");
+    } else {
+      ensureTestBanner((product && product.mode) || "test");
     }
     const paypalOk = await setupPaypal().catch(() => false);
-    const modemOk = plans && plans.modem_enabled !== false && plans.modem_public_key;
+    const modemOk = plans && plans.modem_enabled !== false && !!(plans.modem_public_key || "").trim();
     $("pay-modem").classList.toggle("hidden", !modemOk);
+    const reasons = [];
+    if (plans && plans.paypal_enabled !== false && !(plans.paypal_client_id || "").trim()) {
+      reasons.push("PayPal Client ID not published yet");
+    }
+    if (plans && plans.modem_enabled !== false && !(plans.modem_public_key || "").trim()) {
+      reasons.push("Modem public key not published yet");
+    }
     if (!paypalOk && !modemOk) {
       $("pay-coming").style.display = "block";
+      $("pay-coming").textContent = "Payments coming soon. Product details above are ready.";
+    } else {
+      $("pay-coming").style.display = "none";
     }
+    // Admin-facing hint only in console — customers see friendly copy above.
+    if (reasons.length) console.info("[Ruju shop Admin]", reasons.join("; "));
   }
 
   $("buy-now").addEventListener("click", () => {

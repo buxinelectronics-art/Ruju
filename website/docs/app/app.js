@@ -145,7 +145,23 @@
 
   function workerBase() {
     const fromPlans = state.plans && state.plans.worker_base;
-    return (window.RUJU_WORKER || fromPlans || "").replace(/\/$/, "");
+    return (window.RUJU_WORKER || fromPlans || "https://ruju.buxinelectronics.workers.dev").replace(/\/$/, "");
+  }
+
+  function ensureTestBanner(mode) {
+    let el = document.getElementById("test-mode-banner");
+    if ((mode || "test") === "test") {
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "test-mode-banner";
+        el.className = "test-mode-banner";
+        el.textContent = "TEST MODE — no real charges";
+        document.body.prepend(el);
+      }
+      el.classList.remove("hidden");
+    } else if (el) {
+      el.classList.add("hidden");
+    }
   }
 
   function showWakeOverlay(on, text, showRetry) {
@@ -670,14 +686,17 @@
         const plans = await r.json();
         state.plans = plans;
         if (plans.worker_base) window.RUJU_WORKER = plans.worker_base;
+        ensureTestBanner(plans.mode || "test");
+        const modemPk = (plans.modem_public_key || "").trim();
+        const paypalCid = (plans.paypal_client_id || "").trim();
+        const planIds = !!(plans.paypal_plan_monthly_id && plans.paypal_plan_yearly_id);
         state.providers = {
           modempay: {
-            configured: !!(plans.modem_enabled !== false && plans.modem_public_key),
+            configured: !!(plans.modem_enabled !== false && modemPk),
             enabled: plans.modem_enabled !== false,
           },
           paypal: {
-            configured: !!(plans.paypal_enabled !== false && plans.paypal_client_id
-              && (plans.paypal_plan_monthly_id || plans.paypal_plan_yearly_id)),
+            configured: !!(plans.paypal_enabled !== false && paypalCid && planIds),
             enabled: plans.paypal_enabled !== false,
           },
         };

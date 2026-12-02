@@ -15,5 +15,6 @@
     }
   ],
   "enabled": true,
+  "mode": "test",
   "updated_at": "2026-12-02T00:00:00Z"
 }

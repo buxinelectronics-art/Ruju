@@ -151,10 +151,21 @@
   </section>
 
   <section id="tab-billing" hidden>
+    <div class="box" id="payModeBox">
+      <b>Payment mode</b>
+      <p class="hint">One switch for shop + app + Worker + webhooks + PayPal plan IDs. Saving publishes public catalogs to GitHub Pages.</p>
+      <div class="actions" style="margin:10px 0;gap:10px;flex-wrap:wrap">
+        <button type="button" id="payModeTest" style="width:auto;background:#c4a35a;color:#24352f">Testing</button>
+        <button type="button" id="payModeLive" style="width:auto;background:#b94a48;color:#fff">Live</button>
+      </div>
+      <p id="payModeBadge" class="hint" style="font-weight:800"></p>
+      <p id="payModeKeys" class="hint"></p>
+      <p id="payModeMsg" class="hint"></p>
+    </div>
     <div class="box" id="payProviders"></div>
     <form id="paySettings" class="box">
       <b>Subscription prices</b>
-      <p class="hint">App shows these prices. Modem Pay = GMD period purchase (30/365 days). PayPal = auto-renew USD plans.</p>
+      <p class="hint">App shows these prices. Modem Pay = GMD period purchase (30/365 days, reminders at 7/3/1 — no auto card charge). PayPal = auto-renew USD plans.</p>
       <label class="row"><span>Modem Pay On</span><input id="pay_modem_enabled" type="checkbox" checked></label>
       <label class="row"><span>PayPal On</span><input id="pay_paypal_enabled" type="checkbox" checked></label>
       <label class="row"><span>Grace days after end</span><input id="pay_grace_days" name="grace_days" type="number" min="0" max="30" value="3"></label>
@@ -165,11 +176,14 @@
       <label class="row"><span>PayPal monthly (USD)</span><input id="pay_paypal_monthly_usd" name="paypal_monthly_usd" type="number" min="0" step="any"></label>
       <label class="row"><span>PayPal yearly (USD)</span><input id="pay_paypal_yearly_usd" name="paypal_yearly_usd" type="number" min="0" step="any"></label>
       <label class="row"><span>AI daily limit</span><input id="pay_ai_daily_limit" name="ai_daily_limit" type="number" min="0" step="1"></label>
-      <label class="row"><span>PayPal plan ID (monthly)</span><input id="pay_paypal_plan_monthly_id" name="paypal_plan_monthly_id"></label>
-      <label class="row"><span>PayPal plan ID (yearly)</span><input id="pay_paypal_plan_yearly_id" name="paypal_plan_yearly_id"></label>
+      <label class="row"><span>PayPal plan ID (monthly, active mode)</span><input id="pay_paypal_plan_monthly_id" name="paypal_plan_monthly_id" readonly></label>
+      <label class="row"><span>PayPal plan ID (yearly, active mode)</span><input id="pay_paypal_plan_yearly_id" name="paypal_plan_yearly_id" readonly></label>
       <label class="row"><span>Pro features (comma-separated)</span><input id="pay_pro_features" name="pro_features" placeholder="ai, hadith, qa"></label>
-      <label class="row"><span>Also create new PayPal plans now</span><input id="pay_sync_paypal_plans" type="checkbox"></label>
-      <p class="hint">Changing PayPal prices creates new plans for new buyers. Existing PayPal subscribers keep their old price until they cancel and subscribe again.</p>
+      <div class="actions" style="margin:8px 0;gap:8px;flex-wrap:wrap">
+        <button type="button" id="createPaypalPlans" style="width:auto">Create PayPal plans</button>
+        <label class="row" style="width:auto;margin:0"><span>Force new plans</span><input id="pay_force_paypal_plans" type="checkbox"></label>
+      </div>
+      <p class="hint">Creates monthly + yearly plans for the <b>active mode</b> from the USD prices above. If plans already exist they are reused. Changing the price and forcing new plans creates new IDs — existing subscribers keep their approved price until they cancel and subscribe again.</p>
       <hr>
       <b>Shop (device one-time sale)</b>
       <p class="hint">Saving publishes public catalog JSON to GitHub Pages (no secrets). Shop page reads that file with Render off.</p>
@@ -2588,6 +2602,32 @@ $("userSearch").onkeydown = e => {
   if (e.key === "Enter") { e.preventDefault(); run(async () => { await loadUsers(); }); }
 };
 
+function fillPayMode(plans, keys) {
+  const mode = (plans && plans.payment_mode) || (keys && keys.mode) || "test";
+  const badge = $("payModeBadge");
+  if (mode === "live") {
+    badge.textContent = "LIVE MODE — real money";
+    badge.style.color = "#b94a48";
+  } else {
+    badge.textContent = "TESTING MODE — sandbox / test keys";
+    badge.style.color = "#8a6a1a";
+  }
+  const k = keys || {};
+  const lines = [
+    "Active mode keys (present/missing — values never shown):",
+    "PayPal Client ID: " + (k.paypal_client_id_present ? "present" : "MISSING"),
+    "PayPal Secret: " + (k.paypal_secret_present ? "present" : "MISSING"),
+    "PayPal Webhook ID: " + (k.paypal_webhook_id_present ? "present" : "MISSING"),
+    "Modem secret: " + (k.modem_secret_present ? "present" : "MISSING"),
+    "Modem webhook secret: " + (k.modem_webhook_secret_present ? "present" : "MISSING"),
+    "Modem public key: " + (k.modem_public_key_present ? ("present — " + (k.modem_public_key_source || "")) : ("MISSING — " + (k.modem_public_key_source || ""))),
+    "Worker: " + (k.worker_base || "—"),
+  ];
+  if (k.live && !k.live.ok) {
+    lines.push("Live blocked until: " + (k.live.missing || []).join("; "));
+  }
+  $("payModeKeys").textContent = lines.join(" · ");
+}
 function fillPaySettings(plans) {
   const p = plans || {};
   $("pay_business_country").value = p.business_country || "";
@@ -2623,25 +2663,67 @@ function renderProviders(d) {
   provBox.replaceChildren(el("b", { text: "Payment providers" }));
   const providers = d.providers || {};
   const mode = providers.mode || "—";
-  provBox.appendChild(el("p", { text: "Mode: " + mode + " (test/live)" }));
+  const plans = d.plans || {};
+  fillPayMode(plans, providers.keys || {});
+  provBox.appendChild(el("p", { text: "Active mode: " + mode }));
   ["modempay", "paypal"].forEach(key => {
     const st = providers[key] || {};
     const line = el("p");
     const label = key === "modempay" ? "ModemPay" : "PayPal";
     if (st.configured) {
       line.className = "ok";
-      line.textContent = label + ": configured · " + (st.mode || mode);
+      line.textContent = label + ": ready for buttons · " + (st.mode || mode);
     } else {
       line.className = "err";
-      line.textContent = label + ": disabled / not configured" +
+      line.textContent = label + ": not ready for buttons" +
         (st.message ? " — " + st.message : "");
     }
     provBox.appendChild(line);
   });
+  if (providers.worker_base) {
+    provBox.appendChild(el("p", { class: "hint", text: "Worker: " + providers.worker_base }));
+  }
   if (providers.public_url) {
     provBox.appendChild(el("p", { class: "hint", text: "Public URL: " + providers.public_url }));
   }
 }
+async function setPaymentMode(mode) {
+  const msg = $("payModeMsg");
+  if (mode === "live") {
+    const ok = confirm(
+      "Switch to LIVE? Real money will be charged. Continue only if live keys, webhook IDs and PayPal live plan IDs are ready."
+    );
+    if (!ok) return;
+  }
+  msg.textContent = "Saving mode…";
+  msg.className = "hint";
+  try {
+    const r = await call("/payments/mode", "POST", { mode });
+    fillPaySettings(r.plans || {});
+    fillPayMode(r.plans || {}, r.keys || {});
+    msg.textContent = r.note || ("Mode: " + mode);
+    msg.className = "hint ok";
+    setMsg(msg.textContent, true);
+    paymentsCache = null;
+    await loadBilling();
+  } catch (e) {
+    msg.textContent = e.message || "Could not switch mode";
+    msg.className = "hint err";
+    setMsg(msg.textContent, false);
+  }
+}
+$("payModeTest").onclick = () => run(async () => { await setPaymentMode("test"); });
+$("payModeLive").onclick = () => run(async () => { await setPaymentMode("live"); });
+$("createPaypalPlans").onclick = () => run(async () => {
+  const r = await call("/payments/create-paypal-plans", "POST", {
+    force: $("pay_force_paypal_plans").checked,
+  });
+  $("pay_force_paypal_plans").checked = false;
+  fillPaySettings(r.plans || {});
+  setMsg(r.note || "PayPal plans ready.", true);
+  paymentsCache = null;
+  await loadBilling();
+});
 function renderSubs(d) {
   const subs = d.subscribers || d.subscriptions || [];
   const subBox = $("paySubs");
@@ -2801,7 +2883,6 @@ $("paySettings").onsubmit = e => {
     paypal_plan_monthly_id: $("pay_paypal_plan_monthly_id").value.trim() || null,
     paypal_plan_yearly_id: $("pay_paypal_plan_yearly_id").value.trim() || null,
     pro_features: features,
-    sync_paypal_plans: $("pay_sync_paypal_plans").checked,
     shop_enabled: $("pay_shop_enabled").checked,
     shop_name: $("pay_shop_name").value.trim() || null,
     shop_description: $("pay_shop_description").value.trim() || null,
@@ -2819,7 +2900,6 @@ $("paySettings").onsubmit = e => {
     const r = await call("/payments/settings", "POST", body);
     paymentsCache = null;
     fillPaySettings(r.plans || body);
-    $("pay_sync_paypal_plans").checked = false;
     const cat = $("catalogPublishMsg");
     if (r.github && r.github.published) {
       cat.textContent = r.github.message || "Published to GitHub";

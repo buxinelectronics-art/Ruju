@@ -122,6 +122,14 @@ h1 {
 .legal { margin-top: 22px; font-size: 0.85rem; color: var(--muted); }
 .legal a { color: var(--accent); }
 .hidden { display: none !important; }
+.test-mode-banner {
+  background: #f3e7c8;
+  color: #6b5218;
+  text-align: center;
+  font-weight: 800;
+  padding: 10px 12px;
+  letter-spacing: 0.04em;
+}
 
 .media-rail {
   display: grid;
