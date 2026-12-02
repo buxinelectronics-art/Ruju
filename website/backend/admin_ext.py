@@ -358,11 +358,8 @@ def payments_set_mode():
         log.info("payments_mode rejected invalid_mode=%s", want)
         return jsonify(error="mode must be test or live"), 400
 
-    schema = db.ensure_payment_schema()
-    if not schema.get("ok") and schema.get("errors"):
-        # Still try UPDATE — column may already exist from a partial apply.
-        log.warning("payments_mode schema warnings: %s", "; ".join(schema["errors"])[:300])
-
+    # Schema ensure is cached after first success — cheap on warm process.
+    db.ensure_payment_schema()
     try:
         plan = db.plan_row()
     except db.DatabaseUnavailable as ex:
@@ -387,7 +384,6 @@ def payments_set_mode():
             step="set_payment_mode",
         )
     except db.DatabaseUnavailable as ex:
-        # One more schema pass then retry once.
         db.ensure_payment_schema()
         try:
             db.execute(
@@ -405,10 +401,12 @@ def payments_set_mode():
     elapsed_ms = int((time.time() - t0) * 1000)
     print(f"[payments_mode] saved mode={want} elapsed_ms={elapsed_ms}", flush=True)
     log.info("payments_mode saved mode=%s elapsed_ms=%s", want, elapsed_ms)
+    # Avoid extra DB round-trips on the hot path — reuse plan we already loaded.
+    plan["payment_mode"] = want
     return jsonify(
         ok=True,
         mode=want,
-        plans=db.plan_row(),
+        plans=plan,
         note=note,
         github={"published": False, "status": "running", "message": "Publishing in background"},
         keys=billing.provider_status().get("keys"),

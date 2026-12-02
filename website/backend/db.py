@@ -13,6 +13,8 @@ DATABASE_URL = os.getenv("DATABASE_URL", "")
 
 _lock = threading.Lock()
 _migrated = False
+_payment_schema_ok = False
+_payment_schema_lock = threading.Lock()
 
 
 class DatabaseUnavailable(Exception):
@@ -465,12 +467,16 @@ def execute(sql: str, args: tuple = (), fetch: str | None = None, step: str = "q
 def ensure_payment_schema() -> dict[str, Any]:
     """Add payment_mode / plan-ID columns if missing. Safe to run many times. Never deletes data."""
     import logging
+    global _payment_schema_ok
     log = logging.getLogger("ruju.db")
     out: dict[str, Any] = {"ok": True, "applied": 0, "errors": []}
     if not DATABASE_URL:
         out["ok"] = False
         out["errors"].append("DATABASE_URL not set")
         return out
+    with _payment_schema_lock:
+        if _payment_schema_ok:
+            return {"ok": True, "applied": 0, "errors": [], "cached": True}
     try:
         with connect() as conn:
             # Ensure shop_orders exists before ALTER … ADD mode on it.
@@ -512,6 +518,9 @@ def ensure_payment_schema() -> dict[str, Any]:
                     out["ok"] = False
                     out["errors"].append(_client_db_message(ex, short))
         log.info("ensure_payment_schema applied=%s ok=%s", out["applied"], out["ok"])
+        if out.get("ok"):
+            with _payment_schema_lock:
+                _payment_schema_ok = True
     except DatabaseUnavailable as ex:
         out["ok"] = False
         out["errors"].append(str(ex))

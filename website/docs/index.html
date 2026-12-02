@@ -643,6 +643,25 @@ let usersCache = [];
 let selectedUserId = null;
 let paymentsCache = null;
 
+async function wakeServer(statusEl) {
+  // Render free tier sleeps — wake before Admin payment calls so mode switch is not stuck on “Saving…”.
+  if (statusEl) {
+    statusEl.textContent = "Waking server… (Neon is fine; Render may take up to a minute if it was asleep)";
+    statusEl.className = "hint";
+  }
+  for (let i = 0; i < 6; i++) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 20000);
+      const r = await fetch(API + "/api/health", { signal: ctrl.signal, cache: "no-store" });
+      clearTimeout(t);
+      if (r.ok) return true;
+    } catch (_) {}
+    await new Promise((res) => setTimeout(res, 2000));
+  }
+  return false;
+}
+
 async function call(path, method = "GET", body) {
   const url = API + "/api/admin" + path;
   const init = {
@@ -654,7 +673,10 @@ async function call(path, method = "GET", body) {
   let lastErr = null;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      r = await fetch(url, init);
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 45000);
+      r = await fetch(url, { ...init, signal: ctrl.signal });
+      clearTimeout(t);
       lastErr = null;
       break;
     } catch (e) {
@@ -664,9 +686,12 @@ async function call(path, method = "GET", body) {
     }
   }
   if (!r) {
+    const aborted = lastErr && (lastErr.name === "AbortError" || /aborted/i.test(String(lastErr.message || "")));
     throw new Error(
-      (lastErr && lastErr.message === "Failed to fetch")
-        ? "Cannot reach the server (Failed to fetch). Redeploy Render, then hard-refresh Admin and try again."
+      aborted
+        ? "Server took too long (often a cold start). Wait a few seconds and try again."
+        : (lastErr && lastErr.message === "Failed to fetch")
+        ? "Cannot reach the server. Open Admin again in a minute (Render may be waking up)."
         : ((lastErr && lastErr.message) || "Network error")
     );
   }
@@ -2780,6 +2805,11 @@ async function setPaymentMode(mode) {
   msg.className = "hint";
   if (pub) { pub.textContent = ""; pub.className = "hint"; }
   try {
+    const awake = await wakeServer(msg);
+    if (!awake) {
+      throw new Error("Could not wake the server. Try again in a minute.");
+    }
+    msg.textContent = "Saving mode…";
     const r = await call("/payments/mode", "POST", { mode });
     fillPaySettings(r.plans || {});
     fillPayMode(r.plans || {}, r.keys || {});
@@ -3058,6 +3088,7 @@ $("login").onsubmit = e => {
   e.preventDefault();
   password = $("password").value;
   run(async () => {
+    await wakeServer($("msg"));
     await loadDevices();
     sessionStorage.setItem(PW_KEY, password);
     enterApp();
@@ -3066,6 +3097,7 @@ $("login").onsubmit = e => {
 if (password) {
   $("password").value = password;
   run(async () => {
+    await wakeServer($("msg"));
     await loadDevices();
     enterApp();
   });
