@@ -1,4 +1,4 @@
-const CACHE = "ruju-app-gh-v6-device-screens-noauth";
+const CACHE = "ruju-app-gh-v7-device-screens-home";
 const PRECACHE = ["./", "./index.html", "./app.css", "./app.js", "./plans.json", "./manifest.json", "./icon.svg"];
 
 self.addEventListener("install", (event) => {

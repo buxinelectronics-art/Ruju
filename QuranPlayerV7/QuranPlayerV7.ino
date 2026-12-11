@@ -85,7 +85,7 @@
   // Set from Admin for THIS board — never commit real values to GitHub.
   #define PRODUCT_ID   "QP-4DECB7E7"
   #define DEVICE_TOKEN "tkauNdTk5xpW3d-iXXYSrBjMv1gu1FQpvsP5Yv34gfc"
- #define FW_VERSION   "9.3" // Permanent menu screens; never-empty menu; Wi-Fi sticky
+ #define FW_VERSION   "9.4" // Home carousel+weather; menu sync; optional screens default off
   #define SALAWAT_FS_PATH "/salawat.mp3"
   #define SALAWAT_MAX_BYTES (150U * 1024U)
   // Default content site (dashboard can override per device). No trailing slash.
@@ -145,7 +145,7 @@
  static const size_t   FLAC_BLOCK     = 1024;
  static const uint32_t AI_REPLY_MS    = 60000;              // a sleeping server is slow
  static const uint32_t HELLO_MS       = 300000;             // linked fallback (busy/playback)
- static const uint32_t HELLO_IDLE_MS  = 45000;              // [FIX-B6] idle settings poll ~45s
+ static const uint32_t HELLO_IDLE_MS  = 30000;              // idle settings / screen-list poll ~30s
   // Was 55000 (blocked valid downloads). Gate on free + largest block; Serial logs
   // host/free/maxblk before each connect — retune from device measurements.
   static const uint32_t TLS_HEAP_MIN       = 16000;
@@ -558,6 +558,7 @@
   static void companionSavePack();
   static void companionParseFeatures(const char* body);
   static void companionParseQuran(const char* body);
+  static void weatherFetchOnce();
   static int parseHmToMin(const char* s);
   // Wi-Fi control + status LED (GPIO9 active-HIGH)
   static bool lightOn = true;
@@ -2324,8 +2325,13 @@
   static bool uiStartApplied = false;
  
   static const uint8_t UI_MENU_DEFAULT[] = {
-    MK_QURAN, MK_USTAZ, MK_ADHAN, MK_HURUF, MK_HADITH, MK_QA, MK_SONGS, MK_AZKAR, MK_SETTINGS
+    MK_QURAN, MK_USTAZ, MK_SETTINGS
   };
+  // Nav carousel: index 0 is Home (dashboard); then visible menu keys.
+  static const uint8_t NAV_HOME = 0xFF;
+  static uint8_t navKeys[MK_COUNT + 1];
+  static uint8_t navCount = 1;
+  static int8_t homeSlide = 0;   // short slide animation offset (px)
  
   static const char* const MENU_LABELS[MK_COUNT] = {
     "Quran", "Ustaz", "Adhan", "Huruf", "Hadith", "Q&A", "Songs", "Azkar", "Settings", "Tasbih",
@@ -2354,6 +2360,8 @@
     uiMenuKeyCount = (uint8_t)(sizeof(UI_MENU_DEFAULT) / sizeof(UI_MENU_DEFAULT[0]));
     memcpy(uiMenuKeys, UI_MENU_DEFAULT, uiMenuKeyCount);
   }
+
+  static void uiRebuildNav();  // defined with featApplyMenu
 
   // Quran / Ustaz / Settings can never be hidden (Home is SCR_HOME, not a menu key).
   static void uiEnsurePermanentVisible() {
@@ -2385,6 +2393,15 @@
       uiVisibleKeys[2] = MK_SETTINGS;
       uiVisibleCount = 3;
     }
+    // Keep Settings last in the visible list.
+    for (uint8_t i = 0; i + 1 < uiVisibleCount; i++) {
+      if (uiVisibleKeys[i] == MK_SETTINGS) {
+        uint8_t t = uiVisibleKeys[i];
+        uiVisibleKeys[i] = uiVisibleKeys[i + 1];
+        uiVisibleKeys[i + 1] = t;
+      }
+    }
+    uiRebuildNav();
   }
  
   static void uiApplyBrightness() {
@@ -2759,17 +2776,36 @@
     homeToastShow("Bookmark saved", 2500);
   }
  
+  // Menu visibility comes only from companion ui.menu / ui.hidden (app Device screens).
+  // Do NOT override hidden from feature flags — that was wiping app selections after sync.
+  static bool uiKeyEnabled(uint8_t mk) {
+    if (mk >= MK_COUNT) return false;
+    if (mk == MK_QURAN || mk == MK_USTAZ || mk == MK_SETTINGS) return true;
+    for (uint8_t i = 0; i < uiVisibleCount; i++)
+      if (uiVisibleKeys[i] == mk) return true;
+    return false;
+  }
+
+  static void uiRebuildNav() {
+    navKeys[0] = NAV_HOME;
+    navCount = 1;
+    // Settings last: walk visible keys excluding settings, then append settings if present.
+    for (uint8_t i = 0; i < uiVisibleCount && navCount < sizeof(navKeys); i++) {
+      uint8_t k = uiVisibleKeys[i];
+      if (k == MK_SETTINGS) continue;
+      navKeys[navCount++] = k;
+    }
+    bool hasSet = false;
+    for (uint8_t i = 0; i < uiVisibleCount; i++)
+      if (uiVisibleKeys[i] == MK_SETTINGS) { hasSet = true; break; }
+    if (hasSet && navCount < sizeof(navKeys))
+      navKeys[navCount++] = MK_SETTINGS;
+    if (homeSel >= (int)navCount) homeSel = navCount ? navCount - 1 : 0;
+  }
+
   static void featApplyMenu() {
-    auto setHide = [&](uint8_t mk, bool show) {
-      if (show) uiHiddenMask &= ~(uint16_t)(1u << mk);
-      else uiHiddenMask |= (uint16_t)(1u << mk);
-    };
-    setHide(MK_TASBIH, featTasbih);
-    setHide(MK_AYAH, featDailyAyah);
-    setHide(MK_DUA, featDailyDua);
-    setHide(MK_NAMES, featNames99);
     uiRebuildVisible();
-    uiSavePrefs();
+    uiRebuildNav();
   }
  
   static void companionParseFeatures(const char* body) {
@@ -3318,10 +3354,19 @@
   static void companionFetch(uint32_t gen) {
     client.stop();
     helloRunning = true;
-    int code = aiGetRequest(gen, "/api/device/companion") ? aiReadReply(gen) : 0;
+    char cpath[56];
+    snprintf(cpath, sizeof(cpath), "/api/device/companion?v=%u", (unsigned)companionVer);
+    int code = aiGetRequest(gen, cpath) ? aiReadReply(gen) : 0;
     helloRunning = false;
     aiClient.stop();
     if (code != 200) return;
+    // Tiny unchanged ACK — keep current prefs, still mark applied.
+    if (jsonInt(aiBody, "\"unchanged\"", 0) == 1) {
+      companionWantVer = (uint32_t)jsonInt(aiBody, "\"companion_version\"", (int)companionVer);
+      companionVer = companionWantVer ? companionWantVer : companionVer;
+      companionNeedFetch = false;
+      return;
+    }
  #if DOC_HEAP_LOG
     LOGF("companion apply heap=%u maxblk=%u minEver=%u\n",
          (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(), (unsigned)heapMinEver);
@@ -3544,7 +3589,7 @@
    if (!force && millis() - last < wait) return;
    claimNeedNow = false;
    client.stop();
-   char helloBody[192];
+   char helloBody[220];
    {
      char ssClean[33] = "";
      if (WiFi.status() == WL_CONNECTED) {
@@ -3561,8 +3606,8 @@
      const char* wst = (wifiNetStatus == 2) ? "online"
                      : (WiFi.status() == WL_CONNECTED) ? "no_internet" : "offline";
      snprintf(helloBody, sizeof(helloBody),
-              "{\"ssid\":\"%s\",\"rssi\":%d,\"wifi\":\"%s\",\"light\":%d,\"light_ts\":%lu}",
-              ssClean, rssi, wst, lightOn ? 1 : 0, (unsigned long)lightTs);
+              "{\"ssid\":\"%s\",\"rssi\":%d,\"wifi\":\"%s\",\"light\":%d,\"light_ts\":%lu,\"companion_ver\":%lu}",
+              ssClean, rssi, wst, lightOn ? 1 : 0, (unsigned long)lightTs, (unsigned long)companionVer);
    }
    size_t helloLen = strlen(helloBody);
    helloRunning = true;
@@ -3729,9 +3774,10 @@
          proStatusFetch(aiGen);
        } else if (companionNeedFetch && deviceLinked &&
                   (int32_t)(millis() - companionNext) >= 0) {
-         companionNext = millis() + 30000UL;  // if it fails, try again later
+         companionNext = millis() + 15000UL;  // retry soon so Device screens apply <~60s
          companionFetch(aiGen);
        } else {
+         weatherFetchOnce();
          salawatCacheStep();
          helloStep();
        }
@@ -4993,45 +5039,218 @@
    }
  }
  
-  // ---------------- HOME (scrolling menu) ----------------
+  // Weather (Open-Meteo) — last good reading kept in RAM; fetch only when idle.
+  static float wxTempC = -999.0f;
+  static int16_t wxCode = -1;
+  static uint32_t wxLastMs = 0;
+  static bool wxHave = false;
+
+  static void drawWxIcon(int x, int y, int code) {
+    // Tiny 8x8 weather glyph from WMO weather_code.
+    if (code < 0) {
+      u8g2.drawFrame(x, y, 8, 8);
+      return;
+    }
+    if (code == 0) { // clear
+      u8g2.drawDisc(x + 4, y + 4, 3);
+    } else if (code <= 3) { // cloudy
+      u8g2.drawCircle(x + 3, y + 4, 3);
+      u8g2.drawBox(x + 2, y + 4, 6, 3);
+    } else if (code < 70) { // rain-ish
+      u8g2.drawCircle(x + 3, y + 3, 3);
+      u8g2.drawVLine(x + 2, y + 6, 2);
+      u8g2.drawVLine(x + 5, y + 6, 2);
+    } else {
+      u8g2.drawFrame(x + 1, y + 2, 6, 4);
+      u8g2.drawPixel(x + 3, y + 6);
+      u8g2.drawPixel(x + 5, y + 6);
+    }
+  }
+
+  static void drawBattIcon(int x, int y) {
+    // No battery ADC on this board — outline + "--".
+    u8g2.drawFrame(x, y + 1, 14, 7);
+    u8g2.drawBox(x + 14, y + 3, 2, 3);
+    u8g2.setFont(u8g2_font_5x7_tr);
+    u8g2.drawStr(x + 2, y, "--");
+  }
+
+  static void weatherFetchOnce() {
+    if (WiFi.status() != WL_CONNECTED) return;
+    if (session || contentPlaying || salawatPlaying || helloRunning) return;
+    if (wxHave && (millis() - wxLastMs) < 1800000UL) return; // 30 min
+    if (!tlsHeapOk()) return;
+    client.stop();
+    aiClient.stop();
+    client.setInsecure();
+    client.setHandshakeTimeout(10);
+    if (!client.connect("api.open-meteo.com", 443, 7000)) {
+      client.stop();
+      wxLastMs = millis(); // backoff even on fail
+      return;
+    }
+    char path[168];
+    snprintf(path, sizeof(path),
+             "/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code&temperature_unit=celsius",
+             (double)ds.lat, (double)ds.lon);
+    char req[280];
+    int n = snprintf(req, sizeof(req),
+                     "GET %s HTTP/1.1\r\nHost: api.open-meteo.com\r\nUser-Agent: QuranPlayer/" FW_VERSION "\r\n"
+                     "Connection: close\r\n\r\n", path);
+    if (n <= 0 || client.write((const uint8_t*)req, (size_t)n) != (size_t)n) {
+      client.stop();
+      wxLastMs = millis();
+      return;
+    }
+    // Read a small chunk of the body into a stack buffer (keep heap low).
+    char buf[384];
+    size_t blen = 0;
+    uint32_t t0 = millis();
+    bool body = false;
+    uint8_t nl = 0;
+    while (millis() - t0 < 6000 && blen + 1 < sizeof(buf)) {
+      while (client.available() && blen + 1 < sizeof(buf)) {
+        char c = (char)client.read();
+        if (!body) {
+          if (c == '\n') {
+            nl++;
+            if (nl >= 2) body = true;
+          } else if (c != '\r') {
+            nl = 0;
+          }
+          continue;
+        }
+        buf[blen++] = c;
+      }
+      if (!client.connected() && !client.available()) break;
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    buf[blen] = 0;
+    client.stop();
+    wxLastMs = millis();
+    const char* tp = strstr(buf, "\"temperature_2m\"");
+    const char* cp = strstr(buf, "\"weather_code\"");
+    if (tp) {
+      const char* colon = strchr(tp, ':');
+      if (colon) {
+        float t = strtof(colon + 1, nullptr);
+        if (t > -80 && t < 80) { wxTempC = t; wxHave = true; }
+      }
+    }
+    if (cp) {
+      const char* colon = strchr(cp, ':');
+      if (colon) wxCode = (int16_t)atoi(colon + 1);
+    }
+  }
+
+  // ---------------- HOME (carousel: Home dashboard + enabled screens) ----------------
   void drawHome() {
-   drawStatusBar();
-   // Same Home clock band; --:-- until real time is known.
-   int menuY0 = 12;
-   {
-     char big[10];
-     if (!timeIsSynced()) {
-       snprintf(big, sizeof(big), "--:--");
-     } else {
-       time_t now = timeWallNow();
-       struct tm lt;
-       localtime_r(&now, &lt);
-       if (uiTime24) snprintf(big, sizeof(big), "%02d:%02d", lt.tm_hour, lt.tm_min);
-       else {
-         int hp = lt.tm_hour % 12;
-         if (hp == 0) hp = 12;
-         snprintf(big, sizeof(big), "%d:%02d", hp, lt.tm_min);
-       }
-     }
-     u8g2.setFont(u8g2_font_10x20_tf);
-     txtC(12, big);
-     menuY0 = 34;
-   }
-   u8g2.setFont(u8g2_font_6x10_tr);
-    if (homeSel >= (int)uiVisibleCount) homeSel = uiVisibleCount > 0 ? uiVisibleCount - 1 : 0;
-    if (homeSel < homeTop) homeTop = homeSel;
-    // fewer visible rows when clock band is shown
-    const int homeVis = (menuY0 > 12) ? 2 : HOME_VISIBLE;
-    if (homeSel >= homeTop + homeVis) homeTop = homeSel - homeVis + 1;
-    for (int i = 0; i < homeVis; i++) {
-      int idx = homeTop + i;
-      if (idx >= (int)uiVisibleCount) break;
-      int y = menuY0 + i * 10;
-      uint8_t mk = uiVisibleKeys[idx];
-      if (mk >= MK_COUNT) continue;
-      if (idx == homeSel) u8g2.drawRFrame(0, y, 128, 10, 3);
-      u8g2.drawStr(6, y + 1, MENU_LABELS[mk]);
-      if (idx == homeSel) drawArrow(y);
+    if (homeSlide > 0) { homeSlide -= 4; if (homeSlide < 0) homeSlide = 0; dirty = true; }
+    if (homeSlide < 0) { homeSlide += 4; if (homeSlide > 0) homeSlide = 0; dirty = true; }
+    if (navCount < 1) uiRebuildNav();
+    if (homeSel < 0) homeSel = 0;
+    if (homeSel >= (int)navCount) homeSel = navCount ? navCount - 1 : 0;
+    uint8_t cur = navKeys[homeSel];
+    int ox = homeSlide;
+
+    if (cur == NAV_HOME) {
+      // ---- Dashboard ----
+      // Top row: Wi-Fi bars + battery
+      int bars = 0;
+      if (WiFi.status() == WL_CONNECTED) {
+        int r = WiFi.RSSI();
+        bars = (r > -55) ? 4 : (r > -67) ? 3 : (r > -78) ? 2 : 1;
+      }
+      for (int i = 0; i < 4; i++) {
+        int h = 2 + i * 2;
+        int bx = ox + 2 + i * 4;
+        if (i < bars) u8g2.drawBox(bx, 8 - h, 3, h);
+        else u8g2.drawPixel(bx + 1, 7);
+      }
+      drawBattIcon(ox + 110, 0);
+
+      // Large time
+      char big[10];
+      if (!timeIsSynced()) snprintf(big, sizeof(big), "--:--");
+      else {
+        time_t now = timeWallNow();
+        struct tm lt; localtime_r(&now, &lt);
+        if (uiTime24) snprintf(big, sizeof(big), "%02d:%02d", lt.tm_hour, lt.tm_min);
+        else {
+          int hp = lt.tm_hour % 12; if (hp == 0) hp = 12;
+          snprintf(big, sizeof(big), "%d:%02d", hp, lt.tm_min);
+        }
+      }
+      u8g2.setFont(u8g2_font_10x20_tf);
+      int tw = u8g2.getStrWidth(big);
+      u8g2.drawStr(ox + (128 - tw) / 2, 14, big);
+
+      // Gregorian + Hijri
+      u8g2.setFont(u8g2_font_5x7_tr);
+      if (timeIsSynced()) {
+        time_t now = timeWallNow();
+        struct tm lt; localtime_r(&now, &lt);
+        char gd[22];
+        snprintf(gd, sizeof(gd), "%02d/%02d/%04d", lt.tm_mday, lt.tm_mon + 1, lt.tm_year + 1900);
+        u8g2.drawStr(ox + 2, 38, gd);
+        if (featHijri) {
+          char hj[16];
+          hijriFmt(hj, sizeof(hj));
+          if (hj[0]) {
+            char hb[24];
+            snprintf(hb, sizeof(hb), "H %s", hj);
+            u8g2.drawStr(ox + 128 - u8g2.getStrWidth(hb) - 2, 38, hb);
+          }
+        }
+      } else {
+        u8g2.drawStr(ox + 2, 38, "Date --");
+      }
+
+      // Weather
+      drawWxIcon(ox + 2, 48, wxHave ? wxCode : -1);
+      char wt[16];
+      if (wxHave) snprintf(wt, sizeof(wt), "%.0fC", (double)wxTempC);
+      else snprintf(wt, sizeof(wt), "--C");
+      u8g2.drawStr(ox + 12, 49, wt);
+
+      // Next prayer if room
+      if (timeSynced && prayerEnsureToday()) {
+        int nx = prayerNextIndex();
+        if (nx >= 0 && nx < 5) {
+          static const char* pn[5] = { "Fajr", "Dhuhr", "Asr", "Maghrib", "Isha" };
+          int mins = prayerMin[nx];
+          char pr[28];
+          snprintf(pr, sizeof(pr), "%s %02d:%02d", pn[nx], mins / 60, mins % 60);
+          u8g2.drawStr(ox + 128 - u8g2.getStrWidth(pr) - 2, 49, pr);
+        }
+      }
+
+      // Dots: which screen in carousel
+      int dots = (int)navCount;
+      if (dots > 8) dots = 8;
+      int dx0 = ox + (128 - dots * 6) / 2;
+      for (int i = 0; i < dots; i++) {
+        if (i == homeSel) u8g2.drawDisc(dx0 + i * 6 + 2, 61, 2);
+        else u8g2.drawCircle(dx0 + i * 6 + 2, 61, 2);
+      }
+    } else {
+      // ---- Feature card (optional / Quran / Ustaz / Settings) ----
+      drawStatusBar();
+      u8g2.setFont(u8g2_font_6x10_tr);
+      const char* lab = (cur < MK_COUNT) ? MENU_LABELS[cur] : "?";
+      u8g2.drawRFrame(ox + 8, 18, 112, 28, 4);
+      int lw = u8g2.getStrWidth(lab);
+      u8g2.drawStr(ox + (128 - lw) / 2, 26, lab);
+      u8g2.setFont(u8g2_font_5x7_tr);
+      txtC(48, "OK to open");
+      // Dots
+      int dots = (int)navCount;
+      if (dots > 8) dots = 8;
+      int dx0 = ox + (128 - dots * 6) / 2;
+      for (int i = 0; i < dots; i++) {
+        if (i == homeSel) u8g2.drawDisc(dx0 + i * 6 + 2, 61, 2);
+        else u8g2.drawCircle(dx0 + i * 6 + 2, 61, 2);
+      }
     }
     if (homeToast[0] && millis() < homeToastUntil) {
       u8g2.setFont(u8g2_font_5x7_tr);
@@ -5039,25 +5258,6 @@
     } else if (homeToast[0] && millis() >= homeToastUntil) {
       homeToast[0] = 0;
     }
-    if (featRamadan && timeSynced && prayerEnsureToday()) {
-      time_t now = timeWallNow();
-      struct tm lt; localtime_r(&now, &lt);
-      int hy, hm, hd;
-      gregToHijri(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, hy, hm, hd);
-      if (hm == 9) {
-        int nowM = lt.tm_hour * 60 + lt.tm_min;
-        int fajr = prayerMin[PT_FAJR], magh = prayerMin[PT_MAGHRIB];
-        char rf[28];
-        if (nowM < fajr && fajr - nowM <= 120) snprintf(rf, sizeof(rf), "Suhoor %dm", fajr - nowM);
-        else if (nowM < magh && magh - nowM <= 120) snprintf(rf, sizeof(rf), "Iftar %dm", magh - nowM);
-        else rf[0] = 0;
-        if (rf[0] && !homeToast[0]) {
-          u8g2.setFont(u8g2_font_5x7_tr);
-          u8g2.drawStr(0, 56, rf);
-        }
-      }
-    }
-    drawFooter("1/2 Move", "5 AI", "OK Select");
   }
  
   static void drawTasbih() {
@@ -5481,6 +5681,7 @@
     if (bootPhase != BOOT_DONE) return;
     if (screen == SCR_CLAIM || screen == SCR_CLAIM_WAIT || screen == SCR_LINKED) return;
     if (!deviceLinked) return;
+    if (!uiKeyEnabled(MK_HADITH)) return;  // screen off in app → no Hadith background work
     if (hadithDailyCount <= 0) return;
     if (!reminderMayStart()) return;
     if (salawatPlaying) return;
@@ -7008,7 +7209,7 @@
        goScreen(SCR_PLAYER);
        break;
      case MK_USTAZ:
-       goScreen(SCR_AYAHS);
+       openAI();   // Ustaz AI teacher
        break;
      case MK_ADHAN:
        adhanScroll = 0;
@@ -7810,12 +8011,26 @@
      }
  
      case SCR_HOME: {
-       int nvis = (int)uiVisibleCount;
+       int nvis = (int)navCount;
+       if (nvis < 1) { uiRebuildNav(); nvis = (int)navCount; }
        if (nvis < 1) nvis = 1;
-       if (k == KEY1) homeSel = (homeSel + nvis - 1) % nvis;
-       if (k == KEY2) homeSel = (homeSel + 1) % nvis;
-       if (k == KEY3 && homeSel >= 0 && homeSel < nvis)
-         homeOpenMenuKey(uiVisibleKeys[homeSel]);
+       // KEY1 = left, KEY2 = right (horizontal carousel)
+       if (k == KEY1) {
+         homeSel = (homeSel + nvis - 1) % nvis;
+         homeSlide = 18;
+       }
+       if (k == KEY2) {
+         homeSel = (homeSel + 1) % nvis;
+         homeSlide = -18;
+       }
+       if (k == KEY3 && homeSel >= 0 && homeSel < nvis) {
+         uint8_t mk = navKeys[homeSel];
+         if (mk == NAV_HOME) {
+           // already on dashboard — stay
+         } else {
+           homeOpenMenuKey(mk);
+         }
+       }
        dirty = true;
        break;
      }

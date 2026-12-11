@@ -8,8 +8,8 @@
   const screenTitle = $("#screen-title");
   const toastEl = $("#toast");
 
-  // Keep in sync with website/docs/app/sw.js CACHE name (v6…).
-  const APP_VERSION = "6-device-screens-noauth";
+  // Keep in sync with website/docs/app/sw.js CACHE name (v7…).
+  const APP_VERSION = "7-device-screens-home";
   // Legacy hash routes only — app is open (no email/password). Redirected away in render().
   const AUTH_VIEWS = new Set([
     "login", "register", "forgot", "reset", "verify", "complete-profile",
@@ -94,9 +94,7 @@
     { id: "names", label: "99 Names", icon: "٩", desc: "Asma ul-Husna on the player." },
     { id: "settings", label: "Settings", icon: "⚙", desc: "Wi-Fi, time and Salawat — always available.", permanent: true },
   ];
-  const UI_MENU_DEFAULT = [
-    "quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar", "settings",
-  ];
+  const UI_MENU_DEFAULT = ["quran", "ustaz", "settings"];
 
   const state = {
     user: null,
@@ -1636,14 +1634,67 @@
     });
     // Drop optional keys admin disabled (keep permanent).
     menu = menu.filter((id) => permanentSet.has(id) || availableOpt.has(id));
+    // Quran / Ustaz first-ish, Settings always last (matches device carousel).
+    {
+      const rest = menu.filter((id) => id !== "quran" && id !== "ustaz" && id !== "settings");
+      const ordered = [];
+      if (menu.includes("quran")) ordered.push("quran");
+      if (menu.includes("ustaz")) ordered.push("ustaz");
+      ordered.push(...rest);
+      if (menu.includes("settings")) ordered.push("settings");
+      menu = ordered;
+    }
     const start = String(ui.start || "home").toLowerCase();
     const brightness = ui.brightness != null ? Number(ui.brightness) : 100;
     const volume = ui.volume != null ? Number(ui.volume) : -1;
     const time24 = ui.time24 != null ? Number(ui.time24) : 1;
     const lang = String(ui.lang || "en");
     let companionVer = companion.companion_version != null ? Number(companion.companion_version) : 0;
+    let appliedVer = companion.companion_applied_version != null
+      ? Number(companion.companion_applied_version) : 0;
+    let appliedAt = companion.companion_applied_at != null
+      ? Number(companion.companion_applied_at) : 0;
     const deviceRow = (state.devices || []).find((d) => d.id === pid) || {};
     const deviceIsPro = String(deviceRow.plan || "") === "pro";
+    let syncPollTimer = null;
+
+    function syncStatusText() {
+      if (appliedVer > 0 && appliedVer >= companionVer) {
+        const when = appliedAt ? new Date(appliedAt * 1000).toLocaleString() : "";
+        return "Applied on device" + (when ? " · " + when : "") + " · companion v" + appliedVer;
+      }
+      if (companionVer > 0) {
+        return "Waiting for device · companion v" + companionVer
+          + (appliedVer ? " (device has v" + appliedVer + ")" : "")
+          + " · usually under a minute when online";
+      }
+      return "Save to sync screens to this device";
+    }
+
+    function stopSyncPoll() {
+      if (syncPollTimer) {
+        clearInterval(syncPollTimer);
+        syncPollTimer = null;
+      }
+    }
+
+    async function refreshAppliedStatus() {
+      try {
+        const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion", {
+          wake: false, wakeOverlay: false,
+        });
+        const c = data.companion || {};
+        companionVer = c.companion_version != null ? Number(c.companion_version) : companionVer;
+        appliedVer = c.companion_applied_version != null ? Number(c.companion_applied_version) : appliedVer;
+        appliedAt = c.companion_applied_at != null ? Number(c.companion_applied_at) : appliedAt;
+        const el = $("#ui-sync-status");
+        if (el) {
+          el.textContent = syncStatusText();
+          el.classList.toggle("sync-ok", appliedVer > 0 && appliedVer >= companionVer);
+        }
+        if (appliedVer > 0 && appliedVer >= companionVer) stopSyncPoll();
+      } catch (_) { /* ignore */ }
+    }
 
     function menuRowsHtml() {
       return menu.map((id, idx) => {
@@ -1761,8 +1812,8 @@
         <section class="device-screens" aria-labelledby="dev-screens-title">
           <div class="device-screens-head">
             <h2 id="dev-screens-title">Device screens</h2>
-            <p class="lead">Choose what appears on this player’s menu. Home stays on the device; Quran, Ustaz AI and Settings cannot be turned off.</p>
-            <p class="meta" id="ui-sync-status">Companion version ${companionVer || "—"} · syncs on next device check-in</p>
+            <p class="lead">Home, Quran, Ustaz and Settings are always on. Optional screens start off — turn them on for this device. Order: Home → Quran → Ustaz → your picks → Settings.</p>
+            <p class="meta" id="ui-sync-status">${esc(syncStatusText())}</p>
             ${deviceIsPro ? "" : `<p class="meta">Pro screens can stay on; without Pro the player shows the existing Pro QR when opened.</p>`}
           </div>
           <div id="dev-menu-list">${menuRowsHtml()}</div>
@@ -1977,20 +2028,25 @@
         method: "PATCH",
         body: { companion: patch },
       });
-      const ver = (data.companion && data.companion.companion_version) || companionVer || "";
-      companionVer = Number(ver) || companionVer;
-      const synced = "Synced to your device on next check-in"
-        + (ver ? " (companion v" + ver + ")" : "")
-        + ".";
-      $("#ui-status").textContent = data.sent_to_device ? synced : "Saved.";
+      const c = data.companion || {};
+      companionVer = c.companion_version != null ? Number(c.companion_version) : companionVer;
+      appliedVer = c.companion_applied_version != null ? Number(c.companion_applied_version) : appliedVer;
+      appliedAt = c.companion_applied_at != null ? Number(c.companion_applied_at) : appliedAt;
+      const msg = syncStatusText();
+      $("#ui-status").textContent = data.sent_to_device
+        ? "Saved. " + msg
+        : "Saved.";
       const syncEl = $("#ui-sync-status");
       if (syncEl) {
-        syncEl.textContent = data.sent_to_device
-          ? "Synced to your device · companion v" + (ver || "—") + " · picks up on next check-in"
-          : "Saved · companion v" + (ver || "—");
-        syncEl.classList.add("sync-ok");
+        syncEl.textContent = msg;
+        syncEl.classList.toggle("sync-ok", appliedVer > 0 && appliedVer >= companionVer);
       }
-      if (extraStatusEl) extraStatusEl.textContent = syncEl ? syncEl.textContent : synced;
+      if (extraStatusEl) extraStatusEl.textContent = msg;
+      stopSyncPoll();
+      if (!(appliedVer > 0 && appliedVer >= companionVer)) {
+        syncPollTimer = setInterval(refreshAppliedStatus, 12000);
+        setTimeout(refreshAppliedStatus, 4000);
+      }
       return data;
     }
 
@@ -2008,6 +2064,10 @@
           toast(err.message, "error");
         }
       };
+    }
+    // Keep polling while waiting for the device to confirm.
+    if (!(appliedVer > 0 && appliedVer >= companionVer) && companionVer > 0) {
+      syncPollTimer = setInterval(refreshAppliedStatus, 15000);
     }
 
     $("#ui-save").onclick = async () => {

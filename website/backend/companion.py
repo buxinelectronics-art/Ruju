@@ -66,8 +66,15 @@ DEFAULT_COMPANION: dict[str, Any] = {
     "light_ts": 0,
     "ui": {
         "start": "home",
-        "menu": ["quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar", "settings"],
-        "hidden": [],
+        # Permanent + optional catalog; optionals start hidden (OFF) for new devices.
+        "menu": [
+            "quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar",
+            "tasbih", "ayah", "dua", "names", "settings",
+        ],
+        "hidden": [
+            "adhan", "huruf", "hadith", "qa", "songs", "azkar",
+            "tasbih", "ayah", "dua", "names",
+        ],
         "brightness": 100,
         "volume": -1,
         "time24": 1,
@@ -90,7 +97,22 @@ UI_MENU_OPTIONAL_ORDER = (
     "adhan", "huruf", "hadith", "qa", "songs", "azkar", "tasbih", "ayah", "dua", "names",
 )
 UI_MENU_OPTIONAL = frozenset(UI_MENU_OPTIONAL_ORDER)
-UI_MENU_DEFAULT = list(DEFAULT_COMPANION["ui"]["menu"])
+# Visible fallback when menu is empty/broken: fixed screens only.
+UI_MENU_DEFAULT = ["quran", "ustaz", "settings"]
+
+
+def _order_menu(menu: list[str]) -> list[str]:
+    """Quran, Ustaz, then optionals in given order, Settings always last."""
+    rest = [k for k in menu if k not in ("quran", "ustaz", "settings")]
+    out: list[str] = []
+    if "quran" in menu:
+        out.append("quran")
+    if "ustaz" in menu:
+        out.append("ustaz")
+    out.extend(rest)
+    if "settings" in menu:
+        out.append("settings")
+    return out
 
 
 def _norm_hhmm(val: str, fallback: str) -> str:
@@ -248,6 +270,9 @@ def _normalize_ui_block(raw: dict | None, *, legacy_start: str | None = None) ->
     if not visible:
         hidden = []
         hidden_seen = set()
+        menu = list(UI_MENU_DEFAULT)
+        seen = set(menu)
+    menu = _order_menu(menu)
     brightness = int(base.get("brightness") if base.get("brightness") is not None else 100)
     brightness = max(10, min(100, brightness))
     vol = int(base.get("volume") if base.get("volume") is not None else -1)
@@ -269,6 +294,54 @@ def _normalize_ui_block(raw: dict | None, *, legacy_start: str | None = None) ->
         "lang": lang,
         "hijri_adj": hijri_adj,
     }
+
+
+def applied_of(pid: str) -> tuple[int, int]:
+    """Return (companion_applied_version, unix_ts) from devices_meta.settings_json."""
+    if not db.available():
+        return 0, 0
+    row = db.execute(
+        "SELECT settings_json FROM devices_meta WHERE product_id=%s", (pid,), fetch="one",
+    )
+    if not row or not row[0]:
+        return 0, 0
+    try:
+        sj = json.loads(row[0] or "{}")
+    except Exception:
+        return 0, 0
+    if not isinstance(sj, dict):
+        return 0, 0
+    try:
+        ver = int(sj.get("companion_applied_version") or 0)
+    except Exception:
+        ver = 0
+    try:
+        ts = int(sj.get("companion_applied_at") or 0)
+    except Exception:
+        ts = 0
+    return max(0, ver), max(0, ts)
+
+
+def set_applied(pid: str, ver: int) -> None:
+    if not db.available() or ver < 0:
+        return
+    row = db.execute(
+        "SELECT settings_json FROM devices_meta WHERE product_id=%s", (pid,), fetch="one",
+    )
+    sj: dict = {}
+    if row and row[0]:
+        try:
+            obj = json.loads(row[0] or "{}")
+            if isinstance(obj, dict):
+                sj = obj
+        except Exception:
+            sj = {}
+    sj["companion_applied_version"] = int(ver)
+    sj["companion_applied_at"] = int(time.time())
+    db.execute(
+        "UPDATE devices_meta SET settings_json=%s WHERE product_id=%s",
+        (json.dumps(sj, separators=(",", ":"), ensure_ascii=True), pid),
+    )
 
 
 def _normalize_features(raw: dict | None) -> dict:
@@ -564,6 +637,9 @@ def enrich_app_payload(pid: str, payload: dict[str, Any]) -> dict[str, Any]:
     out["light"] = 1 if int(raw.get("light") if raw.get("light") is not None else out.get("light", 1)) else 0
     out["light_ts"] = int(raw.get("light_ts") or out.get("light_ts") or 0)
     out["companion_version"] = int(payload.get("companion_version") or version_of(pid))
+    applied_ver, applied_at = applied_of(pid)
+    out["companion_applied_version"] = applied_ver
+    out["companion_applied_at"] = applied_at
     out["ui_available"] = get_ui_available()
     out["ui_permanent"] = list(UI_MENU_PERMANENT)
     out["ui_optional"] = list(UI_MENU_OPTIONAL_ORDER)

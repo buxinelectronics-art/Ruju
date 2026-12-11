@@ -2808,6 +2808,17 @@ def hello():
                 if "wifi" in body:
                     sj["wifi_status"] = str(body.get("wifi") or "")[:24]
                 sj["wifi_updated_at"] = int(time.time())
+                # Device reports applied companion version after a successful sync.
+                if "companion_ver" in body or "companion_version" in body:
+                    try:
+                        import companion as companion_mod
+                        aver = int(body.get("companion_ver") or body.get("companion_version") or 0)
+                        if aver > 0:
+                            companion_mod.set_applied(pid, aver)
+                            sj["companion_applied_version"] = aver
+                            sj["companion_applied_at"] = int(time.time())
+                    except Exception:
+                        app.logger.exception("hello companion applied failed")
                 # Light: newest timestamp wins between device report and stored companion.
                 try:
                     import companion as companion_mod
@@ -3054,6 +3065,15 @@ def device_companion():
         return error("Bad device login", 401)
     try:
         import companion as companion_mod
+        ver = companion_mod.version_of(pid)
+        # Tiny response when device already has this version (saves TLS + RAM).
+        want = request.args.get("v", type=int)
+        if want is not None and int(want) == int(ver):
+            raw = json.dumps(
+                {"companion_version": ver, "unchanged": 1},
+                separators=(",", ":"), ensure_ascii=True,
+            )
+            return Response(raw, mimetype="application/json")
         payload = companion_mod.build_payload(pid, include_days=True)
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
         return Response(raw, mimetype="application/json")
