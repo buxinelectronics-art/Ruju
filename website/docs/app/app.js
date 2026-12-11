@@ -8,6 +8,7 @@
   const screenTitle = $("#screen-title");
   const toastEl = $("#toast");
 
+  // Legacy hash routes only — app is open (no email/password). Redirected away in render().
   const AUTH_VIEWS = new Set([
     "login", "register", "forgot", "reset", "verify", "complete-profile",
   ]);
@@ -75,17 +76,21 @@
     { id: "tasbih", label: "Tasbih" },
     { id: "qa", label: "Q&A (Pro)" },
   ];
+  const UI_MENU_PERMANENT = ["quran", "ustaz", "settings"];
   const UI_MENU_META = [
-    { id: "quran", label: "Quran" },
-    { id: "ustaz", label: "Ustaz" },
-    { id: "adhan", label: "Adhan" },
-    { id: "huruf", label: "Huruf" },
-    { id: "hadith", label: "Hadith (Pro)" },
-    { id: "qa", label: "Q&A (Pro)" },
-    { id: "songs", label: "Songs" },
-    { id: "azkar", label: "Azkar" },
-    { id: "tasbih", label: "Tasbih" },
-    { id: "settings", label: "Settings" },
+    { id: "quran", label: "Quran", icon: "ق", desc: "Listen to the Holy Quran on the player.", permanent: true },
+    { id: "ustaz", label: "Ustaz AI", icon: "ع", desc: "Ask about an ayah. Pro unlocks answers on device.", permanent: true, pro: true },
+    { id: "adhan", label: "Adhan & prayer times", icon: "أ", desc: "Prayer times and Adhan alerts." },
+    { id: "huruf", label: "Huruf", icon: "ح", desc: "Arabic letter practice." },
+    { id: "hadith", label: "Hadith", icon: "ح", desc: "Daily Hadith on the player.", pro: true },
+    { id: "qa", label: "Q&A", icon: "؟", desc: "Islamic Q&A on the player.", pro: true },
+    { id: "songs", label: "Songs / nasheeds", icon: "ن", desc: "Nasheed and song library." },
+    { id: "azkar", label: "Adhkar", icon: "ذ", desc: "Morning, evening and night remembrances." },
+    { id: "tasbih", label: "Tasbih", icon: "س", desc: "Digital tasbih counter on the device." },
+    { id: "ayah", label: "Ayah of the day", icon: "آ", desc: "Show a daily ayah on the player." },
+    { id: "dua", label: "Dua", icon: "د", desc: "Daily dua content on the player." },
+    { id: "names", label: "99 Names", icon: "٩", desc: "Asma ul-Husna on the player." },
+    { id: "settings", label: "Settings", icon: "⚙", desc: "Wi-Fi, time and Salawat — always available.", permanent: true },
   ];
   const UI_MENU_DEFAULT = [
     "quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar", "settings",
@@ -203,7 +208,7 @@
   }
 
   function isPublicAuthPath(path) {
-    return /\/api\/user\/(login|register|google|forgot-password|reset-password|verify-email)(\?|$)/.test(path);
+    return /\/api\/user\/(guest|login|register|google|forgot-password|reset-password|verify-email)(\?|$)/.test(path);
   }
 
   async function api(path, opts = {}) {
@@ -508,11 +513,44 @@
     return o;
   }
 
+  async function openGuestSession() {
+    clearSession();
+    const data = await api("/api/user/guest", {
+      method: "POST",
+      body: {},
+      wake: true,
+      auth: false,
+    });
+    if (!data || !data.session_token || !data.user) {
+      throw new Error("Could not open the app. Try again in a moment.");
+    }
+    saveSession(data.session_token, data.csrf);
+    state.user = data.user;
+    cacheUserLocal(data.user);
+    if (data.plans) state.plans = data.plans;
+    if (data.providers) state.providers = data.providers;
+    return true;
+  }
+
+  async function ensureOpenAccess() {
+    const ok = await loadUser();
+    if (ok && state.user) return true;
+    try {
+      return await openGuestSession();
+    } catch (err) {
+      toast(err.message || "Could not open the app", "error");
+      return false;
+    }
+  }
+
   async function loadUser() {
     // Show cached profile immediately; refresh from server without blocking UI on wake.
     const cached = loadCachedUser();
     if (cached && state.sessionToken) {
       state.user = cached;
+    }
+    if (!state.sessionToken) {
+      return false;
     }
     try {
       const data = await api("/api/user/me", { wake: false, wakeOverlay: false });
@@ -822,190 +860,9 @@
 
   /* ---------- views ---------- */
 
-  function renderLogin() {
-    screenTitle.textContent = "Sign in";
-    app.innerHTML = `
-      <div class="screen">
-        <p class="splash-logo">Ruju</p>
-        <p class="lead">Sign in to manage your Quran Player devices.</p>
-        <form id="login-form">
-          <div class="field"><label>Email</label><input name="email" type="email" autocomplete="username" required></div>
-          <div class="field"><label>Password</label><input name="password" type="password" autocomplete="current-password" required></div>
-          <button type="submit" class="btn btn-primary">Sign in</button>
-        </form>
-        <a class="link link-block" href="#/forgot">Forgot password?</a>
-        <div class="divider">or</div>
-        <div id="google-btn-wrap"></div>
-        <a class="link link-block" href="#/register">Create account</a>
-      </div>`;
-    $("#login-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const btn = e.target.querySelector('button[type="submit"]');
-      setBusy(btn, true, "Signing in…");
-      clearSession(); // drop stale token so login is a simple CORS request
-      try {
-        const body = formData(e.target);
-        const data = await api("/api/user/login", { method: "POST", body, wake: true, auth: false });
-        if (!data || !data.session_token) {
-          throw new Error("Sign-in failed. Wait for the server update, then try again.");
-        }
-        saveSession(data.session_token, data.csrf);
-        state.user = data.user;
-        await bootAuthed();
-        maybeGoClaim();
-        setRoute(hasPendingClaim() ? "add" : "devices");
-      } catch (err) {
-        setBusy(btn, false);
-        toast(err.message, "error");
-      }
-    });
-    mountGoogle();
-  }
-
-  function renderRegister() {
-    screenTitle.textContent = "Create account";
-    app.innerHTML = `
-      <div class="screen">
-        <p class="lead">Register to claim and subscribe devices.</p>
-        <form id="reg-form">
-          <div class="field"><label>Name</label><input name="name" autocomplete="name" required></div>
-          <div class="field"><label>Email</label><input name="email" type="email" autocomplete="username" required></div>
-          ${cityFieldsHtml("reg")}
-          <div class="field"><label>Password</label><input name="password" type="password" autocomplete="new-password" minlength="8" required></div>
-          <button type="submit" class="btn btn-primary">Register</button>
-        </form>
-        <div class="divider">or</div>
-        <div id="google-btn-wrap"></div>
-        <a class="link link-block" href="#/login">Already have an account?</a>
-        <p class="lead" style="margin-top:24px;font-size:0.8rem">
-          By registering you agree to our
-          <a class="link" href="./legal/terms.html" target="_blank" rel="noopener">Terms</a>,
-          <a class="link" href="./legal/privacy.html" target="_blank" rel="noopener">Privacy</a>, and
-          <a class="link" href="./legal/refund.html" target="_blank" rel="noopener">Refund</a> policies.
-          City list: GeoNames CC BY 4.0.
-        </p>
-      </div>`;
-    wireCitySearch("reg");
-    $("#reg-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const btn = e.target.querySelector('button[type="submit"]');
-      setBusy(btn, true, "Creating…");
-      clearSession();
-      try {
-        const data = await api("/api/user/register", { method: "POST", body: formData(e.target), wake: true, auth: false });
-        saveSession(data.session_token, data.csrf);
-        state.user = data.user;
-        toast("Account created. Check your email to verify.", "ok");
-        maybeGoClaim();
-        setRoute(hasPendingClaim() ? "add" : "devices");
-      } catch (err) {
-        setBusy(btn, false);
-        toast(err.message, "error");
-      }
-    });
-    mountGoogle();
-  }
-
-  function renderForgot() {
-    screenTitle.textContent = "Forgot password";
-    app.innerHTML = `
-      <div class="screen">
-        <p class="lead">We will email you a reset link.</p>
-        <form id="forgot-form">
-          <div class="field"><label>Email</label><input name="email" type="email" required></div>
-          <button type="submit" class="btn btn-primary">Send reset link</button>
-        </form>
-        <a class="link link-block" href="#/login">Back to sign in</a>
-      </div>`;
-    $("#forgot-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        await api("/api/user/forgot-password", { method: "POST", body: formData(e.target) });
-        toast("If that email exists, a reset link was sent.", "ok");
-        setRoute("login");
-      } catch (err) {
-        toast(err.message, "error");
-      }
-    });
-  }
-
-  function renderReset(token) {
-    screenTitle.textContent = "New password";
-    if (!token) {
-      app.innerHTML = `<div class="screen empty">Invalid or missing reset link.</div>`;
-      return;
-    }
-    app.innerHTML = `
-      <div class="screen">
-        <form id="reset-form">
-          <div class="field"><label>New password</label><input name="password" type="password" minlength="8" required></div>
-          <button type="submit" class="btn btn-primary">Update password</button>
-        </form>
-      </div>`;
-    $("#reset-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        const { password } = formData(e.target);
-        await api("/api/user/reset-password", { method: "POST", body: { token, password } });
-        toast("Password updated.", "ok");
-        history.replaceState(null, "", location.pathname);
-        setRoute("login");
-      } catch (err) {
-        toast(err.message, "error");
-      }
-    });
-  }
-
-  async function renderVerify(token) {
-    screenTitle.textContent = "Verify email";
-    app.innerHTML = `<div class="screen empty">Verifying…</div>`;
-    if (!token) {
-      app.innerHTML = `<div class="screen empty">Invalid verification link.</div>`;
-      return;
-    }
-    try {
-      await api("/api/user/verify-email", { method: "POST", body: { token } });
-      app.innerHTML = `<div class="screen"><p class="lead">Email verified. You can sign in now.</p>
-        <a class="btn btn-primary" href="#/login">Sign in</a></div>`;
-    } catch (err) {
-      app.innerHTML = `<div class="screen empty">${esc(err.message)}</div>`;
-    }
-  }
-
-  function renderCompleteProfile() {
-    screenTitle.textContent = "Complete profile";
-    const u = state.user || {};
-    app.innerHTML = `
-      <div class="screen">
-        <p class="lead">A few details to finish your account.</p>
-        <form id="complete-form">
-          <div class="field"><label>Name</label><input name="name" value="${esc(u.name || "")}" required></div>
-          ${cityFieldsHtml("cp")}
-          <button type="submit" class="btn btn-primary">Save</button>
-        </form>
-      </div>`;
-    const country = $("#cp-country");
-    const city = $("#cp-city");
-    const addr = app.querySelector('textarea[name="address"]');
-    if (country) country.value = u.country || "";
-    if (city) city.value = u.city || "";
-    if (addr) addr.value = u.address || "";
-    if (u.lat != null) $("#cp-lat").value = u.lat;
-    if (u.lon != null) $("#cp-lon").value = u.lon;
-    if (u.timezone) $("#cp-tz").value = u.timezone;
-    if (u.prayer_method) $("#cp-method").value = u.prayer_method;
-    wireCitySearch("cp");
-    $("#complete-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        const data = await api("/api/user/me", { method: "PATCH", body: formData(e.target) });
-        state.user = data.user || state.user;
-        toast("Profile saved.", "ok");
-        setRoute(hasPendingClaim() ? "add" : "devices");
-      } catch (err) {
-        toast(err.message, "error");
-      }
-    });
+  function redirectAwayFromAuth() {
+    maybeGoClaim();
+    setRoute(hasPendingClaim() ? "add" : "devices");
   }
 
   function deviceCard(d) {
@@ -1417,8 +1274,7 @@
           <select id="sub-pid">${state.devices.map((d) =>
             `<option value="${esc(d.id)}" ${d.id === pid ? "selected" : ""}>${esc(d.name || d.id)}</option>`).join("")}
           </select></div>` : `<input type="hidden" id="sub-pid" value="${esc(pid)}">`}
-        ${!state.user ? `<p class="lead">Sign in to subscribe for a linked device.</p>
-          <button type="button" class="btn btn-primary" id="sub-login">Sign in</button>` : ""}
+        ${!state.user ? `<p class="lead">Opening the app… then you can subscribe for a linked device.</p>` : ""}
         ${state.user && !modemOk && !paypalOk ? `<p class="lead">Payments are being prepared for this mode. Please check back shortly.</p>` : ""}
         ${state.user && paypalOk ? `<div id="paypal-sub-slot" class="paypal-slot"></div>
           <p class="lead" style="font-size:0.82rem;margin-top:4px">Automatic renewal every period.</p>` : ""}
@@ -1466,8 +1322,6 @@
       })();
     }
 
-    const loginBtn = $("#sub-login");
-    if (loginBtn) loginBtn.onclick = () => setRoute("login");
     if (state.user && paypalOk) {
       const ensurePid = () => {
         if (!chosenPid()) { toast("Link a device first", "warn"); setRoute("add"); return false; }
@@ -1488,8 +1342,7 @@
     };
     $("#maybe-later").onclick = () => {
       sessionStorage.setItem("ruju_maybe_later", "1");
-      if (state.user) setRoute("devices");
-      else setRoute("login");
+      setRoute("devices");
     };
     app.querySelectorAll("[data-renew]").forEach((btn) => {
       btn.onclick = () => {
@@ -1531,9 +1384,9 @@
     const u = state.user || {};
     app.innerHTML = `
       <div class="screen">
+        <p class="lead">No email or password — this phone keeps your linked devices. Link a player with its claim code.</p>
         <form id="prof-form">
-          <div class="field"><label>Name</label><input name="name" value="${esc(u.name || "")}"></div>
-          <div class="field"><label>Email</label><input value="${esc(u.email || "")}" disabled></div>
+          <div class="field"><label>Display name</label><input name="name" value="${esc(u.name || "Guest")}" maxlength="80"></div>
           <div class="field"><label>Country</label><input name="country" value="${esc(u.country || "")}"></div>
           <div class="field"><label>Address</label><textarea name="address" rows="2">${esc(u.address || "")}</textarea></div>
           <button type="submit" class="btn btn-primary">Save changes</button>
@@ -1555,103 +1408,39 @@
             <a href="./legal/refund.html" target="_blank" rel="noopener">Refund policy</a>
           </div>
         </div>
-        <button type="button" class="btn btn-danger" id="logout-btn" style="margin-top:24px">Sign out</button>
-        <button type="button" class="btn btn-secondary" id="delete-btn" style="margin-top:12px">Delete account</button>
+        <button type="button" class="btn btn-secondary" id="reset-phone-btn" style="margin-top:24px">Start fresh on this phone</button>
+        <p class="meta" style="margin-top:8px">Clears this phone’s app session. You can link devices again with their claim codes.</p>
       </div>`;
     $("#prof-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         const data = await api("/api/user/me", { method: "PATCH", body: formData(e.target) });
         state.user = data.user || state.user;
+        cacheUserLocal(state.user);
         toast("Profile updated.", "ok");
       } catch (err) {
         toast(err.message, "error");
       }
     });
-    $("#logout-btn").addEventListener("click", async () => {
+    $("#reset-phone-btn").addEventListener("click", async () => {
+      if (!confirm("Start fresh on this phone? Linked devices stay on the player; you will need the claim code to manage them here again.")) return;
       try {
         await api("/api/user/logout", { method: "POST" });
       } catch (_) { /* noop */ }
       clearSession();
       state.devices = [];
-      setNavVisible(false);
-      setRoute("login");
-    });
-    $("#delete-btn").addEventListener("click", async () => {
-      if (!confirm("Permanently delete your account? Cancel renewals on all devices first.")) return;
+      cacheDevicesLocal([]);
       try {
-        await api("/api/user/me", { method: "DELETE" });
-        clearSession();
-        setNavVisible(false);
-        setRoute("login");
-        toast("Account deleted.", "ok");
+        await openGuestSession();
+        setNavVisible(true);
+        toast("Ready. Link a device when you want.", "ok");
+        setRoute("devices");
       } catch (err) {
         toast(err.message, "error");
+        setRoute("devices");
+        render();
       }
     });
-  }
-
-  /* ---------- Google ---------- */
-
-  let gsiLoaded = false;
-
-  function mountGoogle() {
-    const cid = window.RUJU_GOOGLE_CLIENT_ID;
-    const wrap = $("#google-btn-wrap");
-    if (!wrap || !cid) {
-      if (wrap) wrap.innerHTML = "";
-      return;
-    }
-  const renderBtn = () => {
-      if (!window.google || !google.accounts) return;
-      google.accounts.id.initialize({
-        client_id: cid,
-        callback: onGoogleCredential,
-      });
-      google.accounts.id.renderButton(wrap, {
-        theme: "filled_black",
-        size: "large",
-        width: Math.min(320, window.innerWidth - 48),
-      });
-    };
-    if (gsiLoaded && window.google) {
-      renderBtn();
-      return;
-    }
-    const s = document.createElement("script");
-    s.src = "https://accounts.google.com/gsi/client";
-    s.async = true;
-    s.onload = () => {
-      gsiLoaded = true;
-      renderBtn();
-    };
-    document.head.appendChild(s);
-  }
-
-  async function onGoogleCredential(res) {
-    const wrap = $("#google-btn-wrap");
-    if (wrap) wrap.innerHTML = `<p class="lead">Signing in…</p>`;
-    clearSession();
-    try {
-      const data = await api("/api/user/google", {
-        method: "POST",
-        body: { credential: res.credential },
-        wake: true,
-        auth: false,
-      });
-      saveSession(data.session_token, data.csrf);
-      state.user = data.user || null;
-      await bootAuthed();
-      if ((data.user && data.user.need_profile) || !(state.user && state.user.country && state.user.address)) {
-        setRoute("complete-profile");
-      } else {
-        maybeGoClaim();
-        setRoute(hasPendingClaim() ? "add" : "devices");
-      }
-    } catch (err) {
-      toast(err.message, "error");
-      mountGoogle();
-    }
   }
 
   /* ---------- boot & router ---------- */
@@ -1661,49 +1450,26 @@
     if (c.code) setRoute("add");
   }
 
-  async function bootAuthed() {
-    await loadUser();
-    if (state.user && state.user.needs_profile) {
-      setRoute("complete-profile");
-    }
-  }
-
   async function render() {
     const { view, params } = parseRoute();
-    // Subscription catalog is public (Pages JSON) — always show even before sign-in / offline.
-    if (!state.user && view === "subscribe") {
+    // Open access: no email/password. Ensure a guest (or existing) session.
+    if (!state.user) {
       setNavVisible(false);
-      await renderSubscribe(params);
-      return;
-    }
-    if (!state.user && !AUTH_VIEWS.has(view)) {
-      setNavVisible(false);
-      const ok = await loadUser();
+      app.innerHTML = `<div class="screen empty">Opening Ruju…</div>`;
+      const ok = await ensureOpenAccess();
       if (!ok) {
-        setRoute(hasPendingClaim() ? "register" : "login");
+        app.innerHTML = `<div class="screen empty">Could not open the app. Check your connection and refresh.</div>`;
         return;
       }
     }
-    if (state.user && (state.user.needs_profile || state.user.need_profile)
-        && view !== "complete-profile" && view !== "verify" && view !== "reset") {
-      setNavVisible(false);
-      renderCompleteProfile();
-      return;
-    }
-    if (state.user && AUTH_VIEWS.has(view) && view !== "complete-profile" && view !== "verify" && view !== "reset") {
+    if (AUTH_VIEWS.has(view)) {
       setNavVisible(true);
-      if (hasPendingClaim()) {
-        syncNav("devices");
-        setRoute("add");
-        return;
-      }
-      // Subscription is the first screen after sign-in (unless user chose Maybe later or already Pro).
-      goHomeOrSubscribe();
+      redirectAwayFromAuth();
       return;
     }
     const authed = Boolean(state.user);
-    setNavVisible(authed && !AUTH_VIEWS.has(view));
-    if (authed && !AUTH_VIEWS.has(view)) syncNav(view);
+    setNavVisible(authed);
+    if (authed) syncNav(view);
 
     // First open each session: show subscription unless Pro or Maybe later.
     if (authed && (view === "devices" || view === "")
@@ -1714,7 +1480,7 @@
       return;
     }
 
-    if (authed && !AUTH_VIEWS.has(view) && view !== "add" && view !== "help" && view !== "profile") {
+    if (authed && view !== "add" && view !== "help" && view !== "profile") {
       try {
         if (!state.devices.length) await loadDevices();
       } catch (_) {}
@@ -1727,12 +1493,6 @@
     }
 
     switch (view) {
-      case "login": renderLogin(); break;
-      case "register": renderRegister(); break;
-      case "forgot": renderForgot(); break;
-      case "reset": renderReset(params.get("token")); break;
-      case "verify": await renderVerify(params.get("token")); break;
-      case "complete-profile": renderCompleteProfile(); break;
       case "add": renderAdd(); break;
       case "worship": await renderWorship(); break;
       case "adhan": await renderAdhanSettings(params); break;
@@ -1845,25 +1605,73 @@
       return;
     }
     const ui = companion.ui || {};
+    const permanentSet = new Set(
+      Array.isArray(companion.ui_permanent) && companion.ui_permanent.length
+        ? companion.ui_permanent.map((x) => String(x).toLowerCase())
+        : UI_MENU_PERMANENT,
+    );
+    const availableOpt = new Set(
+      Array.isArray(companion.ui_available) && companion.ui_available.length
+        ? companion.ui_available.map((x) => String(x).toLowerCase())
+        : UI_MENU_META.filter((m) => !m.permanent).map((m) => m.id),
+    );
     let menu = Array.isArray(ui.menu) && ui.menu.length ? ui.menu.slice() : UI_MENU_DEFAULT.slice();
     const hidden = new Set(Array.isArray(ui.hidden) ? ui.hidden.map((x) => String(x).toLowerCase()) : []);
+    // Ensure permanent keys are present and never hidden.
+    permanentSet.forEach((id) => {
+      hidden.delete(id);
+      if (!menu.includes(id)) menu.push(id);
+    });
+    // Offer optional screens that exist in catalog + admin allows (append if missing).
+    UI_MENU_META.forEach((m) => {
+      if (m.permanent) return;
+      if (!availableOpt.has(m.id)) return;
+      if (!menu.includes(m.id)) {
+        menu.push(m.id);
+        hidden.add(m.id); // off by default until user enables
+      }
+    });
+    // Drop optional keys admin disabled (keep permanent).
+    menu = menu.filter((id) => permanentSet.has(id) || availableOpt.has(id));
     const start = String(ui.start || "home").toLowerCase();
     const brightness = ui.brightness != null ? Number(ui.brightness) : 100;
     const volume = ui.volume != null ? Number(ui.volume) : -1;
     const time24 = ui.time24 != null ? Number(ui.time24) : 1;
     const lang = String(ui.lang || "en");
+    let companionVer = companion.companion_version != null ? Number(companion.companion_version) : 0;
+    const deviceRow = (state.devices || []).find((d) => d.id === pid) || {};
+    const deviceIsPro = String(deviceRow.plan || "") === "pro";
 
     function menuRowsHtml() {
       return menu.map((id, idx) => {
-        const meta = UI_MENU_META.find((m) => m.id === id) || { id, label: id };
-        const vis = !hidden.has(id);
+        const meta = UI_MENU_META.find((m) => m.id === id) || { id, label: id, icon: "·", desc: "" };
+        const isPerm = permanentSet.has(id) || !!meta.permanent;
+        const vis = isPerm || !hidden.has(id);
+        const proBadge = meta.pro
+          ? `<span class="screen-pro-badge">Pro</span>`
+          : "";
+        const lockNote = isPerm
+          ? `<span class="screen-lock">Always on</span>`
+          : "";
         return `
-          <div class="card" data-menu-id="${esc(id)}" style="margin-bottom:8px">
-            <label class="field row">
-              <input type="checkbox" class="menu-vis" data-id="${esc(id)}" ${vis ? "checked" : ""}>
-              ${esc(meta.label)}
-            </label>
-            <div class="btn-row">
+          <div class="screen-row card" data-menu-id="${esc(id)}">
+            <div class="screen-row-main">
+              <span class="screen-icon" aria-hidden="true">${esc(meta.icon || "·")}</span>
+              <div class="screen-copy">
+                <div class="screen-title-row">
+                  <strong>${esc(meta.label || id)}</strong>
+                  ${proBadge}
+                  ${lockNote}
+                </div>
+                <p class="screen-desc">${esc(meta.desc || "")}</p>
+              </div>
+              <label class="screen-switch" title="${isPerm ? "Always on" : "Show on device"}">
+                <input type="checkbox" class="menu-vis" data-id="${esc(id)}"
+                  ${vis ? "checked" : ""} ${isPerm ? "disabled" : ""}>
+                <span class="screen-switch-ui"></span>
+              </label>
+            </div>
+            <div class="btn-row screen-order">
               <button type="button" class="btn btn-sm btn-secondary menu-up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""}>Up</button>
               <button type="button" class="btn btn-sm btn-secondary menu-down" data-idx="${idx}"
                 ${idx >= menu.length - 1 ? "disabled" : ""}>Down</button>
@@ -1874,9 +1682,15 @@
 
     function paint() {
       const wrap = $("#dev-menu-list");
-      if (wrap) wrap.innerHTML = menuRowsHtml();
+      if (!wrap) return;
+      wrap.innerHTML = menuRowsHtml();
       wrap.querySelectorAll(".menu-vis").forEach((cb) => {
         cb.onchange = () => {
+          if (permanentSet.has(cb.dataset.id)) {
+            cb.checked = true;
+            hidden.delete(cb.dataset.id);
+            return;
+          }
           if (cb.checked) hidden.delete(cb.dataset.id);
           else hidden.add(cb.dataset.id);
         };
@@ -1941,8 +1755,17 @@
         </div>
         <div class="field"><label>Start screen</label>
           <select id="ui-start">${startOpts}</select></div>
-        <h3 style="margin:16px 0 8px;font-size:1rem">Home menu</h3>
-        <div id="dev-menu-list">${menuRowsHtml()}</div>
+        <section class="device-screens" aria-labelledby="dev-screens-title">
+          <div class="device-screens-head">
+            <h2 id="dev-screens-title">Device screens</h2>
+            <p class="lead">Choose what appears on this player’s menu. Home stays on the device; Quran, Ustaz AI and Settings cannot be turned off.</p>
+            <p class="meta" id="ui-sync-status">Companion version ${companionVer || "—"} · syncs on next device check-in</p>
+            ${deviceIsPro ? "" : `<p class="meta">Pro screens can stay on; without Pro the player shows the existing Pro QR when opened.</p>`}
+          </div>
+          <div id="dev-menu-list">${menuRowsHtml()}</div>
+          <p class="meta" style="margin-top:8px">Not built yet on the player: Ramadan guidance, Hajj / Umrah guidance.</p>
+          <button type="button" class="btn btn-primary" id="ui-screens-save">Save device screens</button>
+        </section>
         <div class="field"><label>Screen brightness</label>
           <input type="range" id="ui-bright" min="10" max="100" value="${esc(String(brightness))}">
           <span id="ui-bright-lbl">${esc(String(brightness))}%</span></div>
@@ -1954,7 +1777,7 @@
         <div class="field"><label>Language</label>
           <input id="ui-lang" value="${esc(lang)}" maxlength="8" disabled>
           <p class="lead" style="font-size:0.75rem;margin-top:4px">English only for now; stored for future use.</p></div>
-        <button type="button" class="btn btn-primary" id="ui-save">Save</button>
+        <button type="button" class="btn btn-primary" id="ui-save">Save display settings</button>
         <button type="button" class="btn btn-secondary" id="ui-copy" style="margin-top:8px">Copy to my other devices</button>
         <p id="ui-status" class="lead" style="font-size:0.8rem;margin-top:12px"></p>
         <a class="link link-block" href="#/devices">Back to Home</a>
@@ -2132,28 +1955,61 @@
       $("#ui-vol-lbl").textContent = v < 0 ? "Use device" : v + "%";
     };
 
-    $("#ui-save").onclick = async () => {
+    async function saveUiPatch(extraStatusEl) {
+      permanentSet.forEach((id) => hidden.delete(id));
       const patch = {
         ui: {
           start: $("#ui-start").value,
           menu: menu.slice(),
-          hidden: [...hidden],
+          hidden: [...hidden].filter((id) => !permanentSet.has(id)),
           brightness: Number($("#ui-bright").value),
           volume: Number($("#ui-vol").value),
           time24: $("#ui-time24").checked ? 1 : 0,
-          lang: ( $("#ui-lang").value || "en").trim().slice(0, 8) || "en",
+          lang: ($("#ui-lang").value || "en").trim().slice(0, 8) || "en",
         },
       };
       $("#ui-status").textContent = "Saving…";
+      if (extraStatusEl) extraStatusEl.textContent = "Saving…";
+      const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion", {
+        method: "PATCH",
+        body: { companion: patch },
+      });
+      const ver = (data.companion && data.companion.companion_version) || companionVer || "";
+      companionVer = Number(ver) || companionVer;
+      const synced = "Synced to your device on next check-in"
+        + (ver ? " (companion v" + ver + ")" : "")
+        + ".";
+      $("#ui-status").textContent = data.sent_to_device ? synced : "Saved.";
+      const syncEl = $("#ui-sync-status");
+      if (syncEl) {
+        syncEl.textContent = data.sent_to_device
+          ? "Synced to your device · companion v" + (ver || "—") + " · picks up on next check-in"
+          : "Saved · companion v" + (ver || "—");
+        syncEl.classList.add("sync-ok");
+      }
+      if (extraStatusEl) extraStatusEl.textContent = syncEl ? syncEl.textContent : synced;
+      return data;
+    }
+
+    const screensSave = $("#ui-screens-save");
+    if (screensSave) {
+      screensSave.onclick = async () => {
+        setBusy(screensSave, true, "Saving…");
+        try {
+          await saveUiPatch($("#ui-sync-status"));
+          setBusy(screensSave, false);
+          toast("Device screens saved.", "ok");
+        } catch (err) {
+          setBusy(screensSave, false);
+          $("#ui-status").textContent = "";
+          toast(err.message, "error");
+        }
+      };
+    }
+
+    $("#ui-save").onclick = async () => {
       try {
-        const data = await api("/api/user/devices/" + encodeURIComponent(pid) + "/companion", {
-          method: "PATCH",
-          body: { companion: patch },
-        });
-        const ver = (data.companion && data.companion.companion_version) || "";
-        $("#ui-status").textContent = data.sent_to_device
-          ? "Saved. Sent to device on next check-in" + (ver ? " (companion v" + ver + ")." : ".")
-          : "Saved.";
+        await saveUiPatch();
         toast("Device settings saved.", "ok");
       } catch (err) {
         $("#ui-status").textContent = "";
@@ -3317,12 +3173,17 @@
     }
     const claim = claimFromStorage();
     const { view } = parseRoute();
-    const hasSession = await loadUser();
+    app.innerHTML = `<div class="screen empty">Opening Ruju…</div>`;
+    const hasSession = await ensureOpenAccess();
     if (hasSession) {
       setNavVisible(true);
       syncPhoneTimeToDevices(); // fire-and-forget; bumps device config_version
       refreshSubscriptionStatus().catch(() => {});
-      if (claim.code && view === "devices") {
+      if (AUTH_VIEWS.has(view)) {
+        redirectAwayFromAuth();
+        return;
+      }
+      if (claim.code && (view === "devices" || view === "login" || view === "register" || !view)) {
         setRoute("add");
         return;
       }

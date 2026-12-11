@@ -84,6 +84,12 @@ UI_MENU_KEYS = frozenset({
     "quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar", "settings", "tasbih",
     "ayah", "dua", "names",
 })
+# Never hideable on device menu (Home is SCR_HOME, not a menu key).
+UI_MENU_PERMANENT = frozenset({"quran", "ustaz", "settings"})
+UI_MENU_OPTIONAL_ORDER = (
+    "adhan", "huruf", "hadith", "qa", "songs", "azkar", "tasbih", "ayah", "dua", "names",
+)
+UI_MENU_OPTIONAL = frozenset(UI_MENU_OPTIONAL_ORDER)
 UI_MENU_DEFAULT = list(DEFAULT_COMPANION["ui"]["menu"])
 
 
@@ -134,16 +140,51 @@ def _merge(base: dict, over: dict) -> dict:
     return out
 
 
+_ADMIN_FLAT_ONLY = frozenset({
+    "salawat_on", "salawat_every_min", "salawat_quiet_start",
+    "salawat_quiet_end", "daily_hadith_count", "ui_available",
+})
+
+
+def _normalize_ui_available(raw: Any) -> list[str]:
+    """Global optional menu keys users may enable in the app (admin catalog)."""
+    if not isinstance(raw, list):
+        return list(UI_MENU_OPTIONAL_ORDER)
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        key = str(item or "").strip().lower()
+        if key not in UI_MENU_OPTIONAL or key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+    # Preserve known optional order for stable UI
+    ordered = [k for k in UI_MENU_OPTIONAL_ORDER if k in seen]
+    return ordered if ordered else list(UI_MENU_OPTIONAL_ORDER)
+
+
+def get_ui_available() -> list[str]:
+    """Optional screens published to the app (no firmware change)."""
+    if not db.available():
+        return list(UI_MENU_OPTIONAL_ORDER)
+    try:
+        row = db.execute("SELECT defaults_json FROM companion_defaults WHERE id=1", fetch="one")
+        if row and row[0]:
+            obj = json.loads(row[0] or "{}")
+            if isinstance(obj, dict) and "ui_available" in obj:
+                return _normalize_ui_available(obj.get("ui_available"))
+    except Exception:
+        pass
+    return list(UI_MENU_OPTIONAL_ORDER)
+
+
 def _normalize_admin_defaults(raw: dict) -> dict:
     """Map companion_defaults flat keys into nested companion shape."""
     if not raw:
         return {}
     out: dict = {}
-    base_keys = {k: v for k, v in raw.items()
-                 if k not in (
-                     "salawat_on", "salawat_every_min", "salawat_quiet_start",
-                     "salawat_quiet_end", "daily_hadith_count",
-                 )}
+    # App-only / flat admin keys must not land in device companion JSON.
+    base_keys = {k: v for k, v in raw.items() if k not in _ADMIN_FLAT_ONLY}
     out = _merge(dict(DEFAULT_COMPANION), base_keys) if base_keys else {}
     sal = dict(out.get("salawat") or DEFAULT_COMPANION["salawat"])
     if "salawat_on" in raw:
@@ -173,7 +214,8 @@ def _normalize_ui_block(raw: dict | None, *, legacy_start: str | None = None) ->
     start = str(base.get("start") or legacy_start or "home").strip().lower()[:16]
     if start not in UI_START_KEYS:
         start = "home"
-    menu_in = base.get("menu") if isinstance(base.get("menu"), list) else UI_MENU_DEFAULT
+    raw_menu = base.get("menu")
+    menu_in = raw_menu if isinstance(raw_menu, list) and raw_menu else UI_MENU_DEFAULT
     seen: set[str] = set()
     menu: list[str] = []
     for item in menu_in:
@@ -182,8 +224,14 @@ def _normalize_ui_block(raw: dict | None, *, legacy_start: str | None = None) ->
             continue
         seen.add(key)
         menu.append(key)
+    # Permanent screens must always appear in the menu order.
+    for key in ("quran", "ustaz", "settings"):
+        if key not in seen:
+            menu.append(key)
+            seen.add(key)
     if not menu:
         menu = list(UI_MENU_DEFAULT)
+        seen = set(menu)
     hidden_in = base.get("hidden") if isinstance(base.get("hidden"), list) else []
     hidden: list[str] = []
     hidden_seen: set[str] = set()
@@ -191,8 +239,15 @@ def _normalize_ui_block(raw: dict | None, *, legacy_start: str | None = None) ->
         key = str(item or "").strip().lower()
         if key not in UI_MENU_KEYS or key in hidden_seen or key not in seen:
             continue
+        if key in UI_MENU_PERMANENT:
+            continue  # reject hiding permanent screens
         hidden_seen.add(key)
         hidden.append(key)
+    # Never leave the device with an empty visible menu.
+    visible = [k for k in menu if k not in hidden_seen]
+    if not visible:
+        hidden = []
+        hidden_seen = set()
     brightness = int(base.get("brightness") if base.get("brightness") is not None else 100)
     brightness = max(10, min(100, brightness))
     vol = int(base.get("volume") if base.get("volume") is not None else -1)
@@ -508,6 +563,10 @@ def enrich_app_payload(pid: str, payload: dict[str, Any]) -> dict[str, Any]:
         out["ui"] = ui
     out["light"] = 1 if int(raw.get("light") if raw.get("light") is not None else out.get("light", 1)) else 0
     out["light_ts"] = int(raw.get("light_ts") or out.get("light_ts") or 0)
+    out["companion_version"] = int(payload.get("companion_version") or version_of(pid))
+    out["ui_available"] = get_ui_available()
+    out["ui_permanent"] = list(UI_MENU_PERMANENT)
+    out["ui_optional"] = list(UI_MENU_OPTIONAL_ORDER)
     return out
 
 

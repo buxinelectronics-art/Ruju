@@ -98,16 +98,27 @@ def _user_by_session():
     if exp and exp.replace(tzinfo=timezone.utc) < _now():
         db.execute("DELETE FROM user_sessions WHERE id=%s", (sid,))
         return None, None
-    needs = not (row[6] and row[7] and row[8])  # country, city, address
+    email = row[4] or ""
+    is_guest = _is_guest_email(email)
+    needs = False if is_guest else not (row[6] and row[7] and row[8])  # country, city, address
     user = {
-        "id": row[3], "email": row[4], "name": row[5], "country": row[6] or "",
+        "id": row[3],
+        # Never show synthetic guest emails in the app.
+        "email": "" if is_guest else email,
+        "name": row[5] if not is_guest else (row[5] or "Guest"),
+        "country": row[6] or "",
         "city": row[7] or "", "address": row[8] or "",
         "email_verified": bool(row[9]), "google_sub": row[10],
         "lat": row[11], "lon": row[12], "timezone": row[13] or "",
         "prayer_method": row[14] or "",
         "needs_profile": needs, "need_profile": needs,
+        "is_guest": is_guest,
     }
     return user, {"id": row[0], "csrf": row[1]}
+
+
+def _is_guest_email(email: str) -> bool:
+    return str(email or "").lower().endswith("@guest.ruju.local")
 
 
 def require_user(fn):
@@ -311,6 +322,38 @@ def me():
         plans=db.plan_row(),
         providers=billing.provider_status(),
     )
+
+
+@bp.post("/api/user/guest")
+def guest_open():
+    """Open the app with no email/password — anonymous session on this phone."""
+    if not db.available():
+        return _json_error("Database not configured", 503)
+    user, sess = _user_by_session()
+    if user and sess:
+        return make_response(jsonify(
+            ok=True, csrf=sess["csrf"], session_token=sess["id"], user=user,
+        ))
+    tok = secrets.token_hex(16)
+    email = f"guest_{tok}@guest.ruju.local"
+    name = "Guest"
+    db.execute(
+        """INSERT INTO app_users (email, name, email_verified, password_hash)
+           VALUES (%s, %s, TRUE, NULL)""",
+        (email, name),
+    )
+    row = db.execute("SELECT id FROM app_users WHERE email=%s", (email,), fetch="one")
+    if not row:
+        return _json_error("Could not open app session", 500)
+    sid, csrf = _create_session(row[0])
+    user = {
+        "id": row[0], "email": "", "name": name, "country": "", "city": "",
+        "address": "", "email_verified": True, "lat": None, "lon": None,
+        "timezone": "", "prayer_method": "",
+        "needs_profile": False, "need_profile": False, "is_guest": True,
+    }
+    db.audit("user", "guest_open", str(row[0]))
+    return make_response(jsonify(ok=True, csrf=csrf, session_token=sid, user=user))
 
 
 @bp.post("/api/user/register")
@@ -617,7 +660,7 @@ def patch_me():
             lon_f = float(d["lon"]) if d["lon"] not in (None, "") else None
         except (TypeError, ValueError):
             return _json_error("Invalid longitude")
-    if not country or not city or not address:
+    if not g.user.get("is_guest") and (not country or not city or not address):
         return _json_error("Country, city and address required")
     db.execute(
         """UPDATE app_users SET name=%s, country=%s, city=%s, address=%s,
@@ -628,6 +671,7 @@ def patch_me():
         **g.user, "name": name, "country": country, "city": city, "address": address,
         "lat": lat_f, "lon": lon_f, "timezone": timezone_name, "prayer_method": prayer_method,
         "needs_profile": False, "need_profile": False,
+        "is_guest": bool(g.user.get("is_guest")),
     }
     return jsonify(ok=True, user=user)
 

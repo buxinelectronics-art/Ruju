@@ -2310,10 +2310,10 @@
     return PT_FAJR;   // next day's Fajr
   }
   
-  static uint8_t uiMenuKeys[12];
+  static uint8_t uiMenuKeys[MK_COUNT];
   static uint8_t uiMenuKeyCount = 9;
   static uint16_t uiHiddenMask = 0;
-  static uint8_t uiVisibleKeys[12];
+  static uint8_t uiVisibleKeys[MK_COUNT];
   static uint8_t uiVisibleCount = 9;
   static char uiStart[16] = "home";
   static uint8_t uiBrightness = 100;
@@ -2354,8 +2354,24 @@
     uiMenuKeyCount = (uint8_t)(sizeof(UI_MENU_DEFAULT) / sizeof(UI_MENU_DEFAULT[0]));
     memcpy(uiMenuKeys, UI_MENU_DEFAULT, uiMenuKeyCount);
   }
+
+  // Quran / Ustaz / Settings can never be hidden (Home is SCR_HOME, not a menu key).
+  static void uiEnsurePermanentVisible() {
+    uiHiddenMask &= (uint16_t)~((1u << MK_QURAN) | (1u << MK_USTAZ) | (1u << MK_SETTINGS));
+    const uint8_t perm[] = { MK_QURAN, MK_USTAZ, MK_SETTINGS };
+    for (uint8_t p = 0; p < 3; p++) {
+      bool found = false;
+      for (uint8_t i = 0; i < uiMenuKeyCount; i++) {
+        if (uiMenuKeys[i] == perm[p]) { found = true; break; }
+      }
+      if (!found && uiMenuKeyCount < sizeof(uiMenuKeys))
+        uiMenuKeys[uiMenuKeyCount++] = perm[p];
+    }
+    if (!uiMenuKeyCount) uiInitDefaultMenu();
+  }
  
   static void uiRebuildVisible() {
+    uiEnsurePermanentVisible();
     uiVisibleCount = 0;
     for (uint8_t i = 0; i < uiMenuKeyCount && uiVisibleCount < sizeof(uiVisibleKeys); i++) {
       uint8_t k = uiMenuKeys[i];
@@ -2365,7 +2381,9 @@
     }
     if (uiVisibleCount == 0) {
       uiVisibleKeys[0] = MK_QURAN;
-      uiVisibleCount = 1;
+      uiVisibleKeys[1] = MK_USTAZ;
+      uiVisibleKeys[2] = MK_SETTINGS;
+      uiVisibleCount = 3;
     }
   }
  
@@ -2534,7 +2552,7 @@
         snprintf(uiStart, sizeof(uiStart), "%s", st);
         changed = true;
       }
-      uint8_t mk[12], mkN = 0;
+      uint8_t mk[MK_COUNT], mkN = 0;
       uiParseStringArray(ui, "menu", mk, &mkN, sizeof(mk));
       if (mkN) {
         uiMenuKeyCount = mkN;

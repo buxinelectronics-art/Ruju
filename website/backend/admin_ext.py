@@ -721,6 +721,7 @@ def revoke_pro(pid):
 
 
 def _companion_defaults_row() -> dict:
+    import companion as companion_mod
     row = db.execute("SELECT defaults_json FROM companion_defaults WHERE id=1", fetch="one")
     if not row or not row[0]:
         return {
@@ -729,28 +730,42 @@ def _companion_defaults_row() -> dict:
             "salawat_quiet_start": 0,
             "salawat_quiet_end": 0,
             "daily_hadith_count": 1,
+            "ui_available": list(companion_mod.UI_MENU_OPTIONAL_ORDER),
         }
     try:
         obj = json.loads(row[0] or "{}")
-        return obj if isinstance(obj, dict) else {}
+        if not isinstance(obj, dict):
+            return {}
+        if "ui_available" not in obj:
+            obj["ui_available"] = list(companion_mod.UI_MENU_OPTIONAL_ORDER)
+        else:
+            obj["ui_available"] = companion_mod._normalize_ui_available(obj.get("ui_available"))
+        return obj
     except Exception:
         return {}
 
 
 @bp.get("/api/admin/companion-defaults")
 def companion_defaults_get():
-    return jsonify(defaults=_companion_defaults_row())
+    import companion as companion_mod
+    defaults = _companion_defaults_row()
+    return jsonify(
+        defaults=defaults,
+        ui_optional=list(companion_mod.UI_MENU_OPTIONAL_ORDER),
+        ui_permanent=list(companion_mod.UI_MENU_PERMANENT),
+    )
 
 
 @bp.patch("/api/admin/companion-defaults")
 def companion_defaults_patch():
     if not db.available():
         return jsonify(error="Database not configured"), 503
+    import companion as companion_mod
     d = request.get_json(silent=True) or {}
     cur = _companion_defaults_row()
     allowed = (
         "salawat_on", "salawat_every_min", "salawat_quiet_start",
-        "salawat_quiet_end", "daily_hadith_count",
+        "salawat_quiet_end", "daily_hadith_count", "ui_available",
     )
     for k in allowed:
         if k in d:
@@ -764,6 +779,10 @@ def companion_defaults_patch():
         cur["daily_hadith_count"] = max(0, min(5, int(cur["daily_hadith_count"] or 0)))
     if "salawat_on" in cur:
         cur["salawat_on"] = bool(cur["salawat_on"])
+    if "ui_available" in d:
+        cur["ui_available"] = companion_mod._normalize_ui_available(d.get("ui_available"))
+    elif "ui_available" not in cur:
+        cur["ui_available"] = list(companion_mod.UI_MENU_OPTIONAL_ORDER)
     raw = json.dumps(cur, separators=(",", ":"), ensure_ascii=True)
     db.execute(
         """INSERT INTO companion_defaults (id, defaults_json) VALUES (1, %s)

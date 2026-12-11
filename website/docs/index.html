@@ -293,6 +293,9 @@
         <label class="row"><span>Daily Hadith count (0–5)</span>
           <input type="number" name="daily_hadith_count" min="0" max="5" value="1"></label>
         <p class="hint">Hadith reminder times are set per device in the app (Pro). Count 0 disables daily Hadith.</p>
+        <b style="display:block;margin:14px 0 6px">Features — optional device screens in the app</b>
+        <p class="hint">Turn off a screen so users cannot enable it on their devices. Quran, Ustaz and Settings are always available. Ramadan / Hajj guidance screens are not built yet.</p>
+        <div id="uiAvailableChecks" class="hint" style="display:grid;gap:6px;margin-bottom:10px"></div>
         <button type="submit">Save defaults</button>
       </form>
     </div>
@@ -1506,11 +1509,41 @@ async function loadSalawat() {
     if (f.elements.salawat_quiet_start) f.elements.salawat_quiet_start.value = row.salawat_quiet_start ?? 0;
     if (f.elements.salawat_quiet_end) f.elements.salawat_quiet_end.value = row.salawat_quiet_end ?? 0;
     if (f.elements.daily_hadith_count) f.elements.daily_hadith_count.value = row.daily_hadith_count ?? 1;
+    const wrap = $("uiAvailableChecks");
+    if (wrap) {
+      const optional = Array.isArray(defs.ui_optional) && defs.ui_optional.length
+        ? defs.ui_optional
+        : ["adhan","huruf","hadith","qa","songs","azkar","tasbih","ayah","dua","names"];
+      const on = new Set(Array.isArray(row.ui_available) ? row.ui_available : optional);
+      const labels = {
+        adhan: "Adhan & prayer times", huruf: "Huruf", hadith: "Hadith (Pro)",
+        qa: "Q&A (Pro)", songs: "Songs / nasheeds", azkar: "Adhkar",
+        tasbih: "Tasbih", ayah: "Ayah of the day", dua: "Dua", names: "99 Names",
+      };
+      wrap.replaceChildren();
+      optional.forEach((id) => {
+        const lab = document.createElement("label");
+        lab.className = "row";
+        lab.innerHTML = `<span>${labels[id] || id}</span>`;
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.dataset.uiAvail = id;
+        cb.checked = on.has(id);
+        lab.appendChild(cb);
+        wrap.appendChild(lab);
+      });
+      const note = document.createElement("p");
+      note.className = "hint";
+      note.textContent = "Not built yet: Ramadan guidance, Hajj/Umrah guidance (no device screens).";
+      wrap.appendChild(note);
+    }
   } catch (e) { /* ignore */ }
 }
 $("salawatDefaults").onsubmit = e => {
   e.preventDefault();
   const fd = new FormData(e.target);
+  const uiAvail = Array.from(document.querySelectorAll("[data-ui-avail]:checked"))
+    .map((el) => el.dataset.uiAvail);
   run(async () => {
     await call("/companion-defaults", "PATCH", {
       salawat_on: fd.get("salawat_on") === "on",
@@ -1518,6 +1551,7 @@ $("salawatDefaults").onsubmit = e => {
       salawat_quiet_start: Number(fd.get("salawat_quiet_start")),
       salawat_quiet_end: Number(fd.get("salawat_quiet_end")),
       daily_hadith_count: Math.max(0, Math.min(5, Number(fd.get("daily_hadith_count")) || 0)),
+      ui_available: uiAvail,
     });
     setMsg("Companion defaults saved.", true);
   });
