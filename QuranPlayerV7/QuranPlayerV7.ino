@@ -85,7 +85,7 @@
   // Set from Admin for THIS board — never commit real values to GitHub.
   #define PRODUCT_ID   "QP-4DECB7E7"
   #define DEVICE_TOKEN "tkauNdTk5xpW3d-iXXYSrBjMv1gu1FQpvsP5Yv34gfc"
- #define FW_VERSION   "9.2.2" // Wi-Fi required+sticky; clock lock; Salawat local prefs
+ #define FW_VERSION   "9.3" // Permanent menu screens; never-empty menu; Wi-Fi sticky
   #define SALAWAT_FS_PATH "/salawat.mp3"
   #define SALAWAT_MAX_BYTES (150U * 1024U)
   // Default content site (dashboard can override per device). No trailing slash.

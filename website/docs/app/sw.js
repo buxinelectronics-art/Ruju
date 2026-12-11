@@ -1,4 +1,4 @@
-const CACHE = "ruju-app-gh-v5-payments-mode";
+const CACHE = "ruju-app-gh-v6-device-screens-noauth";
 const PRECACHE = ["./", "./index.html", "./app.css", "./app.js", "./plans.json", "./manifest.json", "./icon.svg"];
 
 self.addEventListener("install", (event) => {
@@ -24,14 +24,17 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(fetch(request));
     return;
   }
-  // Network-first for app shell + JSON catalogs so Admin publishes show up quickly.
+  // Network-first for app shell so SW updates and Admin publishes show up quickly.
+  const path = url.pathname;
   const networkFirst =
-    url.pathname.endsWith("/app.js") ||
-    url.pathname.endsWith("/app.css") ||
-    url.pathname.endsWith("/plans.json") ||
-    url.pathname.endsWith("/index.html") ||
-    url.pathname.endsWith("/app/") ||
-    url.pathname.endsWith("/app");
+    path.endsWith("/app.js") ||
+    path.endsWith("/app.css") ||
+    path.endsWith("/index.html") ||
+    path.endsWith("/plans.json") ||
+    path.endsWith("/sw.js") ||
+    path.endsWith("/app/") ||
+    path.endsWith("/app") ||
+    /\/app\/(app\.js|app\.css|index\.html)$/.test(path);
   if (networkFirst) {
     event.respondWith(
       fetch(request)

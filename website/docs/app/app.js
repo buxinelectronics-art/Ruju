@@ -8,6 +8,8 @@
   const screenTitle = $("#screen-title");
   const toastEl = $("#toast");
 
+  // Keep in sync with website/docs/app/sw.js CACHE name (v6…).
+  const APP_VERSION = "6-device-screens-noauth";
   // Legacy hash routes only — app is open (no email/password). Redirected away in render().
   const AUTH_VIEWS = new Set([
     "login", "register", "forgot", "reset", "verify", "complete-profile",
@@ -1410,6 +1412,7 @@
         </div>
         <button type="button" class="btn btn-secondary" id="reset-phone-btn" style="margin-top:24px">Start fresh on this phone</button>
         <p class="meta" style="margin-top:8px">Clears this phone’s app session. You can link devices again with their claim codes.</p>
+        <p class="meta" style="margin-top:16px">App version ${esc(APP_VERSION)}</p>
       </div>`;
     $("#prof-form").addEventListener("submit", async (e) => {
       e.preventDefault();
