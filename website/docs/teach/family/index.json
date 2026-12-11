@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "screen": "family",
+  "count": 1,
+  "items": [
+    {
+      "id": "001",
+      "title": "Parents and kindness",
+      "type": "TEXT"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "screen": "janazah",
+  "count": 1,
+  "items": [
+    {
+      "id": "001",
+      "title": "Remembering death",
+      "type": "TEXT"
+    }
+  ]
+}

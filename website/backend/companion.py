@@ -69,11 +69,17 @@ DEFAULT_COMPANION: dict[str, Any] = {
         # Permanent + optional catalog; optionals start hidden (OFF) for new devices.
         "menu": [
             "quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar",
-            "tasbih", "ayah", "dua", "names", "settings",
+            "tasbih", "ayah", "dua", "names",
+            "faith", "pillars", "prayer_g", "ramadan_g", "hajj", "calendar", "prophets",
+            "manners", "family", "janazah", "quran_b", "quiz", "newmuslim", "lectures", "daily",
+            "ramadan_cd", "qibla", "settings",
         ],
         "hidden": [
             "adhan", "huruf", "hadith", "qa", "songs", "azkar",
             "tasbih", "ayah", "dua", "names",
+            "faith", "pillars", "prayer_g", "ramadan_g", "hajj", "calendar", "prophets",
+            "manners", "family", "janazah", "quran_b", "quiz", "newmuslim", "lectures", "daily",
+            "ramadan_cd", "qibla",
         ],
         "brightness": 100,
         "volume": -1,
@@ -86,15 +92,24 @@ DEFAULT_COMPANION: dict[str, Any] = {
 UI_START_KEYS = frozenset({
     "home", "quran", "ustaz", "adhan", "huruf", "songs", "azkar", "hadith", "tasbih", "qa",
     "ayah", "dua", "names",
+    "faith", "pillars", "prayer_g", "ramadan_g", "hajj", "calendar", "prophets",
+    "manners", "family", "janazah", "quran_b", "quiz", "newmuslim", "lectures", "daily",
+    "ramadan_cd", "qibla",
 })
 UI_MENU_KEYS = frozenset({
     "quran", "ustaz", "adhan", "huruf", "hadith", "qa", "songs", "azkar", "settings", "tasbih",
     "ayah", "dua", "names",
+    "faith", "pillars", "prayer_g", "ramadan_g", "hajj", "calendar", "prophets",
+    "manners", "family", "janazah", "quran_b", "quiz", "newmuslim", "lectures", "daily",
+    "ramadan_cd", "qibla",
 })
 # Never hideable on device menu (Home is SCR_HOME, not a menu key).
 UI_MENU_PERMANENT = frozenset({"quran", "ustaz", "settings"})
 UI_MENU_OPTIONAL_ORDER = (
     "adhan", "huruf", "hadith", "qa", "songs", "azkar", "tasbih", "ayah", "dua", "names",
+    "faith", "pillars", "prayer_g", "ramadan_g", "hajj", "calendar", "prophets",
+    "manners", "family", "janazah", "quran_b", "quiz", "newmuslim", "lectures", "daily",
+    "ramadan_cd", "qibla",
 )
 UI_MENU_OPTIONAL = frozenset(UI_MENU_OPTIONAL_ORDER)
 # Visible fallback when menu is empty/broken: fixed screens only.

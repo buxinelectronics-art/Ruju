@@ -114,7 +114,7 @@ def _register_ext(name: str):
 
 
 _register_ext("db")
-for _ext in ("user_app", "admin_ext", "azkar_ext", "hadith_daily_ext", "islamic_content_ext"):
+for _ext in ("user_app", "admin_ext", "azkar_ext", "hadith_daily_ext", "islamic_content_ext", "teach_ext"):
     _register_ext(_ext)
 
 SETTINGS = {

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "screen": "manners",
+  "count": 1,
+  "items": [
+    {
+      "id": "001",
+      "title": "Good character",
+      "type": "TEXT"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "empty_or_stub": [
+    "lectures (no audio links yet — Admin can add MP3 URLs)",
+    "duas and adhkar full sets (use existing Azkar / Dua screens; not duplicated in teach/)",
+    "ghusl and tayammum detailed rulings (overview only in prayer_g/003)",
+    "salah step-by-step postures (ask a teacher — not spelled out as rulings)",
+    "40 Nawawi full set (use Hadith screen / add later)",
+    "hadith of the day (use existing Hadith daily feature)",
+    "99 Names full set (use existing Names screen)",
+    "quiz Q&A and kids banks (stub note only; use Q&A screen)",
+    "family detailed rulings (high-level kindness reminder only)",
+    "janazah rite steps (reminder only — seek local guidance)"
+  ],
+  "reviewed": false,
+  "note": "All seeded lessons have reviewed=false. Do not invent fiqh; expand only with scholar-reviewed text."
+}

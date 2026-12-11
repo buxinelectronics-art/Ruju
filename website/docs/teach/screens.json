@@ -1,0 +1,140 @@
+{
+  "version": 1,
+  "screens": [
+    {
+      "id": "faith",
+      "title": "Faith",
+      "icon": "F",
+      "type": "TEXT",
+      "order": 1,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "pillars",
+      "title": "Five Pillars",
+      "icon": "5",
+      "type": "TEXT",
+      "order": 2,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "prayer_g",
+      "title": "Prayer guide",
+      "icon": "P",
+      "type": "TEXT",
+      "order": 3,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "ramadan_g",
+      "title": "Ramadan",
+      "icon": "R",
+      "type": "TEXT",
+      "order": 4,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "hajj",
+      "title": "Hajj & Umrah",
+      "icon": "H",
+      "type": "TEXT",
+      "order": 5,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "calendar",
+      "title": "Islamic calendar",
+      "icon": "C",
+      "type": "TEXT",
+      "order": 6,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "prophets",
+      "title": "Prophets",
+      "icon": "N",
+      "type": "TEXT",
+      "order": 7,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "manners",
+      "title": "Manners",
+      "icon": "M",
+      "type": "TEXT",
+      "order": 8,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "family",
+      "title": "Family",
+      "icon": "Y",
+      "type": "TEXT",
+      "order": 9,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "janazah",
+      "title": "Janazah",
+      "icon": "J",
+      "type": "TEXT",
+      "order": 10,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "quran_b",
+      "title": "Quran basics",
+      "icon": "Q",
+      "type": "TEXT",
+      "order": 11,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "quiz",
+      "title": "Quiz",
+      "icon": "?",
+      "type": "TEXT",
+      "order": 12,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "newmuslim",
+      "title": "New Muslim",
+      "icon": "U",
+      "type": "TEXT",
+      "order": 13,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "lectures",
+      "title": "Lectures",
+      "icon": "L",
+      "type": "AUDIO",
+      "order": 14,
+      "hidden": false,
+      "reviewed": false
+    },
+    {
+      "id": "daily",
+      "title": "Daily lesson",
+      "icon": "D",
+      "type": "TEXT",
+      "order": 15,
+      "hidden": false,
+      "reviewed": false
+    }
+  ]
+}

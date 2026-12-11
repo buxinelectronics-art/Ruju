@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "screen": "ramadan_g",
+  "count": 2,
+  "items": [
+    {
+      "id": "001",
+      "title": "What is Ramadan?",
+      "type": "TEXT"
+    },
+    {
+      "id": "002",
+      "title": "Suhoor and iftar",
+      "type": "TEXT"
+    }
+  ]
+}

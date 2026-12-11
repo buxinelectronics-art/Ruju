@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "screen": "faith",
+  "count": 3,
+  "items": [
+    {
+      "id": "001",
+      "title": "Meaning of Islam",
+      "type": "TEXT"
+    },
+    {
+      "id": "002",
+      "title": "Six articles of faith",
+      "type": "TEXT"
+    },
+    {
+      "id": "003",
+      "title": "The Shahada",
+      "type": "TEXT"
+    }
+  ]
+}

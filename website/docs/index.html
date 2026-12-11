@@ -123,6 +123,7 @@
     <button type="button" data-tab="hadith">Hadith</button>
     <button type="button" data-tab="qa">Q&amp;A</button>
     <button type="button" data-tab="songs">Songs</button>
+    <button type="button" data-tab="teach">Teach</button>
     <button type="button" data-tab="storage">Storage</button>
     <button type="button" data-tab="api">API &amp; Test</button>
   </nav>
@@ -496,6 +497,43 @@
       <div id="qaPreviewOut"></div>
     </div>
     <div class="box"><b>Live list</b><div id="qaLive"></div></div>
+  </section>
+
+  <section id="tab-teach" hidden>
+    <div class="box">
+      <b>Teaching screens (GitHub Pages)</b>
+      <p class="hint">Content is published only to GitHub Pages — not stored on Render. Latin text; Arabic as audio links. Mark reviewed by a scholar when verified.</p>
+      <button type="button" id="teachRefresh">Refresh catalog</button>
+      <button type="button" id="teachPublish">Bump publish</button>
+      <p id="teachMsg" class="hint"></p>
+      <div id="teachScreens"></div>
+    </div>
+    <div class="box">
+      <b>Lessons for screen</b>
+      <label class="row"><span>Screen</span>
+        <select id="teachScreenSel"></select>
+      </label>
+      <button type="button" id="teachLessonsRefresh">Load lessons</button>
+      <div id="teachLessons"></div>
+    </div>
+    <div class="box">
+      <b>Add / edit lesson</b>
+      <form id="teachLessonForm">
+        <input type="hidden" id="teachLessonId" value="">
+        <label class="row"><span>Title</span><input id="teachLessonTitle" maxlength="80" required></label>
+        <label class="row"><span>Language</span><input id="teachLessonLang" maxlength="8" value="en"></label>
+        <label class="row"><span>Page text (one page per line, ~900 chars each)</span>
+          <textarea id="teachLessonPages" rows="6" placeholder="Page 1&#10;Page 2"></textarea>
+        </label>
+        <label class="row"><span>Audio URL (optional MP3 on Pages/CDN)</span>
+          <input id="teachLessonAudio" type="url" placeholder="https://…mp3"></label>
+        <label class="row"><span>Reviewed by scholar</span>
+          <select id="teachLessonReviewed"><option value="0">No</option><option value="1">Yes</option></select>
+        </label>
+        <button type="submit">Save to GitHub Pages</button>
+        <button type="button" id="teachLessonClear">Clear</button>
+      </form>
+    </div>
   </section>
 
   <section id="tab-storage" hidden>
@@ -1519,6 +1557,12 @@ async function loadSalawat() {
         adhan: "Adhan & prayer times", huruf: "Huruf", hadith: "Hadith (Pro)",
         qa: "Q&A (Pro)", songs: "Songs / nasheeds", azkar: "Adhkar",
         tasbih: "Tasbih", ayah: "Ayah of the day", dua: "Dua", names: "99 Names",
+        faith: "Faith", pillars: "Five Pillars", prayer_g: "Prayer guide",
+        ramadan_g: "Ramadan", hajj: "Hajj & Umrah", calendar: "Islamic calendar",
+        prophets: "Prophets", manners: "Manners", family: "Family", janazah: "Janazah",
+        quran_b: "Quran basics", quiz: "Quiz", newmuslim: "New Muslim",
+        lectures: "Lectures", daily: "Daily lesson", ramadan_cd: "Ramadan countdown",
+        qibla: "Qibla",
       };
       wrap.replaceChildren();
       optional.forEach((id) => {
@@ -2572,9 +2616,132 @@ $("namesForm").onsubmit = e => {
   });
 };
 
+let teachCatalog = { version: 1, screens: [] };
+
+async function loadTeachCatalog() {
+  const d = await call("/teach/screens");
+  teachCatalog = d.catalog || { version: 1, screens: [] };
+  const ids = d.teach_ids || [];
+  const box = $("teachScreens");
+  box.replaceChildren();
+  const sel = $("teachScreenSel");
+  sel.replaceChildren();
+  (teachCatalog.screens || []).forEach((s, i) => {
+    const row = el("div", { class: "row" });
+    row.appendChild(el("span", { text: (s.order || i + 1) + ". " + (s.title || s.id) + " [" + s.id + "] " + (s.type || "TEXT") + (s.hidden ? " (hidden)" : "") + (s.reviewed ? " · reviewed" : "") }));
+    const hideBtn = el("button", { type: "button", text: s.hidden ? "Show" : "Hide" });
+    hideBtn.onclick = () => run(async () => {
+      s.hidden = !s.hidden;
+      await call("/teach/screens", "PUT", { version: teachCatalog.version, screens: teachCatalog.screens });
+      setMsg("Screens published to GitHub Pages.", true);
+      await loadTeachCatalog();
+    });
+    const upBtn = el("button", { type: "button", text: "Up" });
+    upBtn.onclick = () => run(async () => {
+      if (i <= 0) return;
+      const t = teachCatalog.screens[i - 1];
+      teachCatalog.screens[i - 1] = s;
+      teachCatalog.screens[i] = t;
+      teachCatalog.screens.forEach((x, j) => { x.order = j + 1; });
+      await call("/teach/screens", "PUT", { version: teachCatalog.version, screens: teachCatalog.screens });
+      await loadTeachCatalog();
+    });
+    const downBtn = el("button", { type: "button", text: "Down" });
+    downBtn.onclick = () => run(async () => {
+      if (i >= teachCatalog.screens.length - 1) return;
+      const t = teachCatalog.screens[i + 1];
+      teachCatalog.screens[i + 1] = s;
+      teachCatalog.screens[i] = t;
+      teachCatalog.screens.forEach((x, j) => { x.order = j + 1; });
+      await call("/teach/screens", "PUT", { version: teachCatalog.version, screens: teachCatalog.screens });
+      await loadTeachCatalog();
+    });
+    row.append(hideBtn, upBtn, downBtn);
+    box.appendChild(row);
+    const opt = el("option", { value: s.id, text: s.title || s.id });
+    sel.appendChild(opt);
+  });
+  ids.forEach((id) => {
+    if ([...sel.options].some((o) => o.value === id)) return;
+    sel.appendChild(el("option", { value: id, text: id + " (add)" }));
+  });
+  $("teachMsg").textContent = "Catalog v" + (teachCatalog.version || 1) + " · saves go to GitHub Pages immediately.";
+}
+
+async function loadTeachLessons() {
+  const sid = $("teachScreenSel").value;
+  if (!sid) return;
+  const d = await call("/teach/" + encodeURIComponent(sid) + "/lessons");
+  const box = $("teachLessons");
+  box.replaceChildren();
+  (d.items || []).forEach((it) => {
+    const row = el("div", { class: "row" });
+    row.appendChild(el("span", { text: (it.id || "") + " — " + (it.title || "") + (it.reviewed ? " · reviewed" : "") }));
+    const edit = el("button", { type: "button", text: "Edit" });
+    edit.onclick = () => run(async () => {
+      const one = await call("/teach/" + encodeURIComponent(sid) + "/lessons/" + encodeURIComponent(it.id));
+      const les = one.lesson || {};
+      $("teachLessonId").value = les.id || it.id;
+      $("teachLessonTitle").value = les.title || "";
+      $("teachLessonLang").value = les.lang || "en";
+      $("teachLessonPages").value = (les.pages || []).join("\n");
+      $("teachLessonAudio").value = les.audio || "";
+      $("teachLessonReviewed").value = les.reviewed ? "1" : "0";
+    });
+    const hide = el("button", { type: "button", text: "Hide" });
+    hide.onclick = () => run(async () => {
+      await call("/teach/" + encodeURIComponent(sid) + "/lessons/" + encodeURIComponent(it.id), "DELETE");
+      setMsg("Lesson hidden on Pages.", true);
+      await loadTeachLessons();
+    });
+    row.append(edit, hide);
+    box.appendChild(row);
+  });
+  if (!(d.items || []).length) box.appendChild(el("p", { class: "hint", text: "No lessons yet." }));
+}
+
+$("teachRefresh").onclick = () => run(() => loadTeachCatalog());
+$("teachPublish").onclick = () => run(async () => {
+  await call("/teach/publish", "POST", {});
+  setMsg("Teach catalog bump published.", true);
+  await loadTeachCatalog();
+});
+$("teachLessonsRefresh").onclick = () => run(() => loadTeachLessons());
+$("teachLessonClear").onclick = () => {
+  $("teachLessonForm").reset();
+  $("teachLessonId").value = "";
+  $("teachLessonReviewed").value = "0";
+};
+$("teachLessonForm").onsubmit = (ev) => {
+  ev.preventDefault();
+  run(async () => {
+    const sid = $("teachScreenSel").value;
+    if (!sid) throw new Error("Pick a screen");
+    let lid = ($("teachLessonId").value || "").trim();
+    if (!lid) {
+      const d = await call("/teach/" + encodeURIComponent(sid) + "/lessons");
+      const n = (d.items || []).length + 1;
+      lid = String(n).padStart(3, "0");
+    }
+    const pages = ($("teachLessonPages").value || "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    await call("/teach/" + encodeURIComponent(sid) + "/lessons/" + encodeURIComponent(lid), "PUT", {
+      title: $("teachLessonTitle").value,
+      lang: $("teachLessonLang").value || "en",
+      pages,
+      audio: $("teachLessonAudio").value || "",
+      reviewed: $("teachLessonReviewed").value === "1",
+    });
+    setMsg("Lesson saved to GitHub Pages.", true);
+    $("teachLessonForm").reset();
+    $("teachLessonId").value = "";
+    await loadTeachLessons();
+  });
+};
+
 function showTab(name) {
-  ["devices","users","billing","subscriptions","payments","analysis","audit","adhan","salawat","azkar","dua","names99","huruf","hadith","qa","songs","storage","api"].forEach(t => {
-    $("tab-" + t).hidden = t !== name;
+  ["devices","users","billing","subscriptions","orders","payments","analysis","audit","adhan","salawat","azkar","dua","names99","huruf","hadith","qa","songs","teach","storage","api"].forEach(t => {
+    const el = $("tab-" + t);
+    if (el) el.hidden = t !== name;
   });
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
   if (name === "users") loadUsers().catch(e => setMsg(e.message, false));
@@ -2593,6 +2760,7 @@ function showTab(name) {
   if (name === "hadith") loadHadithLive().catch(e => setMsg(e.message, false));
   if (name === "qa") loadQaLive().catch(e => setMsg(e.message, false));
   if (name === "songs") loadSongsLive().catch(e => setMsg(e.message, false));
+  if (name === "teach") loadTeachCatalog().catch(e => setMsg(e.message, false));
   if (name === "storage") loadStorage().catch(e => setMsg(e.message, false));
 }
 document.querySelectorAll("nav button").forEach(b => b.onclick = () => showTab(b.dataset.tab));

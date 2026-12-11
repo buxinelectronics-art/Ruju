@@ -85,7 +85,7 @@
   // Set from Admin for THIS board — never commit real values to GitHub.
   #define PRODUCT_ID   "QP-4DECB7E7"
   #define DEVICE_TOKEN "tkauNdTk5xpW3d-iXXYSrBjMv1gu1FQpvsP5Yv34gfc"
- #define FW_VERSION   "9.4" // Home carousel+weather; menu sync; optional screens default off
+ #define FW_VERSION   "9.5" // Teach lessons from Pages; Ramadan/qibla; daily lesson
   #define SALAWAT_FS_PATH "/salawat.mp3"
   #define SALAWAT_MAX_BYTES (150U * 1024U)
   // Default content site (dashboard can override per device). No trailing slash.
@@ -305,7 +305,10 @@
  
   enum MenuKey : uint8_t {
     MK_QURAN = 0, MK_USTAZ, MK_ADHAN, MK_HURUF, MK_HADITH, MK_QA, MK_SONGS, MK_AZKAR,
-    MK_SETTINGS, MK_TASBIH, MK_AYAH, MK_DUA, MK_NAMES, MK_COUNT
+    MK_SETTINGS, MK_TASBIH, MK_AYAH, MK_DUA, MK_NAMES,
+    MK_FAITH, MK_PILLARS, MK_PRAYER_G, MK_RAMADAN_G, MK_HAJJ, MK_CALENDAR, MK_PROPHETS,
+    MK_MANNERS, MK_FAMILY, MK_JANAZAH, MK_QURAN_B, MK_QUIZ, MK_NEWMUSLIM, MK_LECTURES,
+    MK_DAILY, MK_RAMADAN_CD, MK_QIBLA, MK_COUNT
   };
  
   enum Screen : uint8_t {
@@ -314,7 +317,7 @@
     SCR_PRO = 10, SCR_CLAIM = 11, SCR_CLAIM_WAIT = 12, SCR_LINKED = 13,
     SCR_DEVINFO = 14, SCR_DEVQR = 15, SCR_AZKAR = 16, SCR_TASBIH = 17,
     SCR_AYAH = 18, SCR_DUA = 19, SCR_NAMES = 20, SCR_WIFI = 21, SCR_WIFI_SAVED = 22,
-    SCR_TIME = 23, SCR_SALAWAT_SET = 24
+    SCR_TIME = 23, SCR_SALAWAT_SET = 24, SCR_TEACH = 25, SCR_QIBLA = 26, SCR_RAMADAN_CD = 27
 };
  enum PlayMode : uint8_t { MODE_SURAH = 0, MODE_AYAH = 1 };
  enum BootPhase : uint8_t { BOOT_WIFI, BOOT_BISMILLAH, BOOT_DONE };
@@ -347,10 +350,10 @@
   };
   static const char* docErrLabel(uint8_t err) {
     switch (err) {
-      case DOC_WIFI: return "No Wi-Fi";
+      case DOC_WIFI: return "No internet";
       case DOC_NOTFOUND: return "Not found";
       case DOC_LOWMEM: return "Low memory";
-      case DOC_SERVER: return "Server error";
+      case DOC_SERVER: return "No internet";
       case DOC_NOCONTENT: return "None uploaded";  // [FIX-A] honest empty vs hard error
       case DOC_PRO: return "Go Pro";
       default: return "Error";
@@ -514,7 +517,30 @@
   static int fridayKahfYday = -1;
   static int fastingToastYday = -1;
   static int suhoorBeepYday = -1;
+  static int iftarBeepYday = -1;
+  static int ramadanEveYday = -1;
   static int16_t suhoorOffsetMin = 0;
+  // Teach screens (content from GitHub Pages teach/<folder>/…)
+  static char teachFolder[16] = "";
+  static uint8_t teachPhase = LP_LOAD;
+  static uint8_t teachMode = 0;   // 0 = lesson list, 1 = one lesson
+  static int teachCount = 0, teachSel = 0, teachScroll = 0;
+  static char teachIds[16][8];
+  static char teachTitles[16][22];
+  static char* teachHeap = nullptr;
+  static char* teachPagePtr[8];
+  static int teachPageCount = 0, teachPageIdx = 0;
+  static char teachLessonTitle[40] = "";
+  static char teachAudioUrl[252] = "";
+  static int teachLines = 0, teachLineScroll = 0;
+  static void teachClose();
+  static void teachOpen(const char* folder);
+  static void teachOpenDaily();
+  static void teachLoadLesson(int idx);
+  static void drawTeach();
+  static void drawQibla();
+  static void drawRamadanCd();
+  static float qiblaBearingDeg(float lat, float lon);
   static uint16_t salawatEverySave = 0;
   static uint16_t quranSleepMin = 0;
   static uint16_t quranGoalAyahs = 0;   // [FIX-D] persisted from companion
@@ -2313,7 +2339,7 @@
   
   static uint8_t uiMenuKeys[MK_COUNT];
   static uint8_t uiMenuKeyCount = 9;
-  static uint16_t uiHiddenMask = 0;
+  static uint32_t uiHiddenMask = 0;
   static uint8_t uiVisibleKeys[MK_COUNT];
   static uint8_t uiVisibleCount = 9;
   static char uiStart[16] = "home";
@@ -2335,7 +2361,10 @@
  
   static const char* const MENU_LABELS[MK_COUNT] = {
     "Quran", "Ustaz", "Adhan", "Huruf", "Hadith", "Q&A", "Songs", "Azkar", "Settings", "Tasbih",
-    "Ayah", "Dua", "99 Names"
+    "Ayah", "Dua", "99 Names",
+    "Faith", "Pillars", "Prayer", "Ramadan", "Hajj", "Calendar", "Prophets",
+    "Manners", "Family", "Janazah", "Quran 101", "Quiz", "New Muslim", "Lectures",
+    "Daily", "Ramadan CD", "Qibla"
   };
  
   static int uiKeyFromName(const char* s, size_t len) {
@@ -2353,7 +2382,45 @@
     if (eq("ayah")) return MK_AYAH;
     if (eq("dua")) return MK_DUA;
     if (eq("names") || eq("names99")) return MK_NAMES;
+    if (eq("faith")) return MK_FAITH;
+    if (eq("pillars")) return MK_PILLARS;
+    if (eq("prayer_g")) return MK_PRAYER_G;
+    if (eq("ramadan_g")) return MK_RAMADAN_G;
+    if (eq("hajj")) return MK_HAJJ;
+    if (eq("calendar")) return MK_CALENDAR;
+    if (eq("prophets")) return MK_PROPHETS;
+    if (eq("manners")) return MK_MANNERS;
+    if (eq("family")) return MK_FAMILY;
+    if (eq("janazah")) return MK_JANAZAH;
+    if (eq("quran_b")) return MK_QURAN_B;
+    if (eq("quiz")) return MK_QUIZ;
+    if (eq("newmuslim")) return MK_NEWMUSLIM;
+    if (eq("lectures")) return MK_LECTURES;
+    if (eq("daily")) return MK_DAILY;
+    if (eq("ramadan_cd")) return MK_RAMADAN_CD;
+    if (eq("qibla")) return MK_QIBLA;
     return -1;
+  }
+
+  static const char* teachFolderForMk(uint8_t mk) {
+    switch (mk) {
+      case MK_FAITH: return "faith";
+      case MK_PILLARS: return "pillars";
+      case MK_PRAYER_G: return "prayer_g";
+      case MK_RAMADAN_G: return "ramadan_g";
+      case MK_HAJJ: return "hajj";
+      case MK_CALENDAR: return "calendar";
+      case MK_PROPHETS: return "prophets";
+      case MK_MANNERS: return "manners";
+      case MK_FAMILY: return "family";
+      case MK_JANAZAH: return "janazah";
+      case MK_QURAN_B: return "quran_b";
+      case MK_QUIZ: return "quiz";
+      case MK_NEWMUSLIM: return "newmuslim";
+      case MK_LECTURES: return "lectures";
+      case MK_DAILY: return "daily";
+      default: return nullptr;
+    }
   }
  
   static void uiInitDefaultMenu() {
@@ -2365,7 +2432,7 @@
 
   // Quran / Ustaz / Settings can never be hidden (Home is SCR_HOME, not a menu key).
   static void uiEnsurePermanentVisible() {
-    uiHiddenMask &= (uint16_t)~((1u << MK_QURAN) | (1u << MK_USTAZ) | (1u << MK_SETTINGS));
+    uiHiddenMask &= ~((1u << MK_QURAN) | (1u << MK_USTAZ) | (1u << MK_SETTINGS));
     const uint8_t perm[] = { MK_QURAN, MK_USTAZ, MK_SETTINGS };
     for (uint8_t p = 0; p < 3; p++) {
       bool found = false;
@@ -2417,51 +2484,61 @@
     }
   }
  
+  static const char* uiKeyName(uint8_t k) {
+    switch (k) {
+      case MK_QURAN: return "quran";
+      case MK_USTAZ: return "ustaz";
+      case MK_ADHAN: return "adhan";
+      case MK_HURUF: return "huruf";
+      case MK_HADITH: return "hadith";
+      case MK_QA: return "qa";
+      case MK_SONGS: return "songs";
+      case MK_AZKAR: return "azkar";
+      case MK_SETTINGS: return "settings";
+      case MK_TASBIH: return "tasbih";
+      case MK_AYAH: return "ayah";
+      case MK_DUA: return "dua";
+      case MK_NAMES: return "names";
+      case MK_FAITH: return "faith";
+      case MK_PILLARS: return "pillars";
+      case MK_PRAYER_G: return "prayer_g";
+      case MK_RAMADAN_G: return "ramadan_g";
+      case MK_HAJJ: return "hajj";
+      case MK_CALENDAR: return "calendar";
+      case MK_PROPHETS: return "prophets";
+      case MK_MANNERS: return "manners";
+      case MK_FAMILY: return "family";
+      case MK_JANAZAH: return "janazah";
+      case MK_QURAN_B: return "quran_b";
+      case MK_QUIZ: return "quiz";
+      case MK_NEWMUSLIM: return "newmuslim";
+      case MK_LECTURES: return "lectures";
+      case MK_DAILY: return "daily";
+      case MK_RAMADAN_CD: return "ramadan_cd";
+      case MK_QIBLA: return "qibla";
+      default: return nullptr;
+    }
+  }
+
   static void uiSavePrefs() {
     Preferences p;
     if (!p.begin("ui", false)) return;
     p.putString("start", uiStart);
     String menu;
     for (uint8_t i = 0; i < uiMenuKeyCount; i++) {
-      if (i) menu += ",";
-      switch (uiMenuKeys[i]) {
-        case MK_QURAN: menu += "quran"; break;
-        case MK_USTAZ: menu += "ustaz"; break;
-        case MK_ADHAN: menu += "adhan"; break;
-        case MK_HURUF: menu += "huruf"; break;
-        case MK_HADITH: menu += "hadith"; break;
-        case MK_QA: menu += "qa"; break;
-        case MK_SONGS: menu += "songs"; break;
-        case MK_AZKAR: menu += "azkar"; break;
-        case MK_SETTINGS: menu += "settings"; break;
-        case MK_TASBIH: menu += "tasbih"; break;
-        case MK_AYAH: menu += "ayah"; break;
-        case MK_DUA: menu += "dua"; break;
-        case MK_NAMES: menu += "names"; break;
-        default: break;
-      }
+      const char* nm = uiKeyName(uiMenuKeys[i]);
+      if (!nm) continue;
+      if (menu.length()) menu += ",";
+      menu += nm;
     }
     p.putString("menu", menu);
     String hid;
     for (uint8_t k = 0; k < MK_COUNT; k++) {
       if (uiHiddenMask & (1u << k)) {
+        const char* nm = uiKeyName(k);
+        if (!nm) continue;
         if (hid.length()) hid += ",";
-        switch (k) {
-          case MK_QURAN: hid += "quran"; break;
-          case MK_USTAZ: hid += "ustaz"; break;
-          case MK_ADHAN: hid += "adhan"; break;
-          case MK_HURUF: hid += "huruf"; break;
-          case MK_HADITH: hid += "hadith"; break;
-          case MK_QA: hid += "qa"; break;
-          case MK_SONGS: hid += "songs"; break;
-          case MK_AZKAR: hid += "azkar"; break;
-          case MK_SETTINGS: hid += "settings"; break;
-          case MK_TASBIH: hid += "tasbih"; break;
-          case MK_AYAH: hid += "ayah"; break;
-          case MK_DUA: hid += "dua"; break;
-          case MK_NAMES: hid += "names"; break;
-          default: break;
-        }
+        hid += nm;
       }
     }
     p.putString("hidden", hid);
@@ -2512,7 +2589,7 @@
         String tok = comma >= 0 ? hid.substring(startAt, comma) : hid.substring(startAt);
         tok.trim();
         int id = uiKeyFromName(tok.c_str(), tok.length());
-        if (id >= 0) uiHiddenMask |= (uint16_t)(1u << id);
+        if (id >= 0) uiHiddenMask |= (1u << id);
         if (comma < 0) break;
         startAt = comma + 1;
       }
@@ -2589,7 +2666,7 @@
             const char* q2 = strchr(q1 + 1, '"');
             if (!q2) break;
             int id = uiKeyFromName(q1 + 1, (size_t)(q2 - q1 - 1));
-            if (id >= 0) uiHiddenMask |= (uint16_t)(1u << id);
+            if (id >= 0) uiHiddenMask |= (1u << id);
             p = q2 + 1;
             if (*p == ']') break;
           }
@@ -2800,7 +2877,7 @@
       if (uiVisibleKeys[i] == MK_SETTINGS) { hasSet = true; break; }
     if (hasSet && navCount < sizeof(navKeys))
       navKeys[navCount++] = MK_SETTINGS;
-    if (homeSel >= (int)navCount) homeSel = navCount ? navCount - 1 : 0;
+    // homeSel is clamped in drawHome / KEY handlers (declared later in the file).
   }
 
   static void featApplyMenu() {
@@ -2911,17 +2988,44 @@
     struct tm lt; localtime_r(&now, &lt);
     int hy, hm, hd;
     gregToHijri(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, hy, hm, hd);
+    // Evening before Ramadan (late Sha'ban)
+    if (hm == 8 && hd >= 28 && ramadanEveYday != lt.tm_yday) {
+      int nowMin = lt.tm_hour * 60 + lt.tm_min;
+      if (nowMin >= 20 * 60 && nowMin < 21 * 60 && reminderMayStart()) {
+        ramadanEveYday = lt.tm_yday;
+        homeToastShow("Ramadan soon", 60000);
+        lockSh(); sh.beepLeft = 2; unlockSh();
+        dirty = true;
+      }
+    }
     if (hm != 9) return;
     if (!prayerEnsureToday()) return;
     int nowMin = lt.tm_hour * 60 + lt.tm_min;
     int fajr = prayerMin[PT_FAJR], magh = prayerMin[PT_MAGHRIB];
-    if (suhoorOffsetMin > 0 && suhoorBeepYday != lt.tm_yday) {
-      int alarmAt = fajr - suhoorOffsetMin;
-      if (nowMin >= alarmAt && nowMin < fajr && reminderMayStart()) {
+    // Suhoor ending near Fajr
+    {
+      int alarmAt = fajr - (suhoorOffsetMin > 0 ? suhoorOffsetMin : 10);
+      if (suhoorBeepYday != lt.tm_yday && nowMin >= alarmAt && nowMin < fajr && reminderMayStart()) {
         suhoorBeepYday = lt.tm_yday;
+        homeToastShow("Suhoor ending", 45000);
         lockSh(); sh.beepLeft = 2; unlockSh();
         dirty = true;
       }
+    }
+    // Iftar at Maghrib
+    if (iftarBeepYday != lt.tm_yday && nowMin >= magh && nowMin < magh + 3 && reminderMayStart()) {
+      iftarBeepYday = lt.tm_yday;
+      homeToastShow("It is time for iftar", 60000);
+      lockSh(); sh.beepLeft = 3; unlockSh();
+      dirty = true;
+    }
+    // Evening before next day's fast (after Isha)
+    int isha = prayerMin[PT_ISHA];
+    if (ramadanEveYday != lt.tm_yday && hd < 30 && nowMin >= isha && nowMin < isha + 5 && reminderMayStart()) {
+      ramadanEveYday = lt.tm_yday;
+      homeToastShow("Prepare to fast", 45000);
+      lockSh(); sh.beepLeft = 1; unlockSh();
+      dirty = true;
     }
   }
  
@@ -5274,7 +5378,267 @@
     if (tasbihFlashMs > millis()) u8g2.setDrawColor(2);
     txtC(36, cnt);
     if (tasbihFlashMs > millis()) u8g2.setDrawColor(1);
-    drawFooter("<Back", "1/2 +/-", "OK Reset");
+    drawFooter("<Back", "1 +", "OK Reset");
+  }
+
+  static void teachFreeHeap() {
+    if (teachHeap) { free(teachHeap); teachHeap = nullptr; }
+    teachPageCount = 0;
+    teachPageIdx = 0;
+    for (int i = 0; i < 8; i++) teachPagePtr[i] = nullptr;
+    teachAudioUrl[0] = 0;
+    teachLessonTitle[0] = 0;
+    teachLines = 0;
+    teachLineScroll = 0;
+  }
+
+  static void teachClose() {
+    teachFreeHeap();
+    teachFolder[0] = 0;
+    teachCount = 0;
+    teachMode = 0;
+    teachPhase = LP_LOAD;
+    LOGF("teach close heap=%u\n", (unsigned)ESP.getFreeHeap());
+  }
+
+  static void teachOpen(const char* folder) {
+    if (!folder || !folder[0]) return;
+    teachFreeHeap();
+    teachCount = 0;
+    snprintf(teachFolder, sizeof(teachFolder), "%s", folder);
+    teachPhase = LP_LOAD;
+    teachMode = 0;
+    teachSel = teachScroll = 0;
+    goScreen(SCR_TEACH);
+    LOGF("teach open %s heap=%u\n", teachFolder, (unsigned)ESP.getFreeHeap());
+    char path[48];
+    snprintf(path, sizeof(path), "teach/%s/index.json", teachFolder);
+    docRequest(path);
+  }
+
+  static void teachOpenDaily() {
+    teachOpen("daily");
+  }
+
+  static int teachParsePages(const char* json) {
+    teachFreeHeap();
+    const char* p = strstr(json, "\"pages\"");
+    if (!p) return 0;
+    p = strchr(p, '[');
+    if (!p) return 0;
+    // Estimate: keep one small heap block for all page strings (~1.2 KB max).
+    teachHeap = (char*)malloc(1200);
+    if (!teachHeap) return 0;
+    size_t used = 0;
+    int n = 0;
+    p++;
+    while (n < 8 && *p && *p != ']') {
+      while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r' || *p == '\t') p++;
+      if (*p == ']') break;
+      if (*p != '"') break;
+      char tmp[900];
+      p = jsonString(p + 1, tmp, sizeof(tmp));
+      size_t len = strlen(tmp);
+      if (used + len + 1 >= 1200) break;
+      teachPagePtr[n] = teachHeap + used;
+      memcpy(teachHeap + used, tmp, len + 1);
+      used += len + 1;
+      n++;
+    }
+    teachPageCount = n;
+    teachPageIdx = 0;
+    return n;
+  }
+
+  static void teachShowPage() {
+    teachLines = 0;
+    teachLineScroll = 0;
+    if (teachPageIdx < 0) teachPageIdx = 0;
+    if (teachPageCount > 0 && teachPageIdx >= teachPageCount) teachPageIdx = teachPageCount - 1;
+    const char* txt = (teachPageCount > 0 && teachPagePtr[teachPageIdx]) ? teachPagePtr[teachPageIdx] : "";
+    wrapLines(txt, textLines, 40, &teachLines);
+  }
+
+  static void teachLoadLesson(int idx) {
+    if (idx < 0 || idx >= teachCount) return;
+    teachFreeHeap();
+    teachMode = 1;
+    teachPhase = LP_LOAD;
+    teachSel = idx;
+    char path[56];
+    snprintf(path, sizeof(path), "teach/%s/%s.json", teachFolder, teachIds[idx]);
+    docRequest(path);
+  }
+
+  static void teachParseIndex(const char* buf) {
+    teachCount = 0;
+    const char* p = buf;
+    while (teachCount < 16 && (p = strstr(p, "\"id\"")) != nullptr) {
+      const char* colon = strchr(p + 4, ':');
+      if (!colon) break;
+      colon++;
+      while (*colon == ' ' || *colon == '\t') colon++;
+      char id[8] = "";
+      if (*colon == '"') jsonString(colon + 1, id, sizeof(id));
+      else {
+        int v = atoi(colon);
+        if (v > 0) snprintf(id, sizeof(id), "%03d", v);
+      }
+      char title[22] = "";
+      const char* tkey = strstr(p, "\"title\"");
+      const char* nextId = strstr(p + 4, "\"id\"");
+      if (tkey && (!nextId || tkey < nextId)) {
+        const char* tc = strchr(tkey + 7, ':');
+        if (tc) {
+          tc++;
+          while (*tc == ' ' || *tc == '\t') tc++;
+          if (*tc == '"') jsonString(tc + 1, title, sizeof(title));
+        }
+      }
+      if (id[0]) {
+        snprintf(teachIds[teachCount], sizeof(teachIds[0]), "%s", id);
+        snprintf(teachTitles[teachCount], sizeof(teachTitles[0]), "%s", title[0] ? title : id);
+        teachCount++;
+      }
+      p += 4;
+    }
+    if (teachCount <= 0) {
+      teachPhase = LP_EMPTY;
+      return;
+    }
+    // Daily: open today's lesson directly
+    if (!strcmp(teachFolder, "daily")) {
+      time_t now = timeWallNow();
+      struct tm lt; localtime_r(&now, &lt);
+      int pick = (lt.tm_yday >= 0 ? lt.tm_yday : 0) % teachCount;
+      teachLoadLesson(pick);
+      return;
+    }
+    teachPhase = LP_READY;
+    teachMode = 0;
+    teachSel = 0;
+    teachScroll = 0;
+  }
+
+  static void drawTeach() {
+    drawStatusBar();
+    if (teachPhase == LP_LOAD) {
+      u8g2.setFont(u8g2_font_6x10_tr);
+      txtC(28, "Loading...");
+      drawFooter("<Back", nullptr, nullptr);
+      return;
+    }
+    if (teachPhase == LP_ERR || teachPhase == LP_EMPTY) {
+      u8g2.setFont(u8g2_font_6x10_tr);
+      txtC(28, teachPhase == LP_EMPTY ? "No lessons" : status);
+      drawFooter("<Back", nullptr, nullptr);
+      return;
+    }
+    if (teachMode == 0) {
+      u8g2.setFont(u8g2_font_5x7_tr);
+      char head[28];
+      snprintf(head, sizeof(head), "%.16s %d/%d", teachFolder, teachSel + 1, teachCount);
+      u8g2.drawStr(0, 12, head);
+      if (teachSel < teachScroll) teachScroll = teachSel;
+      if (teachSel >= teachScroll + 3) teachScroll = teachSel - 2;
+      for (int i = 0; i < 3; i++) {
+        int idx = teachScroll + i;
+        if (idx >= teachCount) break;
+        char line[28];
+        snprintf(line, sizeof(line), "%c%.20s", idx == teachSel ? '>' : ' ', teachTitles[idx]);
+        u8g2.drawStr(0, 22 + i * 10, line);
+      }
+      drawFooter("<Back", "1/2", "OK Open");
+      return;
+    }
+    // Lesson page view
+    u8g2.setFont(u8g2_font_5x7_tr);
+    char head[28];
+    snprintf(head, sizeof(head), "%d/%d %.14s",
+             teachPageCount > 0 ? teachPageIdx + 1 : 0,
+             teachPageCount > 0 ? teachPageCount : 0,
+             teachLessonTitle);
+    u8g2.drawStr(0, 12, head);
+    int maxScroll = teachLines - 3;
+    if (maxScroll < 0) maxScroll = 0;
+    if (teachLineScroll > maxScroll) teachLineScroll = maxScroll;
+    for (int i = 0; i < 3; i++) {
+      int li = teachLineScroll + i;
+      if (li >= 0 && li < teachLines) u8g2.drawStr(0, 22 + i * 10, textLines[li]);
+    }
+    if (teachAudioUrl[0])
+      drawFooter("<List", "1/2 Page", contentPlaying ? "3 Stop" : "3 Play");
+    else
+      drawFooter("<List", "1/2 Page", nullptr);
+  }
+
+  static float qiblaBearingDeg(float lat, float lon) {
+    const float kLat = 21.4225f * (float)M_PI / 180.0f;
+    const float kLon = 39.8262f * (float)M_PI / 180.0f;
+    float phi1 = lat * (float)M_PI / 180.0f;
+    float dLon = kLon - lon * (float)M_PI / 180.0f;
+    float y = sinf(dLon) * cosf(kLat);
+    float x = cosf(phi1) * sinf(kLat) - sinf(phi1) * cosf(kLat) * cosf(dLon);
+    float brng = atan2f(y, x) * 180.0f / (float)M_PI;
+    if (brng < 0) brng += 360.0f;
+    return brng;
+  }
+
+  static void drawQibla() {
+    drawStatusBar();
+    u8g2.setFont(u8g2_font_6x10_tr);
+    txtC(14, "Qibla");
+    bool hasLoc = (fabsf(ds.lat) > 0.01f || fabsf(ds.lon) > 0.01f);
+    if (!hasLoc) {
+      u8g2.setFont(u8g2_font_5x7_tr);
+      txtC(30, "Set location in app");
+      drawFooter("<Back", nullptr, nullptr);
+      return;
+    }
+    float deg = qiblaBearingDeg(ds.lat, ds.lon);
+    char line[28];
+    snprintf(line, sizeof(line), "%.0f deg from N", (double)deg);
+    u8g2.setFont(u8g2_font_6x10_tr);
+    txtC(30, line);
+    u8g2.setFont(u8g2_font_5x7_tr);
+    txtC(44, "use a compass to face");
+    txtC(54, "this direction");
+    drawFooter("<Back", nullptr, nullptr);
+  }
+
+  static void drawRamadanCd() {
+    drawStatusBar();
+    u8g2.setFont(u8g2_font_6x10_tr);
+    txtC(14, "Ramadan");
+    if (!timeSynced) {
+      u8g2.setFont(u8g2_font_5x7_tr);
+      txtC(32, "Time not set");
+      drawFooter("<Back", nullptr, nullptr);
+      return;
+    }
+    time_t now = timeWallNow();
+    struct tm lt; localtime_r(&now, &lt);
+    int hy, hm, hd;
+    gregToHijri(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, hy, hm, hd);
+    char line[32];
+    u8g2.setFont(u8g2_font_5x7_tr);
+    if (hm == 9) {
+      snprintf(line, sizeof(line), "Day %d of Ramadan", hd);
+      txtC(28, line);
+      int left = 30 - hd;
+      if (left < 0) left = 0;
+      snprintf(line, sizeof(line), "%d days left (approx)", left);
+      txtC(42, line);
+    } else {
+      // Approximate days until next Ramadan (month 9 day 1)
+      int months = (hm < 9) ? (9 - hm) : (12 - hm + 9);
+      int approxDays = months * 29 + (1 - hd);
+      if (approxDays < 0) approxDays = 0;
+      snprintf(line, sizeof(line), "~%d days to Ramadan", approxDays);
+      txtC(30, line);
+      txtC(44, "(lunar approx.)");
+    }
+    drawFooter("<Back", nullptr, nullptr);
   }
   
   // ---------------- ADHAN ----------------
@@ -5947,6 +6311,44 @@
           snprintf(adhanSavedUrl[1], sizeof(adhanSavedUrl[1]), "%s", u1);
       }
       mediaSaveAdhanPrefs();
+      dirty = true;
+      return;
+    }
+
+    if (screen == SCR_TEACH && strstr(sh.docReq, "teach/")) {
+      if (!ok) {
+        teachPhase = (err == DOC_NOCONTENT || err == DOC_NOTFOUND) ? LP_EMPTY : LP_ERR;
+        status = docErrLabel(err);
+        dirty = true;
+        return;
+      }
+      if (strstr(sh.docReq, "index.json")) {
+        teachParseIndex(buf);
+        dirty = true;
+        return;
+      }
+      jsonFind(buf, "title", teachLessonTitle, sizeof(teachLessonTitle));
+      teachAudioUrl[0] = 0;
+      jsonFind(buf, "audio", teachAudioUrl, sizeof(teachAudioUrl));
+      if (!teachAudioUrl[0]) jsonFind(buf, "url", teachAudioUrl, sizeof(teachAudioUrl));
+      int pages = teachParsePages(buf);
+      if (pages <= 0 && teachAudioUrl[0]) {
+        teachHeap = (char*)malloc(40);
+        if (teachHeap) {
+          snprintf(teachHeap, 40, "(Audio lesson)");
+          teachPagePtr[0] = teachHeap;
+          teachPageCount = 1;
+          teachPageIdx = 0;
+        }
+      }
+      if (teachPageCount <= 0 && !teachAudioUrl[0]) {
+        teachPhase = LP_EMPTY;
+        dirty = true;
+        return;
+      }
+      teachShowPage();
+      teachPhase = LP_READY;
+      teachMode = 1;
       dirty = true;
       return;
     }
@@ -6908,6 +7310,9 @@
         case SCR_WIFI_SAVED: drawWifiSaved(); break;
         case SCR_TIME:     drawTimeSettings(); break;
         case SCR_SALAWAT_SET: drawSalawatSettings(); break;
+        case SCR_TEACH:    drawTeach(); break;
+        case SCR_QIBLA:    drawQibla(); break;
+        case SCR_RAMADAN_CD: drawRamadanCd(); break;
         case SCR_PRO:      drawPro();    break;
        case SCR_CLAIM:    drawClaim();  break;
        case SCR_CLAIM_WAIT: drawClaimWait(); break;
@@ -7010,9 +7415,11 @@
    if (screen == SCR_AI && s != SCR_AI) { playerStop(); aiSetOpen(false); }
     if (screen != s && (screen == SCR_HURUF || screen == SCR_HADITH || screen == SCR_QA ||
                         screen == SCR_SONGS || screen == SCR_AZKAR || screen == SCR_TASBIH ||
-                        screen == SCR_AYAH || screen == SCR_DUA || screen == SCR_NAMES)) {
+                        screen == SCR_AYAH || screen == SCR_DUA || screen == SCR_NAMES ||
+                        screen == SCR_TEACH)) {
       docCancel();
       stopContentAudio();
+      if (screen == SCR_TEACH) teachClose();
     }
     if (s == SCR_HOME && session && !adhanAlert) stopPlayback("Ready");   // Home = silence
    if (s != screen) prevScreen = screen;
@@ -7187,6 +7594,15 @@
       dirty = true;
       return;
     }
+    if (screen == SCR_TEACH && teachMode == 1) {
+      stopContentAudio();
+      docCancel();
+      teachFreeHeap();
+      teachMode = 0;
+      teachPhase = LP_READY;
+      dirty = true;
+      return;
+    }
    if (salawatPlaying) {
      stopContentAudio();
      lastSalawatMs = millis();
@@ -7257,6 +7673,23 @@
      case MK_NAMES:
        if (featNames99) dailyContentOpen("names");
        break;
+     case MK_QIBLA:
+       goScreen(SCR_QIBLA);
+       break;
+     case MK_RAMADAN_CD:
+       goScreen(SCR_RAMADAN_CD);
+       break;
+     case MK_DAILY:
+       teachOpenDaily();
+       break;
+     case MK_FAITH: case MK_PILLARS: case MK_PRAYER_G: case MK_RAMADAN_G:
+     case MK_HAJJ: case MK_CALENDAR: case MK_PROPHETS: case MK_MANNERS:
+     case MK_FAMILY: case MK_JANAZAH: case MK_QURAN_B: case MK_QUIZ:
+     case MK_NEWMUSLIM: case MK_LECTURES: {
+       const char* folder = teachFolderForMk(key);
+       if (folder) teachOpen(folder);
+       break;
+     }
      default:
        break;
    }
@@ -7314,7 +7747,9 @@
    } else if (!strcmp(uiStart, "tasbih")) {
      goScreen(SCR_TASBIH);
    } else {
-     goScreen(SCR_HOME);
+     int id = uiKeyFromName(uiStart, strlen(uiStart));
+     if (id >= 0) homeOpenMenuKey((uint8_t)id);
+     else goScreen(SCR_HOME);
    }
    uiStartApplied = true;
    uiStartPending = false;
@@ -8057,6 +8492,43 @@
        }
        if (k == KEY2 && tasbihCount > 0) { tasbihCount--; tsbSavePrefs(); dirty = true; }
        if (k == KEY3) { tasbihCount = 0; tasbihHitToday = false; tsbSavePrefs(); dirty = true; }
+       break;
+
+     case SCR_TEACH:
+       if (teachPhase != LP_READY) break;
+       if (teachMode == 0) {
+         if (k == KEY1 && teachSel > 0) { teachSel--; dirty = true; }
+         if (k == KEY2 && teachSel + 1 < teachCount) { teachSel++; dirty = true; }
+         if (k == KEY3) teachLoadLesson(teachSel);
+       } else {
+         if (k == KEY1) {
+           if (teachLineScroll > 0) { teachLineScroll--; dirty = true; }
+           else if (teachPageIdx > 0) {
+             teachPageIdx--;
+             teachShowPage();
+             dirty = true;
+           }
+         }
+         if (k == KEY2) {
+           int maxScroll = teachLines - 3;
+           if (maxScroll < 0) maxScroll = 0;
+           if (teachLineScroll < maxScroll) { teachLineScroll++; dirty = true; }
+           else if (teachPageIdx + 1 < teachPageCount) {
+             teachPageIdx++;
+             teachShowPage();
+             dirty = true;
+           }
+         }
+         if (k == KEY3 && teachAudioUrl[0]) {
+           if (contentPlaying) stopContentAudio();
+           else if (reminderMayStart() || !session) startContentMp3(teachAudioUrl);
+           dirty = true;
+         }
+       }
+       break;
+
+     case SCR_QIBLA:
+     case SCR_RAMADAN_CD:
        break;
  
      case SCR_AYAH:

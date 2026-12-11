@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "screen": "prayer_g",
+  "count": 3,
+  "items": [
+    {
+      "id": "001",
+      "title": "Wudu overview",
+      "type": "TEXT"
+    },
+    {
+      "id": "002",
+      "title": "Salah is on time",
+      "type": "TEXT"
+    },
+    {
+      "id": "003",
+      "title": "Ghusl and tayammum",
+      "type": "TEXT"
+    }
+  ]
+}

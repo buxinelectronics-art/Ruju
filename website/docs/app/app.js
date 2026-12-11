@@ -8,8 +8,8 @@
   const screenTitle = $("#screen-title");
   const toastEl = $("#toast");
 
-  // Keep in sync with website/docs/app/sw.js CACHE name (v7…).
-  const APP_VERSION = "7-device-screens-home";
+  // Keep in sync with website/docs/app/sw.js CACHE name (v8…).
+  const APP_VERSION = "8-teach";
   // Legacy hash routes only — app is open (no email/password). Redirected away in render().
   const AUTH_VIEWS = new Set([
     "login", "register", "forgot", "reset", "verify", "complete-profile",
@@ -92,6 +92,23 @@
     { id: "ayah", label: "Ayah of the day", icon: "آ", desc: "Show a daily ayah on the player." },
     { id: "dua", label: "Dua", icon: "د", desc: "Daily dua content on the player." },
     { id: "names", label: "99 Names", icon: "٩", desc: "Asma ul-Husna on the player." },
+    { id: "faith", label: "Faith", icon: "F", desc: "Belief lessons from the teaching catalog." },
+    { id: "pillars", label: "Five Pillars", icon: "5", desc: "Shahada, salah, zakat, sawm, hajj." },
+    { id: "prayer_g", label: "Prayer guide", icon: "P", desc: "Wudu, ghusl, tayammum and salah overview." },
+    { id: "ramadan_g", label: "Ramadan", icon: "R", desc: "Fasting basics and suhoor/iftar." },
+    { id: "hajj", label: "Hajj & Umrah", icon: "H", desc: "Pilgrimage overview." },
+    { id: "calendar", label: "Islamic calendar", icon: "C", desc: "Hijri months and special days." },
+    { id: "prophets", label: "Prophets", icon: "N", desc: "Messengers and history overview." },
+    { id: "manners", label: "Manners", icon: "M", desc: "Character and daily manners." },
+    { id: "family", label: "Family", icon: "Y", desc: "Parents, family and kindness." },
+    { id: "janazah", label: "Janazah", icon: "J", desc: "Remembering death; seek local guidance for rites." },
+    { id: "quran_b", label: "Quran basics", icon: "Q", desc: "What the Quran is and how to begin." },
+    { id: "quiz", label: "Quiz", icon: "?", desc: "Simple quiz notes; more in Q&A." },
+    { id: "newmuslim", label: "New Muslim", icon: "U", desc: "First steps for new Muslims." },
+    { id: "lectures", label: "Lectures", icon: "L", desc: "Audio lectures and nasheeds (links from Admin)." },
+    { id: "daily", label: "Daily lesson", icon: "D", desc: "One short lesson per day." },
+    { id: "ramadan_cd", label: "Ramadan countdown", icon: "⏱", desc: "Days to or within Ramadan." },
+    { id: "qibla", label: "Qibla", icon: "↗", desc: "Qibla bearing in degrees (use a compass)." },
     { id: "settings", label: "Settings", icon: "⚙", desc: "Wi-Fi, time and Salawat — always available.", permanent: true },
   ];
   const UI_MENU_DEFAULT = ["quran", "ustaz", "settings"];

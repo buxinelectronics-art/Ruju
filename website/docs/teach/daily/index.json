@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "screen": "daily",
+  "count": 2,
+  "items": [
+    {
+      "id": "001",
+      "title": "Begin with Bismillah",
+      "type": "TEXT"
+    },
+    {
+      "id": "002",
+      "title": "Gratitude",
+      "type": "TEXT"
+    }
+  ]
+}

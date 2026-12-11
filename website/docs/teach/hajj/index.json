@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "screen": "hajj",
+  "count": 1,
+  "items": [
+    {
+      "id": "001",
+      "title": "What is Hajj?",
+      "type": "TEXT"
+    }
+  ]
+}

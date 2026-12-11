@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "screen": "prophets",
+  "count": 1,
+  "items": [
+    {
+      "id": "001",
+      "title": "Belief in the messengers",
+      "type": "TEXT"
+    }
+  ]
+}

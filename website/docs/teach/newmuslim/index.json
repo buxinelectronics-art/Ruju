@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "screen": "newmuslim",
+  "count": 1,
+  "items": [
+    {
+      "id": "001",
+      "title": "First steps",
+      "type": "TEXT"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "screen": "quran_b",
+  "count": 1,
+  "items": [
+    {
+      "id": "001",
+      "title": "What is the Quran?",
+      "type": "TEXT"
+    }
+  ]
+}
